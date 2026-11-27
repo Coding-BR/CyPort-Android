@@ -14,6 +14,11 @@ extracted/
 .claude/settings.local.json
 .vscode/
 
+# Agent instructions and the working plan: kept on the developer's machine only, never published
+/AGENTS.md
+/PLAN.md
+/.agents/
+
 # Build outputs
 build/
 out/

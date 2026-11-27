@@ -2,7 +2,8 @@
 """Builds the signed CyPort-Android APK (Kotlin launcher + JNI + C++20 runtime).
 
 The toolchain (JDK, Android SDK / NDK, Kotlin compiler) is found or downloaded by tools/toolchain.py; nothing else
-is needed besides Python 3.9+. Every build gets a new versionCode (.agents/rules/05-apk-versioning.md).
+is needed besides Python 3.9+. Every build gets a new versionCode and versionName (0.1.<versionCode>-bringup),
+written back into AndroidManifest.xml and build.gradle.kts; never reuse or lower one.
 """
 
 from __future__ import annotations
@@ -391,7 +392,7 @@ def main() -> int:
         return 0
 
     version_code, version_name = next_version()
-    # The version is the first line of every build log (.agents/rules/05-apk-versioning.md).
+    # The version is the first line of every build log, and the runtime prints it first in every game log.
     print(f"== Building CyPort-Android {version_name} (versionCode {version_code}) ==")
     configure_toolchain(toolchain.ensure(download_missing=not args.no_download, accept_licenses=args.accept_licenses))
 

@@ -1,6 +1,6 @@
 # runtime/third_party: code from other projects
 
-The project rule is to write the runtime from scratch and not to pull in heavy dependencies (`AGENTS.md`, item 2.1).
+The project rule is to write the runtime from scratch and not to pull in heavy dependencies.
 This folder holds the one exception, made at the project owner's explicit request: frame generation (LSFG, and the
 WFG and Win-FG engines). To keep the exception contained, the LSFG code:
 
