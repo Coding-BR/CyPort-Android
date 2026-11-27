@@ -2045,7 +2045,7 @@ vk::VkAllocatedImage g_lsfg_target{};
 uint32_t g_lsfg_w = 0, g_lsfg_h = 0;
 std::atomic<const char*> g_lsfg_why{nullptr};  // why the last frame did not come from LSFG (status line)
 
-// (Since 0.1.206 the engine is the one chosen for frame generation: LSFG, WFG or Win-FG; the names stayed.)
+// (Since 0.1.209 the engine is the one chosen for frame generation: LSFG, WFG or Win-FG; the names stayed.)
 const char* interpolate_lsfg(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* cb) {
     if (!framegen::armed()) return "no frame generation engine is loaded in this run";
     CypMTLTexture* cur = f->color;
@@ -2550,7 +2550,7 @@ std::string game_fg_status_text() {
         total += made[i];
     }
     if (total == 0) return "";
-    // The fourth generator is the frame generation engine chosen by the player (LSFG, WFG, Win-FG; 0.1.206).
+    // The fourth generator is the frame generation engine chosen by the player (LSFG, WFG, Win-FG; 0.1.209).
     static const char* const kNow[game_fg::kEngines] = {"frame copy (nothing to generate)", "from the camera",
                                                         "from the game's motion vectors", nullptr};
     const uint32_t last = game_fg::g_last_made.load(std::memory_order_relaxed);

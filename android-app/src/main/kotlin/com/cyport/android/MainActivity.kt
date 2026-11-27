@@ -737,22 +737,33 @@ class MainActivity : Activity() {
         panel.addView(del, ui.full(View(this), 8))
     }
 
-    // ---- frame generation (LSFG) ----
+    // ---- frame generation (LSFG, WFG, Win-FG) ----
 
     /** The player's own Lossless.dll, copied into the app's data (never part of the APK). */
     private fun lsfgDll(): File = File(dataDir(), "lsfg/Lossless.dll")
 
     private fun buildFrameGenPanel(): View {
         val fg = ui.panel(Cyber.YELLOW)
-        fg.addView(ui.header("03", tr("Frame generation", "Генерация кадров"), "LSFG"))
+        fg.addView(ui.header("03", tr("Frame generation", "Генерация кадров"), "LSFG / WFG / WIN-FG"))
         fg.addView(ui.body(
-            tr("Lossless Scaling (LSFG 3.1) frames inserted between the game's frames. The shaders come from " +
-                "your own Lossless.dll (in the folder of the Lossless Scaling program installed through Steam); " +
-                "it is not part of the app.",
-                "Вставные кадры Lossless Scaling (LSFG 3.1) между кадрами игры. Шейдеры берутся из вашего файла " +
-                "Lossless.dll (папка установленной в Steam программы Lossless Scaling) — в приложение он не входит."),
+            tr("Frames inserted between the game's frames, by one of three engines. LSFG: Lossless Scaling 3.1; its " +
+                "shaders come from your own Lossless.dll (in the folder of the Lossless Scaling program installed " +
+                "through Steam), which is not part of the app. WFG and WIN-FG: built-in optical-flow engines from " +
+                "Bannerlator / WinNative (MIT), they need no files.",
+                "Вставные кадры между кадрами игры, одним из трёх движков. LSFG — Lossless Scaling 3.1, шейдеры " +
+                "берутся из вашего файла Lossless.dll (папка установленной в Steam программы Lossless Scaling), в " +
+                "приложение он не входит. WFG и WIN-FG — встроенные движки по оптическому потоку из Bannerlator / " +
+                "WinNative (MIT), файлов не требуют."),
             Cyber.MUTED, 11.5f,
         ))
+        fg.addView(ui.label(tr("Engine", "Движок")))
+        val (engineSeg, setEngine) = ui.segmented(LiveSettings.FG_ENGINE_LABELS,
+            LiveSettings.FG_ENGINE_VALUES.indexOf(live.fgEngine).coerceAtLeast(0)) { i ->
+            live.fgEngine = LiveSettings.FG_ENGINE_VALUES[i]
+            savePrefs()
+            refreshStatus()
+        }
+        fg.addView(engineSeg)
         lsfgStatusText = TextView(this).apply {
             textSize = 11f
             typeface = Cyber.MONO
@@ -780,7 +791,7 @@ class MainActivity : Activity() {
             refreshStatus()
         }
         fg.addView(mult)
-        fg.addView(ui.label(tr("Motion field resolution (Flow Scale)", "Разрешение поля движения (Flow Scale)")))
+        fg.addView(ui.label(tr("Motion field resolution (Flow Scale, LSFG only)", "Разрешение поля движения (Flow Scale, только LSFG)")))
         val (flow, setFlow) = ui.segmented(LiveSettings.FG_FLOW_VALUES.map { "$it %" },
             LiveSettings.FG_FLOW_VALUES.indexOf(live.fgFlow).coerceAtLeast(0)) { i ->
             live.fgFlow = LiveSettings.FG_FLOW_VALUES[i]
@@ -794,15 +805,20 @@ class MainActivity : Activity() {
         }
         fg.addView(perf)
         liveSync += {
+            setEngine(LiveSettings.FG_ENGINE_VALUES.indexOf(live.fgEngine).coerceAtLeast(0))
             setMult(LiveSettings.FRAME_GEN_VALUES.indexOf(live.frameGen).coerceAtLeast(0))
             setFlow(LiveSettings.FG_FLOW_VALUES.indexOf(live.fgFlow).coerceAtLeast(0))
             setPerf(if (live.fgPerformance) 0 else 1)
         }
         fg.addView(ui.body(tr("Smoother picture, but the response comes one game frame later, and generation takes GPU time. " +
-            "The first start with a new DLL translates the shaders (a few seconds, in the background). All of " +
-            "this can also be switched in the game.",
-            "Плавнее картинка, но отклик позже на кадр игры и генерация занимает время GPU. Первый " +
-            "запуск с новым DLL транслирует шейдеры (несколько секунд, в фоне). Всё это переключается и в игре."),
+            "The first LSFG start with a new DLL translates the shaders (a few seconds, in the background). WFG " +
+            "makes no frames while the game runs below about 24 fps (its own pacer). Mode: LSFG performance / " +
+            "quality network, WFG Fast / Balance, WIN-FG Performance / Balanced. All of this can also be " +
+            "switched in the game.",
+            "Плавнее картинка, но отклик позже на кадр игры и генерация занимает время GPU. Первый запуск " +
+            "LSFG с новым DLL транслирует шейдеры (несколько секунд, в фоне). WFG не делает кадров, пока игра идёт " +
+            "медленнее примерно 24 fps (его собственный пейсер). Режим: у LSFG сеть производительность / качество, у " +
+            "WFG Fast / Balance, у WIN-FG Performance / Balanced. Всё это переключается и в игре."),
             Cyber.DIM, 11f))
 
         // The game's own frame generation (its "MetalFX" setting): which generator makes the frame (0.1.201).
@@ -837,14 +853,14 @@ class MainActivity : Activity() {
         fg.addView(ui.body(tr("Works when Graphics → Frame Generation → MetalFX is chosen in the game. The frame is built " +
             "without the interface; the game draws the interface over it itself. METALFX: as the game " +
             "intends, from the game's motion vectors (with the MetalFX upscaler) and depth, from the camera " +
-            "without them. CAMERA: from camera motion only (moving objects stand still). LSFG: Lossless " +
-            "Scaling on the frame without the interface (needs Lossless.dll above; the LSFG multiplier can " +
-            "stay off). Also switchable in the game.",
+            "without them. CAMERA: from camera motion only (moving objects stand still). FG ENGINE: the engine " +
+            "chosen above (LSFG needs Lossless.dll; WFG / WIN-FG need nothing) on the frame without the " +
+            "interface; the multiplier above can stay off. Also switchable in the game.",
             "Работает, когда в игре выбрано Графика → Генерация кадров → MetalFX. Кадр строится без " +
             "интерфейса — интерфейс игра рисует поверх сама. METALFX: как задумано в игре — по векторам движения игры " +
             "(при апскейлере MetalFX) и глубине, без них по камере. КАМЕРА: только по движению камеры (движущиеся " +
-            "объекты стоят). LSFG: Lossless Scaling на кадре без интерфейса (нужен Lossless.dll выше; множитель LSFG " +
-            "можно оставить выключенным). Переключается и в игре."), Cyber.DIM, 11f))
+            "объекты стоят). ДВИЖОК FG: движок, выбранный выше (LSFG нужен Lossless.dll, WFG / WIN-FG ничего не нужно), " +
+            "на кадре без интерфейса; множитель выше можно оставить выключенным. Переключается и в игре."), Cyber.DIM, 11f))
         return fg
     }
 
@@ -855,7 +871,8 @@ class MainActivity : Activity() {
             lsfgStatusText.text = tr("Lossless.dll: ${f.length() / 1024} KiB, installed", "Lossless.dll: ${f.length() / 1024} KiB, установлен")
             lsfgStatusText.setTextColor(Cyber.GREEN)
         } else {
-            lsfgStatusText.text = tr("Lossless.dll not chosen: frame generation is unavailable", "Lossless.dll не выбран — генерация кадров недоступна")
+            lsfgStatusText.text = tr("Lossless.dll not chosen: LSFG is unavailable (WFG and WIN-FG still work)",
+                "Lossless.dll не выбран — LSFG недоступен (WFG и WIN-FG работают)")
             lsfgStatusText.setTextColor(Cyber.YELLOW)
         }
     }
@@ -1434,9 +1451,11 @@ class MainActivity : Activity() {
         playStatusBox.addView(ui.stat(tr("Upscaler", "Апскейлер"), upscalerLabel(), if (upscalerActive()) Cyber.CYAN else Cyber.MUTED))
         playStatusBox.addView(ui.stat(tr("Driver", "Драйвер"), driver?.name ?: tr("System", "Системный"), if (driver != null) Cyber.CYAN else Cyber.TEXT))
         if (live.frameGen != 0) {
-            val ok = lsfgDll().exists()
+            // WFG and Win-FG are built in; only LSFG needs the player's Lossless.dll.
+            val ok = live.fgEngine != LiveSettings.FG_ENGINE_LSFG || lsfgDll().exists()
             playStatusBox.addView(ui.stat(tr("Frame generation", "Генерация кадров"),
-                if (ok) "LSFG x${live.frameGen}" else tr("no Lossless.dll", "нет Lossless.dll"), if (ok) Cyber.CYAN else Cyber.YELLOW))
+                if (ok) "${LiveSettings.fgEngineName(live.fgEngine)} x${live.frameGen}" else tr("no Lossless.dll", "нет Lossless.dll"),
+                if (ok) Cyber.CYAN else Cyber.YELLOW))
         }
         if (live.fpsLimit != 0) playStatusBox.addView(ui.stat(tr("FPS limit", "Лимит FPS"), "${live.fpsLimit}", Cyber.CYAN))
         if (gameRamMb != 0) playStatusBox.addView(ui.stat(tr("Memory for the game", "Память для игры"), tr("${gameRamMb / 1024} GB", "${gameRamMb / 1024} ГБ"), Cyber.YELLOW))

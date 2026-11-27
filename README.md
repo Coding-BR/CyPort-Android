@@ -43,7 +43,9 @@ long first starts while shaders compile, and heat.
 - Output upscaling with **AMD FSR 1** or **Snapdragon GSR 1**, a render-resolution setting and a widescreen mode.
 - Frame generation:
   - the game's own **MetalFX Frame Interpolation** option, reimplemented on Vulkan;
-  - **LSFG** (Lossless Scaling frame generation), using the shaders from *your own* `Lossless.dll`.
+  - **LSFG** (Lossless Scaling frame generation), using the shaders from *your own* `Lossless.dll`;
+  - **WFG** and **Win-FG**, built-in optical-flow engines from Bannerlator (MIT) that need no extra files. The engine
+    can be switched in the launcher and in the game.
 - Custom Vulkan drivers: install Mesa Turnip or Qualcomm driver packages (adrenotools `.zip`) from the launcher.
 - Optional ray tracing through Vulkan ray query, on drivers that expose it (experimental).
 - In-game overlay: HUD (FPS, temperatures, CPU / GPU / RAM load), per-group graphics presets, upscaler, frame
@@ -73,7 +75,7 @@ long first starts while shaders compile, and heat.
 
 - `Lossless.dll` from your own installation of [Lossless Scaling](https://store.steampowered.com/app/993090/)
   (Steam), for LSFG frame generation. Choose it on the launcher's **GRAPHICS** tab. It is copied into the app's
-  private storage and never leaves the phone.
+  private storage and never leaves the phone. The WFG and Win-FG engines work without it.
 - Vulkan driver packages (Mesa Turnip builds in the adrenotools `.zip` format), installed on the **GRAPHICS** tab.
 
 ## Install and run
@@ -160,7 +162,7 @@ Gradle files exist under `android-app/` for IDE indexing only. They are not used
 | `tools/` | Build scripts and Python analysis tools (Mach-O inspection, export labels, cvar scan, ...) |
 | `tests/`, `probes/` | Test programs built with the NDK and run on the phone over `adb` (Darwin ABI, loader, Objective-C, shader translator), and the device probe |
 | `docs/` | Design notes, analysis reports and the workaround log. Most of them are written in Russian |
-| `runtime/third_party/` | The only third-party code: the LSFG engine (GPL-3.0) and DXVK's DXBC translator (zlib) |
+| `runtime/third_party/` | The only third-party code: the LSFG engine (GPL-3.0), DXVK's DXBC translator (zlib), and the WFG and Win-FG engines (MIT) |
 
 ## Licence
 
@@ -170,7 +172,7 @@ The APK also contains third-party code under other licences. The most important 
 in `runtime/third_party/lsfg/`, which is **GPL-3.0**. It is built as a separate library (`libcyp_lsfg.so`) that the
 runtime loads only when needed, and its full source is in this repository. Anyone who distributes the APK must follow
 the GPL-3.0 terms for it. [runtime/third_party/README.md](runtime/third_party/README.md) explains what that means, and
-how to build without it. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists every component
+how to build without it. The WFG and Win-FG engines (`libcyp_flowfg.so`) are MIT. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists every component
 with its licence. The APK carries the same texts in `assets/licenses/`.
 
 ## Disclaimer
@@ -187,7 +189,8 @@ device. Use it at your own risk: it can make the phone very hot, and custom GPU 
 - [CyPort](https://github.com/Thijs2004/CyPort) by Thijs Mussig, the iOS port that showed this was possible and served
   as the specification.
 - [Bannerlator](https://github.com/The412Banner/bannerlator) and the projects behind it (lsfg-vk, Winlator,
-  WinNative, Eden), for the LSFG engine port.
+  WinNative, Eden), for the LSFG engine port, and for the WFG (qwertypower, written for WinNative) and Win-FG
+  (The412Banner) engines.
 - [DXVK](https://github.com/doitsujin/dxvk), whose DXBC → SPIR-V translator the LSFG engine uses.
 - AMD [FidelityFX FSR 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) and Qualcomm
   [Snapdragon GSR](https://github.com/SnapdragonStudios/snapdragon-gsr), for the upscalers.

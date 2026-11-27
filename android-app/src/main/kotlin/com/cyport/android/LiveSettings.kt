@@ -170,7 +170,7 @@ class LiveSettings {
          * only" (GAME_FG_VECTORS) behaved the same and is gone from the choice; a saved one loads as METALFX.
          */
         val GAME_FG_CHOICES = listOf(GAME_FG_AUTO, GAME_FG_CAMERA, GAME_FG_LSFG)
-        /** The third generator is the frame generation engine chosen above (FG_ENGINE_*; "LSFG" up to 0.1.205). */
+        /** The third generator is the frame generation engine chosen above (FG_ENGINE_*; "LSFG" up to 0.1.208). */
         val GAME_FG_LABELS get() = listOf("METALFX", tr("CAMERA", "КАМЕРА"), tr("FG ENGINE", "ДВИЖОК FG"))
         fun gameFgIndex(engine: Int): Int = GAME_FG_CHOICES.indexOf(engine).coerceAtLeast(0)
 

@@ -7,7 +7,7 @@
 
 namespace winfg {
 
-bool g_r32fLinear = true;               // [CyPort-Android] (framegen.hpp; set by winfg_engine.cpp)
+bool g_r32fLinear = true;               // [CyPort-Android] (framegen.hpp; set by flowfg/flowfg_bridge.cpp)
 static VkSampler g_lumaSamp;            // [CyPort-Android] NEAREST for the R32_SFLOAT luma pyramids when g_r32fLinear is false
 
 #define VKOK(x) do { if ((x) != VK_SUCCESS) { WFG_LOGE("vk fail: %s", #x); return false; } } while (0)

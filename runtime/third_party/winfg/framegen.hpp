@@ -11,7 +11,7 @@
 namespace winfg {
 
 // [CyPort-Android] Whether the device filters R32_SFLOAT linearly (an optional format feature: Qualcomm's driver does,
-// Mesa Turnip on the Adreno 825 does not). Set by winfg_engine.cpp before FrameGen::init; the luma pyramids (R32_SFLOAT)
+// Mesa Turnip on the Adreno 825 does not). Set by flowfg/flowfg_bridge.cpp before the engine's init; the luma pyramids (R32_SFLOAT)
 // are then sampled through a NEAREST sampler. Sampling an unfilterable format through a linear sampler lost the device
 // on Turnip in the pyramid downsample (found in the user's Hogwarts Legacy port, whose fix this is).
 extern bool g_r32fLinear;
