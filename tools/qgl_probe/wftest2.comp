@@ -1,0 +1,38 @@
+#version 460
+// qgl_probe wftest (raw): the waterfall loop as the translator emits it for Metal's 32-lane SIMD-groups
+// (air_to_spirv.cpp, sg_cluster_read): the first active lane of each half of the 64-lane subgroup is read with two
+// broadcasts and each lane takes the value of its own half. When one half has left the loop, its broadcast names a
+// lane that is no longer running.
+// Compile: glslc --target-env=vulkan1.2 -O0 wftest2.comp -o wftest2.spv ; run: run_probe.py wftest wftest2.spv raw
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(set = 0, binding = 0, std430) buffer Out { uint v[]; } o;  // 16 words per thread
+
+void main() {
+    uint li = gl_LocalInvocationIndex;
+    // Lanes 0-31: one group (they all leave in the first round). Lanes 32-47 and 48-63: two more groups.
+    uint key = li < 32u ? 0u : (li < 48u ? 1u : 2u);
+    uint iters = 0u;
+    uvec4 seen = uvec4(0u);
+    for (uint guard = 0u; guard < 32u; ++guard) {
+        ++iters;
+        uvec4 bal = subgroupBallot(true);
+        uint c0 = uint(findLSB(bal.x));
+        uint c1 = uint(findLSB(bal.y));
+        uint v0 = subgroupBroadcast(key, c0 & 31u);
+        uint v1 = subgroupBroadcast(key, 32u | (c1 & 31u));
+        uint lead = gl_SubgroupInvocationID < 32u ? v0 : v1;
+        if (lead == key) {
+            seen = bal;
+            break;
+        }
+    }
+    uint base = li * 16u;
+    o.v[base + 0u] = iters;   // expected: 1 for lanes 0-47, 2 for lanes 48-63
+    o.v[base + 1u] = seen.x;
+    o.v[base + 2u] = seen.y;
+    o.v[base + 3u] = key;
+    o.v[base + 15u] = 0xD0D0u;
+}

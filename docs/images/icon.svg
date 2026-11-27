@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="256" height="256">
+  <!-- CyPort-Android icon: the same shapes as android-app/src/main/res/drawable/ic_launcher_*.xml -->
+  <defs>
+    <clipPath id="r"><rect width="108" height="108" rx="24"/></clipPath>
+  </defs>
+  <g clip-path="url(#r)">
+    <rect width="108" height="108" fill="#07080C"/>
+    <path d="M0,43H14L20,49H26M0,65H14L20,59H26M108,43H94L88,49H82M108,65H94L88,59H82M43,0V14L49,20V26M65,0V14L59,20V26M43,108V94L49,88V82M65,108V94L59,88V82M0,54H26M108,54H82M54,0V26M54,108V82"
+          fill="none" stroke="#1C2230" stroke-width="1.5"/>
+    <path d="M26,43H32M26,54H32M26,65H32M76,43H82M76,54H82M76,65H82M43,26V32M54,26V32M65,26V32M43,76V82M54,76V82M65,76V82"
+          fill="none" stroke="#02D7F2" stroke-width="3" stroke-linecap="round"/>
+    <path d="M37,32H71A5,5 0,0 1,76 37V71A5,5 0,0 1,71 76H37A5,5 0,0 1,32 71V37A5,5 0,0 1,37 32Z"
+          fill="#10121A" stroke="#02D7F2" stroke-width="3"/>
+    <path d="M62,36H68.5A3.5,3.5 0,0 1,72 39.5V46" fill="none" stroke="#FCEE0A" stroke-width="2" stroke-linecap="round"/>
+    <path d="M41,46L49.5,54L41,62" fill="none" stroke="#FCEE0A" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M54,63H67" fill="none" stroke="#FCEE0A" stroke-width="4.5" stroke-linecap="round"/>
+  </g>
+</svg>

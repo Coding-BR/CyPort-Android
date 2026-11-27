@@ -1,0 +1,34 @@
+#version 460
+// qgl_probe sgtest: how the driver lays a 64-thread compute workgroup out over subgroups, and what its subgroup
+// operations return. The translator models Metal's 32-lane SIMD-groups as the two halves of one 64-lane subgroup
+// (air_to_spirv.cpp, var_sg_lane); this shows whether a driver's subgroups look like that.
+// Compile: glslc --target-env=vulkan1.2 -O0 sgtest.comp -o sgtest.spv
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(set = 0, binding = 0, std430) buffer Out { uint v[]; } o;  // 16 words per thread
+
+void main() {
+    uint li = gl_LocalInvocationIndex;
+    uint base = li * 16u;
+    o.v[base + 0u] = gl_SubgroupSize;
+    o.v[base + 1u] = gl_SubgroupInvocationID;
+    o.v[base + 2u] = gl_NumSubgroups;
+    o.v[base + 3u] = gl_SubgroupID;
+    uvec4 bal = subgroupBallot(true);
+    o.v[base + 4u] = bal.x;
+    o.v[base + 5u] = bal.y;
+    o.v[base + 6u] = subgroupBroadcastFirst(li + 1000u);
+    o.v[base + 7u] = subgroupBroadcast(li + 2000u, 0u);
+    uint first = subgroupBallotFindLSB(bal);
+    o.v[base + 8u] = first;
+    o.v[base + 9u] = subgroupShuffle(li + 3000u, first);
+    o.v[base + 10u] = subgroupOr(1u << (gl_SubgroupInvocationID & 31u));
+    o.v[base + 11u] = subgroupAdd(1u);
+    o.v[base + 12u] = subgroupBroadcast(li + 4000u, first);  // id is uniform in the subgroup but not a constant
+    o.v[base + 13u] = subgroupBroadcast(li + 5000u, 32u);
+    o.v[base + 15u] = 0xD0D0u;
+}

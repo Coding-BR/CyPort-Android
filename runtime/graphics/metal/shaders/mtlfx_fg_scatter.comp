@@ -1,0 +1,150 @@
+#version 450
+// Game frame generation by motion vectors (docs/metalfx_frame_interpolation.md, section 9), pass 1 of 2: every pixel
+// of the current frame is moved to where it is at the generated frame's time and leaves its displacement there (0.1.203;
+// the motion vector itself before). Where several pixels land on one, the one nearest to the camera wins: each component
+// is written with imageAtomicMax as (depth key << 16) | half(displacement component), the depth key being the upper 16
+// bits of the reversed-Z depth (monotonic for positive floats, 1/128 relative precision), plus one so that 0 means
+// "nothing landed here". Pass 2 (mtlfx_fg_gather.comp) reads the field back for every output pixel.
+//
+// The shader runs twice (p2.x; docs/optimization-audit-7.md, 2.4). The first run takes the atomic maximum of the x word only. The second run
+// recomputes the same words and writes the y word where its x word is the one that won. Before, both components were
+// atomic maxima of their own: when two pixels landing on one place had equal depth keys (the same surface; the key
+// keeps 7 mantissa bits), x could come from one pixel and y from the other. Pixels whose x words are equal give the
+// same x, so whichever y is written last makes a pair that one of them really has.
+//
+// Displacement (content UV):
+//   * t * mv (p0.z = t): t = -a, a of the motion ahead (extrapolation without the next camera); t = +b, b back towards
+//     the previous frame (interpolation).
+//   * With the late parameters (p1.xy = their address, 0.1.203; extrapolation): the camera's part and the pixel's own
+//     part apart. The camera's part comes from the depth and the camera the generated frame is seen from
+//     (cur_to_target: the NEXT frame's camera when it was known before this ran, else the predicted one); the own part
+//     (mv minus what the camera alone did between the previous and this frame) goes on by p.x. A turn that stopped in
+//     the next frame stops here too. Pixels closer than p.z metres move with the camera (arms, weapon, cockpit): their
+//     on-screen motion is continued as before.
+//
+// A gather by fixed-point iteration (as the camera reprojection does) finds only one of the surfaces that can land on
+// a pixel: at the leading edge of a moving object it converges to the background the object should cover.
+//
+// The check (0.1.205, whenever a slot is bound; interpolation binds one with q.x = 1 that changes nothing else): one
+// pixel in 64, away from the near field, where the camera moved the point more than 2 pixels - does the game's motion
+// vector point where the camera alone moved it (cur_to_prev and the depth)? For the paired snapshot (bindings 0 / 1)
+// and, when q.y = 1, for the other pairing's (bindings 2 / 3, content size q.zw, its own depth). Only samples where
+// exactly one of the two agrees tell the pairings apart (a steady turn moves both frames' points alike).
+//
+//   glslc --target-env=vulkan1.1 -O -mfmt=num mtlfx_fg_scatter.comp -o mtlfx_fg_scatter.spv.inc
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2DArray u_depth;  // snapshot depth (R32F, content region), nearest
+layout(set = 0, binding = 1) uniform usampler2DArray u_mv;    // snapshot motion (content UV, packHalf2x16), nearest
+layout(set = 0, binding = 2) uniform sampler2DArray u_alt_depth;  // the other pairing's snapshot (the check only)
+layout(set = 0, binding = 3) uniform usampler2DArray u_alt_mv;
+layout(set = 0, binding = 4, r32ui) uniform coherent uimage2DArray o_fx;
+layout(set = 0, binding = 5, r32ui) uniform coherent uimage2DArray o_fy;
+
+// metal_runtime_mtlfx.inl, fg_late: one 256-byte slot per generated frame, written by the host.
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer LateParams {
+    mat4 cur_to_target;  // current NDC + depth -> clip space of the generated frame's camera
+    mat4 cur_to_prev;    // current NDC + depth -> clip space of the previous camera
+    vec4 p;              // x own-motion factor, y near plane, z near-field distance (m), w unused
+    vec4 q;              // x 1 = check only (keep t * mv), y 1 = the other pairing's snapshot is bound, zw its content
+    uint agree;          // diagnostics: sampled still pixels whose mv matches the camera's motion ...
+    uint flipped;        // ... and whose mv matches it with the opposite sign
+    uint samples;        // ... of these samples
+    uint alt_agree;      // the other pairing's snapshot: agree ...
+    uint alt_samples;    // ... of samples
+    uint only_cur;       // samples where only the paired snapshot agrees ...
+    uint only_alt;       // ... and only the other one
+};
+
+layout(push_constant) uniform ScatterParams {
+    vec4 p0;  // xy content size (pixels), z t (displacement = t * mv), w 1 = reversed Z (larger = nearer)
+    vec4 p1;  // xy address of the late parameters (uint bits; 0 = none), zw unused
+    vec4 p2;  // x: 0 = first run (maximum of the x words), 1 = second run (the winner's y word); yzw unused
+    vec4 p3;  // unused
+} pc;
+
+vec2 ndc_to_uv(vec2 n) { return vec2(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5); }  // Metal: NDC y up, texture y down
+
+// Where the camera alone had the point at `uv` (depth z) in the previous frame, minus uv (content UV); false: behind it.
+bool camera_motion(mat4 cur_to_prev, vec2 uv, float z, out vec2 cam_mv) {
+    const vec4 cp = cur_to_prev * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0);
+    cam_mv = vec2(0.0);
+    if (cp.w <= 1e-7) return false;
+    cam_mv = ndc_to_uv(cp.xy / cp.w) - uv;
+    return true;
+}
+
+// Does the motion vector m match the camera-only motion cam (both content UV, size: content pixels)? 1 yes, 2 with the
+// opposite sign, 0 no.
+int fit(vec2 m, vec2 cam, vec2 size) {
+    const float cm = length(cam * size);
+    if (length((m - cam) * size) < 0.25 * cm) return 1;
+    if (length((m + cam) * size) < 0.25 * cm) return 2;
+    return 0;
+}
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 cs = ivec2(pc.p0.xy);
+    if (p.x >= cs.x || p.y >= cs.y) return;
+    const float depth = texelFetch(u_depth, ivec3(p, 0), 0).r;
+    const vec2 mv = unpackHalf2x16(texelFetch(u_mv, ivec3(p, 0), 0).r);
+    const vec2 uv = (vec2(p) + 0.5) / pc.p0.xy;
+    vec2 disp = pc.p0.z * mv;
+    const bool second_run = pc.p2.x > 0.5;
+    const uvec2 addr = floatBitsToUint(pc.p1.xy);
+    if (addr != uvec2(0u)) {
+        LateParams lp = LateParams(addr);
+        const vec4 lpp = lp.p;
+        const vec4 lpq = lp.q;
+        const mat4 c2p = lp.cur_to_prev;
+        // Reversed Z without a far plane: distance = near / depth.
+        const bool near_field = depth > 0.0 && lpp.y / depth < lpp.z;
+        vec2 cam_mv;
+        if (!near_field && camera_motion(c2p, uv, depth, cam_mv)) {
+            if (lpq.x < 0.5) {
+                const vec4 ct = lp.cur_to_target * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+                if (ct.w > 1e-7) {
+                    const vec2 own = mv - cam_mv;  // the pixel's own motion
+                    disp = (ndc_to_uv(ct.xy / ct.w) - uv) + lpp.x * own;
+                }
+            }
+            // The check, one pixel in 64 that the camera moved more than 2 pixels (first run only: counted once).
+            if (!second_run && (p.x & 7) == 0 && (p.y & 7) == 0 && length(cam_mv * pc.p0.xy) > 2.0) {
+                const int f0 = fit(mv, cam_mv, pc.p0.xy);
+                atomicAdd(lp.samples, 1u);
+                if (f0 == 1) atomicAdd(lp.agree, 1u);
+                else if (f0 == 2) atomicAdd(lp.flipped, 1u);
+                if (lpq.y > 0.5) {
+                    // The other pairing's snapshot at the same place, with its own depth.
+                    const ivec2 pa = clamp(ivec2(uv * lpq.zw), ivec2(0), ivec2(lpq.zw) - 1);
+                    const float za = texelFetch(u_alt_depth, ivec3(pa, 0), 0).r;
+                    const vec2 mva = unpackHalf2x16(texelFetch(u_alt_mv, ivec3(pa, 0), 0).r);
+                    vec2 cam_a;
+                    const bool near_a = za > 0.0 && lpp.y / za < lpp.z;
+                    if (!near_a && camera_motion(c2p, uv, za, cam_a) && length(cam_a * pc.p0.xy) > 2.0) {
+                        const bool ok_cur = f0 == 1;
+                        const bool ok_alt = fit(mva, cam_a, pc.p0.xy) == 1;
+                        atomicAdd(lp.alt_samples, 1u);
+                        if (ok_alt) atomicAdd(lp.alt_agree, 1u);
+                        if (ok_cur && !ok_alt) atomicAdd(lp.only_cur, 1u);
+                        else if (ok_alt && !ok_cur) atomicAdd(lp.only_alt, 1u);
+                    }
+                }
+            }
+        }
+    }
+    const vec2 tgt = (uv + disp) * pc.p0.xy;
+    const ivec2 q = ivec2(floor(tgt));
+    if (q.x < 0 || q.y < 0 || q.x >= cs.x || q.y >= cs.y) return;
+    const float d = pc.p0.w < 0.5 ? 1.0 - depth : depth;
+    const uint key = min((floatBitsToUint(clamp(d, 0.0, 1.0)) >> 16) + 1u, 0xFFFFu);
+    const uint wx = (key << 16) | (packHalf2x16(vec2(disp.x, 0.0)) & 0xFFFFu);
+    if (!second_run) {
+        imageAtomicMax(o_fx, ivec3(q, 0), wx);
+    } else if (imageLoad(o_fx, ivec3(q, 0)).r == wx) {
+        imageStore(o_fy, ivec3(q, 0), uvec4((key << 16) | (packHalf2x16(vec2(disp.y, 0.0)) & 0xFFFFu)));
+    }
+}

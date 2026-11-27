@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed-icon layer (Android 13+): the foreground shapes in one colour; the launcher tints it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path
+        android:pathData="M26,43H32M26,54H32M26,65H32M76,43H82M76,54H82M76,65H82M43,26V32M54,26V32M65,26V32M43,76V82M54,76V82M65,76V82"
+        android:strokeWidth="3"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M37,32H71A5,5 0,0 1,76 37V71A5,5 0,0 1,71 76H37A5,5 0,0 1,32 71V37A5,5 0,0 1,37 32Z"
+        android:strokeWidth="3"
+        android:strokeColor="#FFFFFFFF" />
+    <path
+        android:pathData="M41,46L49.5,54L41,62M54,63H67"
+        android:strokeWidth="4.5"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

@@ -1,0 +1,94 @@
+#version 460
+// wg_probe.comp: does a driver keep every invocation's values intact when more invocations are alive at once than
+// it sized its per-invocation storage for? rt_probe wgtest=<groups> runs it (see rt_probe.cpp).
+//
+// Each invocation computes 16 values, parks them over a barrier and a buffer load, and folds them into one word
+// the CPU can recompute. On Turnip, IR3_SHADER_DEBUG=spillall makes the compiler keep such values in "private
+// memory", a buffer the driver sizes from fibers_per_sp in its device table: if the GPU runs more invocations at
+// once than that table says, two invocations share a slot and the folded word comes out wrong.
+//
+// kSpin (rt_probe wgspin=1|2): the cooperation pattern of Mesa's morton_sort.comp, which Turnip's structure builds
+// hang in from 9 work groups on. One group (1 = the first, 2 = the last) works through 16 rounds of barriers and
+// then raises a flag; in every other group invocation 0 spins on that flag while the rest of the group sits at a
+// barrier. 2 hangs as soon as the GPU cannot start the last group while the others spin (how many groups it keeps
+// alive at once); 1 hangs if spinning groups keep a group parked at a barrier from being resumed.
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x_id = 0) in;                      // invocations per work group
+layout(constant_id = 1) const uint kBarriers = 1u;   // 0 = no barrier(): work groups need not stay whole
+layout(constant_id = 2) const uint kSpin = 0u;
+layout(set = 0, binding = 0, std430) buffer Out { uint v[]; } outb;            // 2 words per invocation
+layout(set = 0, binding = 1, std430) readonly buffer In { uint seed[256]; } inb;
+// WG_SHARED_WORDS (run_rt_probe.py --wg-shared N): words of shared memory per work group. Mesa's sort declares 8212
+// bytes (2053 words); how many groups a GPU keeps alive at once may depend on it.
+#ifndef WG_SHARED_WORDS
+#define WG_SHARED_WORDS 1024
+#endif
+shared uint s_val[WG_SHARED_WORDS];
+
+uint hash(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+
+// run_rt_probe.py --wg-live: 256 more values (v_0 .. v_255) kept alive over the barrier and the load, written into
+// the two marked places by the build script (glslang's preprocessor cannot paste numbers into names). That is more
+// than a fiber has registers for (48 vec4), so the compiler has to park some in the driver's "private memory": the
+// check then covers that memory too, without relying on a debug option of the driver.
+
+void main() {    const uint gid = gl_GlobalInvocationID.x, lid = gl_LocalInvocationID.x, n = gl_WorkGroupSize.x;
+    if (kSpin != 0u) {
+        const uint flag = gl_NumWorkGroups.x * n * 2u;  // one word after the results
+        const uint worker = kSpin == 1u ? 0u : gl_NumWorkGroups.x - 1u;
+        if (gl_WorkGroupID.x == worker) {
+            uint x = hash(gid);
+            for (uint r = 0u; r < 16u; ++r) {
+                s_val[lid] = x;
+                barrier();
+                x = hash(x ^ s_val[(lid + 1u) % n]);
+                barrier();
+            }
+            if (lid == 0u) {
+                atomicStore(outb.v[flag], 1u, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                            gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+            }
+            outb.v[gid * 2u] = x;
+            outb.v[gid * 2u + 1u] = 1u;
+        } else {
+            if (lid == 0u) {
+                while (atomicLoad(outb.v[flag], gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                                  gl_SemanticsAcquire | gl_SemanticsMakeVisible) == 0u) {}
+            }
+            barrier();
+            outb.v[gid * 2u] = 7u;
+            outb.v[gid * 2u + 1u] = 2u;
+        }
+        return;
+    }
+    const uint a0 = hash(gid * 16u), a1 = hash(gid * 16u + 1u), a2 = hash(gid * 16u + 2u), a3 = hash(gid * 16u + 3u);
+    const uint a4 = hash(gid * 16u + 4u), a5 = hash(gid * 16u + 5u), a6 = hash(gid * 16u + 6u);
+    const uint a7 = hash(gid * 16u + 7u), a8 = hash(gid * 16u + 8u), a9 = hash(gid * 16u + 9u);
+    const uint a10 = hash(gid * 16u + 10u), a11 = hash(gid * 16u + 11u), a12 = hash(gid * 16u + 12u);
+    const uint a13 = hash(gid * 16u + 13u), a14 = hash(gid * 16u + 14u), a15 = hash(gid * 16u + 15u);
+    //@WG_LIVE_DECL@
+    // The first n words and, when the array is at least twice the group, its last n words: a group whose share of
+    // the GPU's shared memory is cut short loses the tail.
+    const bool tail = uint(WG_SHARED_WORDS) >= 2u * n;
+    s_val[lid] = a0 ^ a7;
+    if (tail) s_val[uint(WG_SHARED_WORDS) - 1u - lid] = a1 ^ a9;
+    if (kBarriers != 0u) barrier();
+    uint acc = inb.seed[gid & 255u];
+    uint neighbour = 0u;
+    if (kBarriers != 0u) {
+        neighbour = s_val[(lid + 1u) % n];
+        if (tail) neighbour += 3u * s_val[uint(WG_SHARED_WORDS) - 1u - (lid + 1u) % n];
+    }
+    if (kBarriers != 0u) barrier();
+    acc = acc * 31u + a0; acc = acc * 31u + a1; acc = acc * 31u + a2; acc = acc * 31u + a3;
+    acc = acc * 31u + a4; acc = acc * 31u + a5; acc = acc * 31u + a6; acc = acc * 31u + a7;
+    acc = acc * 31u + a8; acc = acc * 31u + a9; acc = acc * 31u + a10; acc = acc * 31u + a11;
+    acc = acc * 31u + a12; acc = acc * 31u + a13; acc = acc * 31u + a14; acc = acc * 31u + a15;
+    //@WG_LIVE_FOLD@
+    outb.v[gid * 2u] = acc;
+    outb.v[gid * 2u + 1u] = neighbour;
+}

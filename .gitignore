@@ -1,0 +1,49 @@
+# Game files (read-only junction and extracted local copies). Never commit anything from the game.
+game/
+work/
+extracted/
+
+# Toolchain downloaded by tools/toolchain.py (JDK, Kotlin, Android SDK / NDK, embeddable Python)
+.deps/
+
+# Signing keys (the debug key lives in work/debug.keystore)
+*.keystore
+*.jks
+
+# Local agent / editor settings
+.claude/settings.local.json
+.vscode/
+
+# Build outputs
+build/
+out/
+*.apk
+*.aab
+*.so
+*.o
+*.obj
+*.a
+*.d
+*.exe
+*.pdb
+
+# Android / Gradle / IDE
+.gradle/
+.idea/
+*.iml
+local.properties
+android-app/**/build/
+android-app/.cxx/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Temporary reports & dumps
+*.log
+*.tmp
+*.bin
+*.metallib
+*.spv

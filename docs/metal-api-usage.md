@@ -1,0 +1,237 @@
+# Использование Metal API и шейдеров в Cyberpunk 2077 (macOS ARM64)
+
+- **C/ObjC импортов из Metal/QuartzCore/CoreGraphics**: 71
+- **Metal-подобных ObjC селекторов**: 27
+- **Встроенных заголовков `MTLB` (metallib) в бинарнике**: 0
+- **Шейдерных строковых литералов в `__cstring`**: 355
+
+## Импорты из графических фреймворков
+
+- `_MTLBinaryArchiveDomain` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommandBufferEncoderInfoErrorKey` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterClipperInvocations` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterClipperPrimitivesOut` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterComputeKernelInvocations` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterFragmentCycles` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterFragmentInvocations` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterFragmentsPassed` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterPostTessellationVertexCycles` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterPostTessellationVertexInvocations` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterRenderTargetWriteCycles` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterSetStageUtilization` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterSetStatistic` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterSetTimestamp` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterTessellationCycles` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterTessellationInputPatches` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterTimestamp` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterTotalCycles` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterVertexCycles` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCommonCounterVertexInvocations` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCopyAllDevices` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal`)
+- `_MTLCopyAllDevicesWithObserver` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal`)
+- `_MTLCounterErrorDomain` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLCreateSystemDefaultDevice` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal`)
+- `_MTLIOErrorDomain` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLLogStateErrorDomain` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_MTLRemoveDeviceObserver` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal`)
+- `_MTLTensorDomain` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_NSDeviceCertificationiPhonePerformanceGaming` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_NSProcessInfoPerformanceProfileDidChangeNotification` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_NSProcessPerformanceProfileDefault` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_NSProcessPerformanceProfileSustained` (`/System/Library/Frameworks/Metal.framework/Versions/A/Metal` weak)
+- `_CACurrentMediaTime` (`/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore`)
+- `_CAFrameRateRangeMake` (`/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore`)
+- `_OBJC_CLASS_$_CAMetalDisplayLink` (`/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore`)
+- `_OBJC_CLASS_$_CAMetalLayer` (`/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore`)
+- `_kCAFilterLinear` (`/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore`)
+- `_kCAGravityResizeAspect` (`/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore`)
+- `_CGAssociateMouseAndMouseCursorPosition` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGColorGetConstantColor` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGColorSpaceCopyICCData` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGColorSpaceCreateWithName` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGColorSpaceRelease` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayBounds` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayCopyAllDisplayModes` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayCopyDisplayMode` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayIOServicePort` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayIsBuiltin` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayIsInMirrorSet` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayModeGetHeight` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayModeGetIOFlags` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayModeGetPixelHeight` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayModeGetPixelWidth` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayModeGetRefreshRate` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayModeGetWidth` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayModeIsUsableForDesktopGUI` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayModeRelease` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayModelNumber` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayPixelsHigh` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayPixelsWide` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplaySerialNumber` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGDisplayVendorNumber` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGEventSourceCreate` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGEventSourceSetLocalEventsSuppressionInterval` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGGetActiveDisplayList` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGMainDisplayID` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_CGWarpMouseCursorPosition` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_kCGColorBlack` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_kCGColorSpaceITUR_2100_PQ` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `_kCGDisplayShowDuplicateLowResolutionModes` (`/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics`)
+- `__ZN3red8DynArrayIN2NS9SharedPtrIN3MTL4HeapEEEE21MoveAfterReallocationEPvS7_jPKv` (`<WEAK_LOOKUP>`)
+
+## Metal / CAMetalLayer ObjC-селекторы
+
+- `URLSessionDidFinishEventsForBackgroundURLSession:`
+- `addLocalMonitorForEventsMatchingMask:handler:`
+- `createMetalLayerWithWidth:height:`
+- `getCurrentDrawable`
+- `getCurrentMTLTexture`
+- `getMetalLayer`
+- `getMetaleDisplayLink`
+- `handleEvent:`
+- `initWithEventType:parameters:relativeTime:duration:`
+- `initWithEvents:parameters:error:`
+- `initWithMetalLayer:`
+- `keyMonitorEvent`
+- `makeMetalLink`
+- `makeMetalLink:`
+- `nextEventMatchingMask:untilDate:inMode:dequeue:`
+- `sendEvent:`
+- `setAcceptsMouseMovedEvents:`
+- `setDrawableSize:`
+- `setKeyMonitorEvent:`
+- `setMaximumDrawableCount:`
+- `setMetaleDisplayLink:`
+- `setupCAMetalLink`
+- `setupCAMetalLink:`
+- `startMetalLink`
+- `stopMetalLink`
+- `textView:menu:forEvent:atIndex:`
+- `window:shouldDragDocumentWithEvent:from:withPasteboard:`
+
+## Найденные встроенные `MTLB` (metallib) сигнатуры
+
+- *(не обнаружено в исполняемом файле; проверить игровые архивы / компиляцию в runtime)*
+
+## Примеры строк, связанных с шейдерами (`__TEXT.__cstring`)
+
+- `  Info::numShaderEntries: [%d]`
+- `.dxil_irconverter_object_shader`
+- `.metal`
+- `/Volumes/NVME/p4/R6.Release/dev/src/common/shaderCache/src/shaderCacheManager.cpp`
+- `/shaders/`
+- `AllowShaderCacheReload`
+- `AppendVertexShaderCustomSlotParams`
+- `BCC_ShaderTable`
+- `ComputeShader`
+- `DenoisingPathTracingShaderMaskAAPL`
+- `DenoisingRayTracingShaderMaskAAPL`
+- `DenoisingRtxdiShaderMaskAAPL`
+- `DenoisingShaderPreferenceAAPL`
+- `DisableShaderOpacityMicromapSupport`
+- `EMaterialShaderTarget`
+- `Editor/ShaderCompiler`
+- `Engine: Failed to initialize shader cache! Do you have a code/data mismatch? E.g., Profiling build with Release data, so the expected cache names don't match`
+- `Engine: Failed to initialize static shader cache!  Do you have a code/data mismatch? E.g., Profiling build with Release data, so the expected cache names don't match`
+- `Expected shader data to remain valid for lifetime of game`
+- `Failed to allocate memory for filter shader data!`
+- `Failed to insert ShaderEntry: [%hs].`
+- `Failed to insert ShaderReflection: [%hs].`
+- `FilterShader`
+- `FilterShaderData`
+- `FilterShaderDataSize`
+- `MSH_PixelShader`
+- `MSH_VertexShader`
+- `MTL4AccelerationStructureBoundingBoxGeometryDescriptor`
+- `MTL4AccelerationStructureCurveGeometryDescriptor`
+- `MTL4AccelerationStructureDescriptor`
+- `MTL4AccelerationStructureGeometryDescriptor`
+- `MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor`
+- `MTL4AccelerationStructureMotionCurveGeometryDescriptor`
+- `MTL4AccelerationStructureMotionTriangleGeometryDescriptor`
+- `MTL4AccelerationStructureTriangleGeometryDescriptor`
+- `MTL4Archive`
+- `MTL4ArgumentTable`
+- `MTL4ArgumentTableDescriptor`
+- `MTL4BinaryFunction`
+- `MTL4BinaryFunctionDescriptor`
+- `MTL4CommandAllocator`
+- `MTL4CommandAllocatorDescriptor`
+- `MTL4CommandBuffer`
+- `MTL4CommandBufferOptions`
+- `MTL4CommandEncoder`
+- `MTL4CommandQueue`
+- `MTL4CommandQueueDescriptor`
+- `MTL4CommitFeedback`
+- `MTL4CommitOptions`
+- `MTL4Compiler`
+- `MTL4CompilerDescriptor`
+- `MTL4CompilerTask`
+- `MTL4CompilerTaskOptions`
+- `MTL4ComputeCommandEncoder`
+- `MTL4ComputePipelineDescriptor`
+- `MTL4CounterHeap`
+- `MTL4CounterHeapDescriptor`
+- `MTL4FXFrameInterpolatorDescriptor`
+- `MTL4FXSpatialScalerDescriptor`
+- `MTL4FXTemporalDenoisedScalerDescriptor`
+- `MTL4FXTemporalScalerDescriptor`
+- `MTL4FunctionDescriptor`
+- `MTL4IndirectInstanceAccelerationStructureDescriptor`
+- `MTL4InstanceAccelerationStructureDescriptor`
+- `MTL4LibraryDescriptor`
+- `MTL4LibraryFunctionDescriptor`
+- `MTL4MachineLearningCommandEncoder`
+- `MTL4MachineLearningPipelineDescriptor`
+- `MTL4MachineLearningPipelineReflection`
+- `MTL4MachineLearningPipelineState`
+- `MTL4MeshRenderPipelineDescriptor`
+- `MTL4PipelineDataSetSerializer`
+- `MTL4PipelineDataSetSerializerDescriptor`
+- `MTL4PipelineDescriptor`
+- `MTL4PipelineOptions`
+- `MTL4PipelineStageDynamicLinkingDescriptor`
+- `MTL4PrimitiveAccelerationStructureDescriptor`
+- `MTL4RenderCommandEncoder`
+- `MTL4RenderPassDescriptor`
+- `MTL4RenderPipelineBinaryFunctionsDescriptor`
+- `MTL4RenderPipelineColorAttachmentDescriptor`
+- `MTL4RenderPipelineColorAttachmentDescriptorArray`
+- `MTL4RenderPipelineDescriptor`
+- `MTL4RenderPipelineDynamicLinkingDescriptor`
+- `MTL4SpecializedFunctionDescriptor`
+- `MTL4StaticLinkingDescriptor`
+- `MTL4StitchedFunctionDescriptor`
+- `MTL4TileRenderPipelineDescriptor`
+- `MTLAccelerationStructure`
+- `MTLAccelerationStructureBoundingBoxGeometryDescriptor`
+- `MTLAccelerationStructureCommandEncoder`
+- `MTLAccelerationStructureCurveGeometryDescriptor`
+- `MTLAccelerationStructureDescriptor`
+- `MTLAccelerationStructureGeometryDescriptor`
+- `MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor`
+- `MTLAccelerationStructureMotionCurveGeometryDescriptor`
+- `MTLAccelerationStructureMotionTriangleGeometryDescriptor`
+- `MTLAccelerationStructurePassDescriptor`
+- `MTLAccelerationStructurePassSampleBufferAttachmentDescriptor`
+- `MTLAccelerationStructurePassSampleBufferAttachmentDescriptorArray`
+- `MTLAccelerationStructureTriangleGeometryDescriptor`
+- `MTLAllocation`
+- `MTLArchitecture`
+- `MTLArgument`
+- `MTLArgumentDescriptor`
+- `MTLArgumentEncoder`
+- `MTLArrayType`
+- `MTLAttribute`
+- `MTLAttributeDescriptor`
+- `MTLAttributeDescriptorArray`
+- `MTLBinaryArchive`
+- `MTLBinaryArchiveDescriptor`
+- `MTLBinding`
+- `MTLBlitCommandEncoder`
+- `MTLBlitPassDescriptor`
+- `MTLBlitPassSampleBufferAttachmentDescriptor`
+- `MTLBlitPassSampleBufferAttachmentDescriptorArray`
+- `MTLBuffer`
+- `MTLBufferBinding`
+- `MTLBufferLayoutDescriptor`

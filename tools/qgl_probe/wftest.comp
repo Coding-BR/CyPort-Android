@@ -1,0 +1,35 @@
+#version 460
+// qgl_probe wftest: the "waterfall" loop of the game's light-list shaders (WaveReadLaneFirst in a loop that threads
+// leave one group at a time). It only terminates if a subgroup operation inside the loop sees just the threads that
+// are still looping. The loop is bounded here, so a driver that keeps counting the threads that left shows up as
+// "32 iterations" instead of hanging the GPU.
+// Compile: glslc --target-env=vulkan1.2 -O0 wftest.comp -o wftest.spv
+// (run_probe.py wftest also runs it with OpExecutionMode MaximallyReconvergesKHR added.)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(set = 0, binding = 0, std430) buffer Out { uint v[]; } o;  // 16 words per thread
+
+void main() {
+    uint li = gl_LocalInvocationIndex;
+    uint key = li / 16u;  // four groups of 16 threads
+    uint iters = 0u;
+    uvec4 seen = uvec4(0u);
+    for (uint guard = 0u; guard < 32u; ++guard) {
+        ++iters;
+        uvec4 bal = subgroupBallot(true);
+        uint first = subgroupBallotFindLSB(bal);
+        uint lead = subgroupBroadcast(key, first);
+        if (lead == key) {
+            seen = bal;
+            break;
+        }
+    }
+    uint base = li * 16u;
+    o.v[base + 0u] = iters;   // expected: key + 1
+    o.v[base + 1u] = seen.x;  // expected: only the threads of groups >= key
+    o.v[base + 2u] = seen.y;
+    o.v[base + 3u] = key;
+    o.v[base + 15u] = 0xD0D0u;
+}

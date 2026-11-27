@@ -1,0 +1,215 @@
+#pragma once
+
+#include <string>
+
+#include "../../loader/symbol_resolver.hpp"
+#include "../vulkan/vk_context.hpp"
+
+namespace cyport::gfx::metal {
+
+// Initializes the Metal->Vulkan translation layer against an initialized VkContext
+// and registers MTLCreateSystemDefaultDevice, MTLCopyAllDevices, and all MTL*/CAMetalLayer
+// Objective-C classes and selectors into objc_runtime and SymbolResolver.
+void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* vk_ctx);
+
+struct MetalPerfStats {
+    uint64_t total_frames = 0;
+    uint64_t total_draws = 0;
+    uint32_t fps_x10 = 0;
+    uint32_t draws_per_sec = 0;
+    int64_t last_present_ns = 0;       // steady_clock time of the last present (0 = none yet)
+    bool surface_lost = false;         // app in the background: no presents expected
+    bool compiling_pipeline = false;   // some thread is inside vkCreate*Pipelines right now
+    uint64_t gpu_busy_ns = 0;          // cumulative GPU execution time of our command buffers (timestamps)
+    // Cumulative time the GPU had our work, from the CPU side (max(submit, previous completion) -> completion of each
+    // command buffer). Always collected, unlike the timestamps (performance diagnostics only): the HUD's GPU load
+    // when kgsl sysfs is closed to apps.
+    uint64_t gpu_queue_busy_ns = 0;
+    uint64_t generated_frames = 0;     // frames made by frame generation and presented in addition to total_frames
+    uint32_t gpu_fault_stubs = 0;      // shaders running as stubs after GPU faults (gpu_faults.txt): picture incomplete
+};
+
+void get_perf_stats(MetalPerfStats& out);
+
+// Android surface lifecycle (any thread; JNI). surface_lost(): the SurfaceView went away (app in the
+// background): nextDrawable returns nil until surface_available() hands over the new window (acquired by
+// the caller, ownership passes to the Metal layer), which is then swapped in on the render thread.
+void surface_lost();
+void surface_available(ANativeWindow* window);
+// The same window now has buffers of another size (the launcher switched between "render size, the phone scales" and
+// "output size, the runtime upscales"): the swapchain is rebuilt at that size at the next drawable, and frames are
+// composited into it whenever it differs from the game's own size.
+void surface_resized(uint32_t width, uint32_t height);
+
+// Shader bring-up diagnostics. Must be set before register_metal_framework().
+struct MetalDebugOptions {
+    // Directory for shader dumps (empty = no dumps). Vertex/fragment functions used in a
+    // swapchain render pass are always dumped here as <seq>_<name>_<stage>_<hash>.{spv,air.bc}.
+    std::string dump_dir;
+    // Additionally dump AIR bitcode of every function whose AIR->SPIR-V lowering fell back to a stub.
+    bool dump_all_fallback_air = false;
+    // In swapchain passes, draws whose fragment shader is a fallback stub use a fullscreen-triangle
+    // vertex stub instead of the real vertex shader. Expected result: magenta screen when the
+    // swapchain/present path works (isolates "present broken" vs "vertex shader broken").
+    bool swap_fullscreen_debug_vs = false;
+    // Persistent VkPipelineCache file (empty = in-memory only). Loaded at register_metal_framework().
+    std::string pipeline_cache_path;
+    // Forensic GPU breadcrumbs: after every dispatch / render pass the GPU writes a sequence number (fill behind an
+    // execution barrier), so a DEVICE_LOST report names the faulting unit; per-unit timestamps in every frame.
+    // Costs GPU time (serializes the GPU at every unit). Off: timestamps only, sampled every 8th frame.
+    bool gpu_breadcrumbs = false;
+    // Performance diagnostics (launcher switch): sampled GPU timestamps ("GPU profile" / "GPU top" log lines),
+    // driver shader statistics and ir3 dumps of hot pipelines. Off removes their GPU and CPU cost.
+    bool perf_diagnostics = true;
+    // Present-time upscaler (launcher choice): when the game's drawable is smaller than the Android surface, the
+    // frame is scaled into the swapchain with 0 = bilinear blit, 1 = AMD FSR 1 (EASU + RCAS), 2 = Qualcomm SGSR 1.
+    uint32_t output_upscaler = 0;
+    // PSO library (empty = off): every pipeline state the game creates is recorded here, version independent,
+    // so warm_up_pipelines() can rebuild them into the VkPipelineCache before the game starts.
+    std::string pso_library_dir;
+    // Measurement only (marker file cyport_gbuffer_null_fs): G-buffer pipelines (depth + >= 3 colors, the first
+    // A2R10G10B10_UNORM)
+    // get a constant fragment shader with the same varyings, to measure what the game's fragment shaders cost there.
+    // The picture is wrong while it is on.
+    bool gbuffer_null_fs = false;
+    // Measurement only (marker file cyport_gbuffer_null_vs): the same pipelines get a vertex shader that puts every
+    // vertex outside the clip volume and a fragment shader without inputs, so only the fixed cost of each draw is
+    // left. Nothing of the G-buffer is drawn while it is on.
+    bool gbuffer_null_vs = false;
+    // The game's MetalFX frame generation (docs/metalfx_frame_interpolation.md). Up to 0.1.197 the words of the marker
+    // file cyport_metalfx_framegen changed these values; since 0.1.198 nothing does (the runner leaves the
+    // defaults), the other paths stay for a later setting. Extrapolation on / off is not here since 0.1.202: it is the
+    // player's setting (set_game_fg), which the launcher sends before the game starts - the value here, applied at
+    // start, overwrote it (0.1.201: extrapolation switched off in the launcher came back on with every start).
+    // Extrapolation: each real frame is shown at the game's own clock (its time steps summed) plus a latency that
+    // covers the recent frames, so the picture advances on screen as it advanced in the game (0.1.165). false
+    // ("untimed") = shown as soon as the GPU finished it.
+    bool mtlfx_fg_timed = true;
+    // Battery saver ("eco"): while the game's frame generation runs, game frames are limited to a whole number of
+    // display refreshes per shown frame (on 120 Hz: 30 / 20 / 15 game fps = 60 / 40 / 30 shown), picked from the
+    // measured GPU load so it stays below ~75%, and moved down / up as the phone heats up and cools down. Less GPU work
+    // for about the picture rate the game had without frame generation.
+    bool mtlfx_fg_eco = false;
+    // Experimental (marker file cyport_heap_placement, docs/optimization-audit-4.md P6): resources the game makes
+    // from an automatic MTLHeap are placed in memory blocks the heap owns; with the word "alias" in the file,
+    // makeAliasable also lets later resources of the heap reuse their memory (as on a Mac). 0.1.177 / 0.1.178 had both
+    // on by default and showed garbage on world textures in a run (log 212245). Off: every heap resource gets its own
+    // allocation and makeAliasable does nothing, as up to 0.1.176.
+    bool heap_placement = false;
+    bool heap_aliasing = false;
+    // Texture memory pool (docs/optimization-audit-5.md P10): textures up to 4 MiB the game streams in (no
+    // RenderTarget / ShaderWrite usage, not from an MTLHeap) share 32 MiB memory blocks instead of one
+    // vkAllocateMemory each; a freed range is zeroed on the GPU before reuse. false = the marker file
+    // cyport_no_texture_pool (one allocation per texture, as up to 0.1.188).
+    bool texture_pool = true;
+    // DIAGNOSTIC (marker file cyport_sync_test, idle black silhouettes, docs/optimization-audit-4.md P6): sites of
+    // an extra full barrier, bits 1 = before every render pass, 2 = after every render pass, 4 = before every
+    // dispatch, 8 = before every blit copy (word "barriers" = all four); 16 = at every render pass start only what the
+    // pass's external dependency lacks. sync_test_serial: recording into command buffers serialized by one lock.
+    // Off by default.
+    uint32_t sync_test_sites = 0;
+    bool sync_test_serial = false;
+    // DIAGNOSTIC (marker file cyport_no_depth_clamp, 0.1.195, black strands over trees on Turnip only):
+    // setDepthClipMode:Clamp is ignored and geometry outside the depth range is clipped, as on Qualcomm's driver
+    // (it has no dynamic depth clamp). Pipelines stay the same (the state is still dynamic, only its value is off).
+    bool depth_clamp = true;
+    // DIAGNOSTIC (marker file cyport_shader_quirks): translate shaders as for Qualcomm's driver on any driver.
+    // Bits as in the shader cache suffix "_q<mask>": 1 = SIMD-group reductions without clustered subgroup operations,
+    // 2 = u64 split by OpUConvert + shift instead of OpBitcast, 8 = broadcasts never read a lane that is not running.
+    // Fog and lighting are wrong on Turnip and right on Qualcomm (2026-11-26); this tells whether Turnip's variant of
+    // the translation is the cause. 0 = what the driver needs (Turnip: none of them).
+    uint32_t force_shader_quirks = 0;
+};
+void set_debug_options(const MetalDebugOptions& opts);
+
+struct PipelineWarmupResult {
+    uint32_t recorded = 0;  // pipeline states in the PSO library
+    uint32_t pending = 0;   // states not yet in the current VkPipelineCache
+    uint32_t built = 0;
+    uint32_t failed = 0;
+    uint32_t skipped = 0;   // a shader of the state is missing from the library
+    double seconds = 0.0;
+};
+// Builds every pipeline recorded in the PSO library that the persisted VkPipelineCache does not contain yet,
+// then saves the cache (so the game's own vkCreate*Pipelines calls are cache hits, not render-thread stalls).
+// Call after register_metal_framework() and before the game creates its first pipeline. Blocks; progress is
+// logged ("PSO warm-up: ...") every 1.5 s.
+PipelineWarmupResult warm_up_pipelines();
+
+// What the runtime is busy with before the game's first frame, for the launcher's on-screen note (the screen is
+// black until then, which looks like a hang during a long PSO warm-up). done / total are 0 for stages without a count.
+enum class StartupStage : int {
+    None = 0,
+    WarmupShaders = 1,    // PSO warm-up: translating / loading the recorded shaders
+    WarmupPipelines = 2,  // PSO warm-up: the driver compiles the recorded pipelines
+    LoadingGame = 3,      // mapping the game image and running its static initializers
+    GameStarting = 4,     // the game's own start-up, until it presents a frame
+};
+void set_startup_stage(StartupStage stage, uint32_t done = 0, uint32_t total = 0);
+void get_startup_progress(int& stage, uint32_t& done, uint32_t& total);
+
+// Frame rate limit of the game (0 = off, otherwise 5..240 fps): nextDrawable waits so that frames start at least
+// 1/fps apart. Any thread, before or while the game runs; takes effect at the next frame.
+void set_fps_limit(uint32_t fps);
+
+// Low latency without frame generation (launcher / in-game panel; off by default since 0.1.198, before that on unless
+// the marker file cyport_no_low_latency existed): the game's next frame starts only as early as the GPU can begin
+// it (the committing thread sleeps after each present by a delay learned from how long the frame's first GPU work
+// queued), so its input is not a GPU frame old when the GPU draws it. Costs fps when the GPU is the limit (logs
+// 204159 / 204758: ~6 fps). Any thread, before or while the game runs; takes effect at the next frame.
+void set_low_latency(bool on);
+
+// The game's own frame generation (its "MetalFX" Frame Generation setting; docs/metalfx_frame_interpolation.md,
+// section 9), launcher / in-game panel, any thread, before or while the game runs; takes effect at the next frame.
+// engine: what makes the generated frame -
+//   0 = auto: by the game's motion vectors when the frame has them (MetalFX upscaler on), else by the camera;
+//   1 = camera reprojection (the camera matrices and depth; objects that move by themselves stay where they are);
+//   2 = the game's motion vectors (taken from the MetalFX upscaler; camera reprojection when there are none);
+//   3 = LSFG (the player's Lossless.dll) on the game's frame without the interface: always interpolation; frames it
+//       cannot make (no DLL, engine not ready) are made by motion vectors or the camera.
+// extrapolate: true = the generated frame continues the motion past the real frame and is shown after it (no added
+// latency); false = the frame halfway between the previous and the real frame, shown before it (half a game frame of
+// latency, no guessing). Ignored by LSFG.
+void set_game_fg(uint32_t engine, bool extrapolate);
+// One line for the in-game panel: which generator made the recent generated frames, "" when the game's frame
+// generation has not run in this session.
+std::string game_fg_status_text();
+
+// Present-time upscaler, changed while the game runs (in-game settings panel; any thread). They take effect at the
+// next present, and only while the game's frame is composited into a larger swapchain (launched with an upscaler).
+void set_present_upscaler(uint32_t mode);                 // 0 = bilinear blit, 1 = FSR 1, 2 = SGSR 1
+// amount 0..1 (soft..sharp) for upscaler `mode` (1 or 2). FSR 1: RCAS sharpness 2..0 stops (0.9 = its default 0.2);
+// SGSR 1: edge sharpness 1..2 (1.0 = the reference 2.0). May be called before the game starts.
+void set_present_sharpness(uint32_t mode, float amount);
+struct PresentUpscaleState {
+    uint32_t mode = 0;        // upscaler in use (0..2)
+    bool upscaling = false;   // the last present scaled the frame up: the mode and sharpness have an effect
+    uint32_t src_w = 0, src_h = 0, dst_w = 0, dst_h = 0;  // game frame -> rectangle in the swapchain (0 = no composite)
+};
+void get_present_upscale_state(PresentUpscaleState& out);
+
+// The app went to the background (Android onPause): pipelines compiled since the last save are written to the
+// VkPipelineCache file on a worker thread, because the process may be killed while it is not visible.
+void on_app_background();
+// Orderly exit requested by the launcher (Back twice / the game returned): saves the pipeline cache if it has new
+// entries and flushes the log. Blocks until both are on disk (bounded by the cache write); the caller then ends
+// the process.
+void shutdown_flush();
+
+// Maps Apple MTLPixelFormat enum to VkFormat (unmapped formats log once and return RGBA8Unorm).
+VkFormat mtl_pixel_format_to_vk(uint64_t mtl_fmt);
+// Metal enum name without the "MTLPixelFormat" prefix ("?" when unknown).
+const char* mtl_pixel_format_name(uint64_t mtl_fmt);
+
+// Diagnostics: "MTLBuffer(len=..) +0x.." when `p` points into the CPU mapping (contents) of a live MTLBuffer,
+// "not in an MTLBuffer" otherwise.
+std::string describe_host_pointer(const void* p);
+
+// Crash forensics (called from the SIGSEGV handler): prints every vkCreate*Pipelines call in flight
+// ("PIPELINE IN FLIGHT ...": stages, shader tags, pipeline state) through `emit`, and writes the SPIR-V
+// and source AIR of the crashing thread's pipeline to <dump_dir>/crash_<stage>_<hash>.spv / .air.bc
+// (dump_dir may be null).
+// Uses no locks or allocation.
+void report_pipelines_in_flight(int crash_tid, const char* dump_dir, void (*emit)(const char*));
+
+}  // namespace cyport::gfx::metal

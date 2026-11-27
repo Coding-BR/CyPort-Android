@@ -1,0 +1,70 @@
+#version 460
+// qgl_probe selftest: the mechanisms every translated shader relies on, checked on the GPU against values the probe
+// computes on the CPU. Compile: glslc --target-env=vulkan1.2 -O0 selftest.comp -o selftest.spv
+//   - 168 bytes of push constants as 21 x u64 (PushConstantsData), changed between dispatches of one command buffer
+//   - u64 <-> 2 x u32 (OpBitcast, the form of the address guard) and the guard's compare / select
+//   - 64-bit add / multiply / shift
+//   - buffer device addresses: load of an address from memory, load through it, indexed load, store
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 1) in;
+
+layout(push_constant, scalar) uniform PC { uint64_t m[21]; } pc;
+layout(set = 0, binding = 0, scalar) buffer Out { uint64_t v[192]; } o;
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32s { uint d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64s { uint64_t d[]; };
+
+void main() {
+    const uint base = uint(pc.m[9]) * 64u;  // one block of results per dispatch
+    for (uint i = 0u; i < 21u; ++i) o.v[base + i] = pc.m[i];
+
+    uvec2 h = unpackUint2x32(pc.m[3]);
+    o.v[base + 21u] = uint64_t(h.x);
+    o.v[base + 22u] = uint64_t(h.y);
+    o.v[base + 23u] = packUint2x32(uvec2(h.x + 1u, h.y));
+    bool valid = h.y < 256u && (h.y != 0u || h.x >= 524288u);
+    o.v[base + 24u] = valid ? uint64_t(1) : uint64_t(0);
+
+    U64s table = U64s(pc.m[4]);
+    uint64_t a = table.d[1];
+    o.v[base + 25u] = a;
+    U32s data = U32s(a);
+    o.v[base + 26u] = uint64_t(data.d[0]);
+    o.v[base + 27u] = uint64_t(data.d[3]);
+
+    o.v[base + 28u] = pc.m[5] + pc.m[6];
+    o.v[base + 29u] = pc.m[5] * uint64_t(24);
+    o.v[base + 30u] = pc.m[5] << 3;
+
+    uint idx = uint(pc.m[7]);
+    U32s elem = U32s(a + uint64_t(idx) * uint64_t(4));
+    o.v[base + 31u] = uint64_t(elem.d[0]);
+
+    // The guard itself, as air_to_spirv.cpp emits it: redirect an invalid address to the "null" buffer.
+    uvec2 n = unpackUint2x32(pc.m[10]);
+    uvec2 g = unpackUint2x32(pc.m[11]);
+    bool ok = g.y < 256u && (g.y != 0u || g.x >= 524288u);
+    uint64_t guarded = packUint2x32(uvec2(ok ? g.x : n.x + (g.x & 524287u), ok ? g.y : n.y));
+    o.v[base + 32u] = guarded;
+    o.v[base + 33u] = uint64_t(U32s(guarded).d[0]);
+
+    // The same split and join without OpBitcast: convert + shift (what the translator falls back to).
+    uint lo = uint(pc.m[3]);
+    uint hi = uint(pc.m[3] >> 32);
+    o.v[base + 34u] = uint64_t(lo);
+    o.v[base + 35u] = uint64_t(hi);
+    o.v[base + 36u] = (uint64_t(hi) << 32) | uint64_t(lo + 1u);
+    // Bitcast of a value that does not come straight from a push constant, and of a vector built in the shader.
+    uint64_t sum = pc.m[5] + pc.m[6];
+    uvec2 hs = unpackUint2x32(sum);
+    o.v[base + 37u] = uint64_t(hs.x);
+    o.v[base + 38u] = uint64_t(hs.y);
+    o.v[base + 39u] = packUint2x32(uvec2(lo, hi));
+    uvec2 hm = unpackUint2x32(a);  // loaded from memory
+    o.v[base + 40u] = uint64_t(hm.x);
+
+    U32s sink = U32s(pc.m[8]);
+    sink.d[uint(pc.m[9])] = 0xC0FFEEu + uint(pc.m[9]);
+}

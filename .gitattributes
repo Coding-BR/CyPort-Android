@@ -1,0 +1,14 @@
+# Normalise text files to LF in the repository; check out with the platform's default, except where a
+# fixed ending is required.
+* text=auto
+
+# Shell scripts must keep LF (a CRLF breaks the shebang); Windows batch files need CRLF.
+*.sh  text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Never touch binary files.
+*.png binary
+*.jpg binary
+*.zip binary
+*.jar binary

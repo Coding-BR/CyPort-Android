@@ -1,0 +1,159 @@
+#version 460
+// rt_probe.comp: the ray-query workload of rt_probe.cpp. One invocation = one pixel = one camera ray, then (by mode)
+// a second ray: from the hit point towards the sun (a shadow ray, any hit ends it), from the hit point in a
+// cosine-weighted random direction (the incoherent kind that ambient occlusion, GI and rough reflections trace), or
+// the camera ray once more (modes 3-5 exist to find out what about a second query a driver cannot take).
+// Built by run_rt_probe.py: glslc --target-env=vulkan1.2 -O -mfmt=num rt_probe.comp -o rt_probe.spv.inc
+#extension GL_EXT_ray_query : require
+// AS_MODE (run_rt_probe.py --as-mode N): how the top-level structure reaches the query. 0 = a descriptor,
+// 1 = its 64-bit device address from the push constants (OpConvertUToAccelerationStructureKHR), 2 = either, chosen
+// at run time by pc.as.x (two rayQueryInitialize on one query, in the arms of a branch), 3 = as 1 without a
+// bitcast, 4 = element pc.as.x of a descriptor array.
+#ifndef AS_MODE
+#define AS_MODE 0
+#endif
+// Q_MODE (run_rt_probe.py --q-mode N): how many query objects the shader has. 0 = one per trace() call site (the
+// function is inlined, so three), 1 = a single query in main() that a loop initializes again for the second ray:
+// the shape the runtime's translator gives a ray-generation kernel.
+#ifndef Q_MODE
+#define Q_MODE 0
+#endif
+#if Q_MODE != 0 && AS_MODE != 0
+#error "Q_MODE 1 takes the structure from the descriptor only"
+#endif
+#if AS_MODE != 0
+#extension GL_ARB_gpu_shader_int64 : require
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, std430) buffer Out { uint px[]; } outb;  // bit 0: camera ray hit, bit 1: second ray hit
+#if AS_MODE == 4
+layout(set = 0, binding = 2) uniform accelerationStructureEXT tlas_array[4];  // every slot holds the same structure
+#endif
+layout(push_constant) uniform PC {
+    vec4 eye;
+    vec4 fwd;
+    vec4 right;  // scaled by tan(fov / 2) * aspect
+    vec4 up;     // scaled by tan(fov / 2)
+    uvec4 cfg;   // width, height, mode, boxes per BLAS. Mode: 0 camera ray only; a second ray where the camera ray
+                 // hit: 1 shadow, 2 diffuse, 3 the camera ray again; a second ray for every pixel: 4 the camera ray
+                 // again, 5 shadow (from 4 units along the camera ray where that one missed)
+    uvec4 as;    // yz: the top-level structure's device address (low, high), the way a Metal gpuResourceID read
+                 // from a buffer would reach the shader; x: AS_MODE 2 uses the address when it is not 0
+} pc;
+
+// rt_probe.cpp emits every box as 6 faces of 2 triangles in this order, and the ground quad after all boxes.
+const vec3 kFaceNormal[6] = vec3[6](vec3(0, -1, 0), vec3(0, 1, 0), vec3(-1, 0, 0), vec3(1, 0, 0), vec3(0, 0, -1),
+                                    vec3(0, 0, 1));
+
+uint hash(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+
+// The stand-in for the game's any-hit functions (alpha test): candidates reach it only when the geometry was built
+// without the OPAQUE flag (opaque=0), and a ray-query port has to run it right in the query's loop.
+bool passes_alpha_test(vec2 b, uint p) { return fract(b.x * 7.0 + b.y * 13.0 + float(p & 15u) * 0.37) > 0.25; }
+
+// Fills in the second ray of the pixel; false = the mode traces none here.
+bool second_ray(bool hit, vec3 d, float t, uint prim, uvec2 id, out vec3 o, out vec3 dir, out uint flags) {
+    const uint mode = pc.cfg.z;
+    o = pc.eye.xyz;
+    dir = d;
+    flags = 0u;
+    if (mode == 0u || (mode <= 3u && !hit)) return false;
+    if (mode == 3u || mode == 4u) return true;
+    const vec3 n = !hit ? vec3(0, 1, 0) : prim >= pc.cfg.w * 12u ? vec3(0, 1, 0) : kFaceNormal[(prim % 12u) / 2u];
+    o = pc.eye.xyz + d * (hit ? t : 4.0) + n * 2e-3;
+    if (mode == 2u) {
+        const uint h = hash(id.x + id.y * 4099u);
+        const float u1 = float(h & 0xFFFFu) / 65536.0, phi = 6.2831853 * float(h >> 16) / 65536.0;
+        const vec3 a = abs(n.y) > 0.5 ? vec3(1, 0, 0) : vec3(0, 1, 0);
+        const vec3 tx = normalize(cross(a, n)), ty = cross(n, tx);
+        const float r = sqrt(u1);
+        dir = tx * (r * cos(phi)) + ty * (r * sin(phi)) + n * sqrt(1.0 - u1);
+    } else {
+        dir = normalize(vec3(0.35, 0.8, 0.45));
+        flags = gl_RayFlagsTerminateOnFirstHitEXT;
+    }
+    return true;
+}
+
+#if Q_MODE == 0
+// The hit distance, or -1.
+float trace(vec3 o, vec3 d, uint flags, out uint prim) {
+    rayQueryEXT q;
+#if AS_MODE == 0
+    rayQueryInitializeEXT(q, tlas, flags, 0xFFu, o, 1e-3, d, 1e5);
+#elif AS_MODE == 1
+    rayQueryInitializeEXT(q, accelerationStructureEXT(packUint2x32(pc.as.yz)), flags, 0xFFu, o, 1e-3, d, 1e5);
+#elif AS_MODE == 3  // as 1, the address put together without a bitcast (convert + shift)
+    rayQueryInitializeEXT(q, accelerationStructureEXT(uint64_t(pc.as.y) | (uint64_t(pc.as.z) << 32)), flags, 0xFFu,
+                          o, 1e-3, d, 1e5);
+#elif AS_MODE == 4  // an array of structures indexed at run time, the way bindless textures are
+    rayQueryInitializeEXT(q, tlas_array[pc.as.x & 3u], flags, 0xFFu, o, 1e-3, d, 1e5);
+#else
+    if (pc.as.x != 0u) {
+        rayQueryInitializeEXT(q, accelerationStructureEXT(packUint2x32(pc.as.yz)), flags, 0xFFu, o, 1e-3, d, 1e5);
+    } else {
+        rayQueryInitializeEXT(q, tlas, flags, 0xFFu, o, 1e-3, d, 1e5);
+    }
+#endif
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            if (passes_alpha_test(rayQueryGetIntersectionBarycentricsEXT(q, false),
+                                  uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)))) {
+                rayQueryConfirmIntersectionEXT(q);
+            }
+        }
+    }
+    prim = 0u;
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return -1.0;
+    prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+    return rayQueryGetIntersectionTEXT(q, true);
+}
+#endif
+
+void main() {
+    const uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= pc.cfg.x || id.y >= pc.cfg.y) return;
+    const vec2 ndc = (vec2(id) + 0.5) / vec2(pc.cfg.xy) * 2.0 - 1.0;
+    const vec3 d = normalize(pc.fwd.xyz + ndc.x * pc.right.xyz - ndc.y * pc.up.xyz);
+    uint result = 0u;
+#if Q_MODE == 0
+    uint prim;
+    const float t = trace(pc.eye.xyz, d, 0u, prim);
+    if (t >= 0.0) result = 1u;
+    vec3 o2, d2;
+    uint flags2, prim2;
+    if (second_ray(t >= 0.0, d, t, prim, id, o2, d2, flags2) && trace(o2, d2, flags2, prim2) >= 0.0) result |= 2u;
+#else
+    rayQueryEXT q;
+    vec3 o = pc.eye.xyz, dir = d;
+    uint flags = 0u;
+    for (uint ray = 0u; ray < 2u; ++ray) {
+        rayQueryInitializeEXT(q, tlas, flags, 0xFFu, o, 1e-3, dir, 1e5);
+        while (rayQueryProceedEXT(q)) {
+            if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                if (passes_alpha_test(rayQueryGetIntersectionBarycentricsEXT(q, false),
+                                      uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)))) {
+                    rayQueryConfirmIntersectionEXT(q);
+                }
+            }
+        }
+        const bool hit = rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+        if (ray == 1u) {
+            if (hit) result |= 2u;
+            break;
+        }
+        if (hit) result = 1u;
+        const float t = hit ? rayQueryGetIntersectionTEXT(q, true) : -1.0;
+        const uint prim = hit ? uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) : 0u;
+        if (!second_ray(hit, d, t, prim, id, o, dir, flags)) break;
+    }
+#endif
+    outb.px[id.y * pc.cfg.x + id.x] = result;
+}
