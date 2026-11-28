@@ -984,7 +984,11 @@ std::string profile_unit_key(const std::string& d, int& cat) {
         cat = 1;
         const size_t e1 = token_end(0);
         const size_t e2 = e1 < d.size() ? token_end(e1 + 1) : e1;
-        return d.substr(0, e2);
+        std::string key = d.substr(0, e2);
+        if (const size_t tg = d.find(" tg=", e2); tg != std::string::npos) {
+            key += d.substr(tg, token_end(tg + 1) - tg);
+        }
+        return key;
     }
     cat = 2;
     return d.substr(0, std::min<size_t>(d.size(), 60));
@@ -1176,12 +1180,14 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
         std::sort(rows_rt.begin(), rows_rt.end(),
                   [](const auto& a, const auto& b) { return a.second.sum_ms > b.second.sum_ms; });
         const uint32_t null_fs = g_null_fs_pipelines.load(std::memory_order_relaxed);
+        const std::string null_note =
+            (g_gbuffer_null_fs || g_gbuffer_null_vs)
+                ? (std::string(g_gbuffer_null_vs ? " EXPERIMENT: null vertex + fragment shader in "
+                                                 : " EXPERIMENT: null fragment shader in ") +
+                   std::to_string(null_fs) + " G-buffer pipelines")
+                : "";
         CYP_LOGI(kTag, "GPU per render target (render passes by first attachment, %zu targets)%s:", rows_rt.size(),
-                 (g_gbuffer_null_fs || g_gbuffer_null_vs)
-                     ? (std::string(g_gbuffer_null_vs ? " EXPERIMENT: null vertex + fragment shader in "
-                                                      : " EXPERIMENT: null fragment shader in ") +
-                        std::to_string(null_fs) + " G-buffer pipelines").c_str()
-                     : "");
+                 null_note.c_str());
         for (size_t i = 0; i < std::min<size_t>(8, rows_rt.size()); ++i) {
             const RtAgg& a = rows_rt[i].second;
             CYP_LOGI(kTag, "  GPU rt %2zu: %6.2f ms/frame (%4.1f%% of render passes) %5.1f passes/frame, %5.1f load it, "
@@ -10892,6 +10898,108 @@ void maybe_log(int64_t now_ns, uint64_t present_count) {
 }
 }  // namespace lrz_stats
 
+// Compute threadgroup-size statistics (docs/optimization-audit-8.md, item 1): Adreno 825 executes 64-lane waves
+// (minSubgroupSize = maxSubgroupSize = 64), so a workgroup of < 64 threads (e.g. 32, one Metal SIMD-group) occupies a
+// full 64-lane wave with half its lanes idle. Counts dispatches (direct + indirect), groups and threads per game frame
+// by threads-per-threadgroup bucket every 10 s, to see whether sub-64 workgroups are worth 2-groups-per-wave packing.
+namespace cs_tg_stats {
+enum Bucket : uint32_t {
+    kB1_16 = 0,
+    kB17_31 = 1,
+    kB32 = 2,
+    kB33_63 = 3,
+    kB64 = 4,
+    kB65_128 = 5,
+    kB129_256 = 6,
+    kB257_512 = 7,
+    kB513Plus = 8,
+    kBuckets = 9
+};
+constexpr const char* kLabels[kBuckets] = {"<=16", "17..31", "32", "33..63", "64", "65..128", "129..256", "257..512", ">512"};
+std::atomic<uint64_t> g_direct[kBuckets], g_indirect[kBuckets], g_groups[kBuckets], g_threads[kBuckets], g_waves[kBuckets];
+
+inline uint64_t tg_threads(MTLSize tg) {
+    return std::max<uint64_t>(1, tg.width) * std::max<uint64_t>(1, tg.height) * std::max<uint64_t>(1, tg.depth);
+}
+inline uint32_t bucket_of(uint64_t t) {
+    if (t <= 16) return kB1_16;
+    if (t < 32) return kB17_31;
+    if (t == 32) return kB32;
+    if (t < 64) return kB33_63;
+    if (t == 64) return kB64;
+    if (t <= 128) return kB65_128;
+    if (t <= 256) return kB129_256;
+    if (t <= 512) return kB257_512;
+    return kB513Plus;
+}
+inline void count_direct(uint32_t gx, uint32_t gy, uint32_t gz, MTLSize tg) {
+    const uint64_t t = tg_threads(tg);
+    const uint64_t grp = static_cast<uint64_t>(gx) * gy * gz;
+    const uint32_t b = bucket_of(t);
+    g_direct[b].fetch_add(1, std::memory_order_relaxed);
+    g_groups[b].fetch_add(grp, std::memory_order_relaxed);
+    g_threads[b].fetch_add(grp * t, std::memory_order_relaxed);
+    g_waves[b].fetch_add(grp * ((t + 63) / 64), std::memory_order_relaxed);
+}
+inline void count_indirect(MTLSize tg) {
+    const uint32_t b = bucket_of(tg_threads(tg));
+    g_indirect[b].fetch_add(1, std::memory_order_relaxed);
+}
+void maybe_log(int64_t now_ns, uint64_t present_count) {
+    static int64_t s_last_ns = 0;
+    static uint64_t s_last_frames = 0;
+    if (s_last_ns == 0) {
+        s_last_ns = now_ns;
+        s_last_frames = present_count;
+        return;
+    }
+    if (now_ns - s_last_ns < 10'000'000'000LL) return;
+    const double frames = static_cast<double>(std::max<uint64_t>(1, present_count - s_last_frames));
+    uint64_t dir[kBuckets], ind[kBuckets], grp[kBuckets], thr[kBuckets], wav[kBuckets];
+    uint64_t tot_dir = 0, tot_ind = 0, tot_grp = 0, tot_thr = 0, tot_wav = 0;
+    uint64_t sub64_dir = 0, sub64_ind = 0, sub64_grp = 0, sub64_thr = 0;
+    for (uint32_t b = 0; b < kBuckets; ++b) {
+        dir[b] = g_direct[b].exchange(0, std::memory_order_relaxed);
+        ind[b] = g_indirect[b].exchange(0, std::memory_order_relaxed);
+        grp[b] = g_groups[b].exchange(0, std::memory_order_relaxed);
+        thr[b] = g_threads[b].exchange(0, std::memory_order_relaxed);
+        wav[b] = g_waves[b].exchange(0, std::memory_order_relaxed);
+        tot_dir += dir[b];
+        tot_ind += ind[b];
+        tot_grp += grp[b];
+        tot_thr += thr[b];
+        tot_wav += wav[b];
+        if (b < kB64) {
+            sub64_dir += dir[b];
+            sub64_ind += ind[b];
+            sub64_grp += grp[b];
+            sub64_thr += thr[b];
+        }
+    }
+    const double secs = static_cast<double>(now_ns - s_last_ns) / 1e9;
+    s_last_ns = now_ns;
+    s_last_frames = present_count;
+    if (tot_dir + tot_ind == 0) return;
+    std::string by_size;
+    for (uint32_t b = 0; b < kBuckets; ++b) {
+        if (dir[b] == 0 && ind[b] == 0) continue;
+        char item[128];
+        std::snprintf(item, sizeof(item), "%s%s: %.1f+%.1f disp, %.0f grp, %.1fk thr",
+                      by_size.empty() ? "" : " | ", kLabels[b], dir[b] / frames, ind[b] / frames,
+                      grp[b] / frames, thr[b] / frames / 1e3);
+        by_size += item;
+    }
+    const uint64_t wave_lanes = tot_wav * 64;
+    const double idle_pct = wave_lanes > tot_thr ? 100.0 * static_cast<double>(wave_lanes - tot_thr) / static_cast<double>(wave_lanes) : 0.0;
+    CYP_LOGI(kTag, "Compute threadgroups %.1fs, per frame: dispatches %.1f (%.1f direct, %.1f indirect), direct groups %.1fk, "
+             "threads %.0fk, waves64 %.1fk (idle wave lanes %.1f%%; tg<64: %.1f+%.1f disp, %.0f grp, %.1fk thr) | "
+             "by tg size (direct+indirect/f, direct grp/f, thr/f): %s",
+             secs, (tot_dir + tot_ind) / frames, tot_dir / frames, tot_ind / frames, tot_grp / frames / 1e3,
+             tot_thr / frames / 1e3, tot_wav / frames / 1e3, idle_pct, sub64_dir / frames, sub64_ind / frames,
+             sub64_grp / frames, sub64_thr / frames / 1e3, by_size.c_str());
+}
+}  // namespace cs_tg_stats
+
 void enc_draw_primitives_impl(
     CypMTLRenderCommandEncoder* enc,
     uint64_t prim,
@@ -11536,6 +11644,7 @@ void cenc_dispatch(CypMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
     static const uint32_t no_grid[3] = {0, 0, 0};
     PushConstantsData pc{};
     if (!cenc_prepare_dispatch(enc, tg, no_grid, pc)) return;
+    cs_tg_stats::count_direct(gx, gy, gz, tg);
     RecGuard rg(enc->cmd_buf);
     vkCmdDispatch(enc->cmd_buf->cmd, gx, gy, gz);
     enc->cmd_buf->compute_finish_pending = true;
@@ -11574,6 +11683,7 @@ void cenc_dispatch_threads(CypMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
     uint32_t gx = groups_for(threads.width, tg.width);
     uint32_t gy = groups_for(threads.height, tg.height);
     uint32_t gz = groups_for(threads.depth, tg.depth);
+    cs_tg_stats::count_direct(gx, gy, gz, tg);
     RecGuard rg(enc->cmd_buf);
     vkCmdDispatch(enc->cmd_buf->cmd, gx, gy, gz);
     enc->cmd_buf->compute_finish_pending = true;
@@ -11581,7 +11691,9 @@ void cenc_dispatch_threads(CypMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
     if (bc_wanted(enc->cmd_buf)) {
         breadcrumb(enc->cmd_buf, enc->cmd_buf->cmd, "dispatchThreads " + trace_fn_tag(enc->active_pso->fn) + " grid=" + std::to_string(grid[0]) +
                                           "x" + std::to_string(grid[1]) + "x" + std::to_string(grid[2]) + " groups=" +
-                                          std::to_string(gx) + "x" + std::to_string(gy) + "x" + std::to_string(gz));
+                                          std::to_string(gx) + "x" + std::to_string(gy) + "x" + std::to_string(gz) +
+                                          " tg=" + std::to_string(tg.width) + "x" + std::to_string(tg.height) + "x" +
+                                          std::to_string(tg.depth));
     }
     if (static_cast<uint64_t>(gx) * gy * gz >= kHeavyDispatchGroups) {
         ++enc->cmd_buf->heavy_dispatches;  // read by split_heavy_compute_update when the command buffer completes
@@ -11591,7 +11703,9 @@ void cenc_dispatch_threads(CypMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
         }
     }
     if (g_dispatch_log_count.fetch_add(1, std::memory_order_relaxed) < 10) {
-        CYP_LOGI(kTag, "DispatchThreads %ux%ux%u -> groups=%ux%ux%u fn=%s", grid[0], grid[1], grid[2], gx, gy, gz,
+        CYP_LOGI(kTag, "DispatchThreads %ux%ux%u -> groups=%ux%ux%u tg=%llux%llux%llu fn=%s", grid[0], grid[1], grid[2],
+                 gx, gy, gz, static_cast<unsigned long long>(tg.width), static_cast<unsigned long long>(tg.height),
+                 static_cast<unsigned long long>(tg.depth),
                  enc->active_pso->fn ? enc->active_pso->fn->meta.name.c_str() : "?");
     }
 }
@@ -12620,6 +12734,7 @@ void present_after_commit(const PendingPresent& pp) {
         log_frame_pacing(fnum, g_total_draw_count.load(std::memory_order_relaxed));
         skin_stats::maybe_log(now_ns, fnum);
         lrz_stats::maybe_log(now_ns, fnum);
+        cs_tg_stats::maybe_log(now_ns, fnum);
         if (!ok || fnum <= 5 || (fnum % 120) == 0) {
             CYP_LOGI(kTag, "Present frame #%llu (idx=%u, ok=%d, fps=%.1f, total_draws=%llu, swap_draws=%llu)",
                      static_cast<unsigned long long>(fnum),
@@ -15836,6 +15951,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             static const uint32_t no_grid[3] = {0, 0, 0};
             PushConstantsData pc{};
             if (!cenc_prepare_dispatch(enc, tg, no_grid, pc, /*indirect=*/true)) return;
+            cs_tg_stats::count_indirect(tg);
             RecGuard rg(enc->cmd_buf);
             vkCmdDispatchIndirect(enc->cmd_buf->cmd, ibuf->vk_buf.buffer, ioff);
             enc->cmd_buf->compute_finish_pending = true;

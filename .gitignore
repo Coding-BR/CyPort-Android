@@ -1,5 +1,6 @@
 # Game files (read-only junction and extracted local copies). Never commit anything from the game.
-game/
+# Anchored: runtime/game/ is the runtime's own source code, not game files.
+/game/
 work/
 extracted/
 
