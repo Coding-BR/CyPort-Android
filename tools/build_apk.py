@@ -279,6 +279,11 @@ def package_apk(tag: str, package: str, label: str | None, out_apk: Path, base_p
                               flags=re.S)
             if n != 1:
                 raise SystemExit(f"android:label of <application> not found in {MANIFEST}")
+        text, n_icon = re.subn(r'android:icon="@mipmap/ic_launcher"', 'android:icon="@mipmap/ic_launcher_ld"', text)
+        text, n_round = re.subn(r'android:roundIcon="@mipmap/ic_launcher_round"',
+                                'android:roundIcon="@mipmap/ic_launcher_ld_round"', text)
+        if n_icon != 1 or n_round != 1:
+            raise SystemExit(f"expected android:icon and android:roundIcon in {MANIFEST}")
         manifest = WORK / f"AndroidManifest.{tag}.xml"
         manifest.write_text(text, encoding="utf-8")
         extra = ["--rename-manifest-package", package]

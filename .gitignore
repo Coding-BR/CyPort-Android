@@ -18,6 +18,8 @@ extracted/
 /AGENTS.md
 /PLAN.md
 /.agents/
+# Design notes, analysis reports and the workaround log (docs/): also kept on the developer's machine only
+/docs/
 
 # Build outputs
 build/

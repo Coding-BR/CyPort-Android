@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ludashi Overdrive launcher icon background: dark obsidian with crimson circuit traces. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path
+        android:pathData="M0,0H108V108H0Z"
+        android:fillColor="#07080C" />
+
+    <path
+        android:pathData="M0,43H14L20,49H26M0,65H14L20,59H26M108,43H94L88,49H82M108,65H94L88,59H82M43,0V14L49,20V26M65,0V14L59,20V26M43,108V94L49,88V82M65,108V94L59,88V82M0,54H26M108,54H82M54,0V26M54,108V82"
+        android:strokeWidth="1.5"
+        android:strokeColor="#3A0A18" />
+</vector>

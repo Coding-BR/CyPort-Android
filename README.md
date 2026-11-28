@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/icon.svg" width="128" alt="CyPort-Android icon">
+  <img src="android-app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="128" alt="CyPort-Android icon">
 </p>
 
 <h1 align="center">CyPort-Android</h1>
@@ -161,7 +161,6 @@ Gradle files exist under `android-app/` for IDE indexing only. They are not used
 | `android-app/` | The launcher, in-game overlay and gamepad (Kotlin), and the JNI bridge |
 | `tools/` | Build scripts and Python analysis tools (Mach-O inspection, export labels, cvar scan, ...) |
 | `tests/`, `probes/` | Test programs built with the NDK and run on the phone over `adb` (Darwin ABI, loader, Objective-C, shader translator), and the device probe |
-| `docs/` | Design notes, analysis reports and the workaround log. Most of them are written in Russian |
 | `runtime/third_party/` | The only third-party code: the LSFG engine (GPL-3.0), DXVK's DXBC translator (zlib), and the WFG and Win-FG engines (MIT) |
 
 ## Licence
