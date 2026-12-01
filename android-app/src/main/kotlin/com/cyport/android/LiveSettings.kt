@@ -18,7 +18,11 @@ class LiveSettings {
     /** Sharpness in percent, kept per upscaler (their scales differ): FSR 1 default 90 = 0.2 stops, SGSR 1 100 = 2.0. */
     var sharpFsr = 90
     var sharpSgsr = 100
-    var gpuTurbo = false
+    /**
+     * Adreno GPU Turbo: TURBO_OFF, TURBO_MAX_CLOCK (KGSL power constraint, 0.1.236), TURBO_KEEP_AWAKE (KGSL PWRCTRL, the
+     * on / off switch of 0.1.98-0.1.235). Values = gfx::vk::kGpuTurbo* of runtime/graphics/vulkan/gpu_turbo.hpp.
+     */
+    var gpuTurbo = TURBO_OFF
     /** ADPF performance hint session: ADPF_OFF, ADPF_ON, ADPF_EFFICIENT (on + prefer power efficiency). */
     var adpf = ADPF_OFF
     /**
@@ -146,6 +150,16 @@ class LiveSettings {
         const val ADPF_ON = 1
         const val ADPF_EFFICIENT = 2
         val ADPF_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), tr("ON", "ВКЛ"), tr("ECO", "ЭКОНОМ"))
+        const val TURBO_OFF = 0
+        const val TURBO_MAX_CLOCK = 1
+        const val TURBO_KEEP_AWAKE = 2
+        val TURBO_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), tr("MAX CLOCK", "МАКС. ЧАСТОТА"), tr("AWAKE", "НЕ СПАТЬ"))
+        /** What the launcher's status box and the HUD say for a GPU Turbo mode ("" = off). */
+        fun turboLabel(mode: Int): String = when (mode) {
+            TURBO_MAX_CLOCK -> tr("MAX CLOCK", "МАКС. ЧАСТОТА")
+            TURBO_KEEP_AWAKE -> tr("AWAKE", "НЕ СПАТЬ")
+            else -> ""
+        }
         const val GAME_FG_AUTO = 0
         const val GAME_FG_CAMERA = 1
         const val GAME_FG_VECTORS = 2
@@ -258,7 +272,13 @@ class LiveSettings {
             s.upscaler = int(K_UPSCALER, old.getInt(LogStorage.KEY_UPSCALER, 0)).let { if (it in 1..2) it else 0 }
             s.sharpFsr = int(K_SHARP_FSR, 90).coerceIn(0, 100)
             s.sharpSgsr = int(K_SHARP_SGSR, 100).coerceIn(0, 100)
-            s.gpuTurbo = bool(K_GPU_TURBO, old.getBoolean(LogStorage.KEY_GPU_TURBO, false))
+            // Up to 0.1.235 the value was "true" / "false" (on = what is KEEP AWAKE now).
+            s.gpuTurbo = when (val v = p.getProperty(K_GPU_TURBO)?.trim()) {
+                null -> if (old.getBoolean(LogStorage.KEY_GPU_TURBO, false)) TURBO_KEEP_AWAKE else TURBO_OFF
+                "true" -> TURBO_KEEP_AWAKE
+                "false" -> TURBO_OFF
+                else -> v.toIntOrNull()?.takeIf { it in TURBO_OFF..TURBO_KEEP_AWAKE } ?: TURBO_OFF
+            }
             s.adpf = int(K_ADPF, ADPF_OFF).coerceIn(ADPF_OFF, ADPF_EFFICIENT)
             s.lowLatency = bool(K_LOW_LATENCY, false)
             s.padEnabled = bool(K_PAD_ENABLED, true)

@@ -49,7 +49,7 @@ Java_com_cyport_android_CyPortJni_nativeRunGame(
     jstring vk_driver_dir,
     jstring vk_driver_lib,
     jstring tu_debug,
-    jboolean gpu_turbo,
+    jint gpu_turbo,
     jboolean pso_warmup,
     jboolean perf_diagnostics,
     jint output_upscaler,
@@ -81,7 +81,9 @@ Java_com_cyport_android_CyPortJni_nativeRunGame(
     cfg.tu_debug = jstring_to_std(env, tu_debug);
     cfg.tu_autotune_algo = jstring_to_std(env, tu_autotune_algo);
     cfg.ir3_shader_debug = jstring_to_std(env, ir3_shader_debug);
-    cfg.gpu_turbo = (gpu_turbo == JNI_TRUE);
+    cfg.gpu_turbo = (gpu_turbo >= cyport::gfx::vk::kGpuTurboOff && gpu_turbo <= cyport::gfx::vk::kGpuTurboKeepAwake)
+                        ? static_cast<int>(gpu_turbo)
+                        : cyport::gfx::vk::kGpuTurboOff;
     cfg.pso_warmup = (pso_warmup == JNI_TRUE);
     cfg.perf_diagnostics = (perf_diagnostics == JNI_TRUE);
     cfg.output_upscaler = (output_upscaler == 1 || output_upscaler == 2) ? static_cast<uint32_t>(output_upscaler) : 0;
@@ -192,8 +194,8 @@ Java_com_cyport_android_CyPortJni_nativeGetPresentState(JNIEnv* env, jclass /*cl
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_cyport_android_CyPortJni_nativeSetGpuTurbo(JNIEnv* /*env*/, jclass /*clazz*/, jboolean enable) {
-    return cyport::gfx::vk::set_gpu_turbo(enable == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+Java_com_cyport_android_CyPortJni_nativeSetGpuTurbo(JNIEnv* /*env*/, jclass /*clazz*/, jint mode) {
+    return cyport::gfx::vk::set_gpu_turbo(static_cast<int>(mode)) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" void darwin_set_reported_memory(uint64_t bytes);  // runtime/darwin/darwin_sysctl_env.cpp

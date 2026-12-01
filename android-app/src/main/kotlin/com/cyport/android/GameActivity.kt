@@ -156,6 +156,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     // CPU / GPU / battery temperatures, coloured by how hot each is; shown after the FPS (full HUD modes).
     private var tempsText: CharSequence = ""
     private var lastThermalStatus = -1  // PowerManager.currentThermalStatus last written to the log
+    private var lastBatteryKey = ""     // battery band / charging / power saver last written to the log
     private var lastGpuQueueNs = 0L
     private lateinit var gamepadView: VirtualGamepadView
     private lateinit var activityManager: ActivityManager
@@ -273,8 +274,32 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         add("CPU", cpu, false)
         add("GPU", gpu, false)
         add(tr("BAT", "АКБ"), batt, true)
+        // Battery charge: on a nearly empty battery the phone's battery limiter lowers GPU / CPU clocks with no thermal
+        // status at all (log 20261201_160858: 2 %, every shader 20-25 % slower than an hour before on a hotter phone).
+        val level = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = battery?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val pct = if (level >= 0 && scale > 0) level * 100 / scale else -1
+        val plugged = (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val saver = pm.isPowerSaveMode
+        if (pct in 0..15 && !plugged) {
+            val start = sb.length
+            sb.append(" $pct%")
+            sb.setSpan(ForegroundColorSpan(0xFFFF4A5A.toInt()), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
         tempsText = sb
-        val status = (getSystemService(Context.POWER_SERVICE) as PowerManager).currentThermalStatus
+        val batteryKey = "${when { pct < 0 -> -1; pct <= 5 -> 5; pct <= 10 -> 10; pct <= 15 -> 15; pct <= 20 -> 20; else -> 100 }}" +
+            "/$plugged/$saver"
+        if (batteryKey != lastBatteryKey) {
+            CyPortJni.nativeLogLine(
+                "Battery: ${if (pct >= 0) "$pct %" else "?"}, ${if (plugged) "charging" else "not charging"}, power " +
+                    "saver ${if (saver) "ON" else "off"}" +
+                    if (pct in 0..15 && !plugged) " - LOW: the phone may lower GPU / CPU clocks to protect the battery " +
+                        "(fps drops with no thermal status)" else "",
+            )
+            lastBatteryKey = batteryKey
+        }
+        val status = pm.currentThermalStatus
         if (status != lastThermalStatus) {
             val name = when (status) {
                 PowerManager.THERMAL_STATUS_NONE -> "none"
@@ -771,7 +796,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val tuDebug = intent.getStringExtra(EXTRA_TU_DEBUG) ?: ""
         val tuAutotune = intent.getStringExtra(EXTRA_TU_AUTOTUNE) ?: ""
         val ir3Debug = intent.getStringExtra(EXTRA_IR3_DEBUG) ?: ""
-        val gpuTurbo = intent.getBooleanExtra(EXTRA_GPU_TURBO, false)
+        val gpuTurbo = intent.getIntExtra(EXTRA_GPU_TURBO, LiveSettings.TURBO_OFF)
         val psoWarmup = intent.getBooleanExtra(EXTRA_PSO_WARMUP, true)
         val lsfgDll = if (psoWarmupOnly) "" else intent.getStringExtra(EXTRA_LSFG_DLL) ?: ""
         val displayHz = (display?.refreshRate ?: 60f).let { if (it >= 24f && it <= 480f) it else 60f }

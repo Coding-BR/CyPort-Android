@@ -18,6 +18,7 @@
 #include "../../core/device_info.hpp"
 #include "../../core/logger.hpp"
 #include "gpu_allocator.hpp"
+#include "gpu_turbo.hpp"
 
 namespace cyport::gfx::vk {
 namespace {
@@ -873,6 +874,7 @@ bool VkContext::present(uint32_t image_idx, VkSemaphore wait_sem, VkResult* out_
         dt_calls_[ptime.presentID % kDtCalls] = {ptime.presentID, call_ns};
     }
     const VkResult r = vkQueuePresentKHR(graphics_queue_, &pi);  // caller holds queue_mtx_
+    gpu_turbo_note_present();  // GPU Turbo MAX CLOCK holds the clock only while frames are shown
     if (out_result) *out_result = r;
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) log_swapchain_error("present", r);
     if (has_display_timing_ && (ptime.presentID % 8) == 0) collect_display_timing_locked(call_ns);

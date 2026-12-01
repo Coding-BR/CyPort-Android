@@ -25,7 +25,8 @@ object CyPortJni {
         vkDriverLib: String,
         // Mesa Turnip TU_DEBUG value (comma-separated flags), empty = unset.
         tuDebug: String,
-        gpuTurbo: Boolean,
+        // GPU Turbo mode: LiveSettings.TURBO_OFF / TURBO_MAX_CLOCK / TURBO_KEEP_AWAKE.
+        gpuTurbo: Int,
         // Normal launch: build missing recorded PSOs first (false = start the game at once).
         psoWarmup: Boolean,
         // GPU profiling, driver shader statistics and ir3 dumps in the log.
@@ -115,9 +116,10 @@ object CyPortJni {
     @JvmStatic
     external fun nativeGetPresentState(out: IntArray)
 
-    // Adreno GPU Turbo (KGSL power control) on / off; false = the kernel refused.
+    // Adreno GPU Turbo (KGSL): LiveSettings.TURBO_OFF / TURBO_MAX_CLOCK / TURBO_KEEP_AWAKE; false = the kernel refused
+    // (what is in effect then: the log's CYP_TURBO lines).
     @JvmStatic
-    external fun nativeSetGpuTurbo(enable: Boolean): Boolean
+    external fun nativeSetGpuTurbo(mode: Int): Boolean
 
     // Memory the game is told the machine has, MiB; 0 = the device's real RAM. Before nativeRunGame.
     @JvmStatic

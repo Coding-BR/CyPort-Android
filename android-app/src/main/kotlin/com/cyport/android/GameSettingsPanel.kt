@@ -270,21 +270,31 @@ class GameSettingsPanel(
     }
 
     private fun buildGpu(parent: LinearLayout) {
-        section(parent, "GPU")
-        lateinit var sw: Switch
-        val (row, s) = ui.toggle("GPU Turbo", tr("Adreno only (KGSL): the GPU never powers down between frames. Does not raise the clock; more heat.",
-            "Только Adreno (KGSL): GPU не засыпает между кадрами. Частоту не поднимает; больше нагрев."),
-            live.gpuTurbo) { on ->
-            if (CyPortJni.nativeSetGpuTurbo(on)) {
-                live.gpuTurbo = on
+        section(parent, "GPU Turbo (Adreno)")
+        lateinit var select: (Int) -> Unit
+        val (seg, sel) = ui.segmented(LiveSettings.TURBO_LABELS, live.gpuTurbo, Cyber.RED) { i ->
+            if (CyPortJni.nativeSetGpuTurbo(i)) {
+                live.gpuTurbo = i
                 live.save(activity)
             } else {
                 Toast.makeText(activity, tr("The kernel refused the GPU Turbo request (see the log)", "Ядро отклонило запрос GPU Turbo (см. лог)"), Toast.LENGTH_SHORT).show()
-                if (sw.isChecked != live.gpuTurbo) sw.isChecked = live.gpuTurbo
+                // What is in effect after a refusal (gpu_turbo.cpp): a refused AWAKE leaves the previous mode, a refused
+                // MAX CLOCK leaves the GPU without a request.
+                if (i == LiveSettings.TURBO_MAX_CLOCK) {
+                    live.gpuTurbo = LiveSettings.TURBO_OFF
+                    live.save(activity)
+                }
+                select(live.gpuTurbo)
             }
         }
-        sw = s
-        parent.addView(row)
+        select = sel
+        parent.addView(seg, ui.full(seg, 8))
+        parent.addView(ui.body(tr("MAX CLOCK: the GPU stays at the highest clock heat and battery still allow while frames " +
+            "are shown; the memory clock keeps adapting. AWAKE: the GPU never powers down and frequency control is off " +
+            "(the old GPU Turbo; slower in some tests). Both add heat. Takes effect at once.",
+            "МАКС. ЧАСТОТА: пока идут кадры, GPU держит самую высокую частоту, какую ещё позволяют нагрев и батарея; " +
+            "частота памяти подстраивается как обычно. НЕ СПАТЬ: GPU не выключается, управление частотой отключено " +
+            "(старый GPU Turbo; в части тестов медленнее). Оба режима греют сильнее. Работает сразу."), Cyber.DIM, 10.5f))
     }
 
     private fun buildLowLatency(parent: LinearLayout) {

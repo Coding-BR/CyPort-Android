@@ -1,0 +1,28 @@
+#version 450
+// Fixed ALU-bound work for gpu_clock_probe: eight independent fma chains per invocation, no memory traffic except one
+// store at the end. At a fixed iteration count its GPU time is inversely proportional to the shader clock.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uint iters;
+    float m;  // close to 1, from the host: keeps the compiler from folding the chains
+    float c;
+} pc;
+layout(std430, binding = 0) buffer Out {
+    float v[];
+} o;
+
+void main() {
+    float a0 = float(gl_GlobalInvocationID.x) * 1e-6;
+    float a1 = a0 + 1.0, a2 = a0 + 2.0, a3 = a0 + 3.0, a4 = a0 + 4.0, a5 = a0 + 5.0, a6 = a0 + 6.0, a7 = a0 + 7.0;
+    for (uint i = 0u; i < pc.iters; ++i) {
+        a0 = fma(a0, pc.m, pc.c);
+        a1 = fma(a1, pc.m, pc.c);
+        a2 = fma(a2, pc.m, pc.c);
+        a3 = fma(a3, pc.m, pc.c);
+        a4 = fma(a4, pc.m, pc.c);
+        a5 = fma(a5, pc.m, pc.c);
+        a6 = fma(a6, pc.m, pc.c);
+        a7 = fma(a7, pc.m, pc.c);
+    }
+    o.v[gl_GlobalInvocationID.x & 4095u] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+}

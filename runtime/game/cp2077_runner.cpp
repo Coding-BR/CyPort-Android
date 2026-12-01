@@ -1357,7 +1357,9 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
 // The Vulkan driver and what it reads when it loads: GPU turbo, Mesa's log capture, TU_DEBUG (sysmem on Turnip),
 // GPU traces, TU_AUTOTUNE_ALGO, IR3_SHADER_DEBUG. Before the driver library is loaded.
 gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSettings& m) {
-    if (cfg.gpu_turbo) gfx::vk::set_gpu_turbo(true);
+    // KEEP AWAKE of a killed earlier run is still in force unless this run wants it again.
+    if (cfg.gpu_turbo != gfx::vk::kGpuTurboKeepAwake) gfx::vk::reset_stale_gpu_power();
+    if (cfg.gpu_turbo != gfx::vk::kGpuTurboOff) gfx::vk::set_gpu_turbo(cfg.gpu_turbo);
     gfx::vk::VkDriverConfig vk_driver;
     vk_driver.driver_dir = cfg.vk_driver_dir;
     vk_driver.driver_lib = cfg.vk_driver_lib;

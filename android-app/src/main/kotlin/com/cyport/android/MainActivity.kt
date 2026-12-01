@@ -23,7 +23,6 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
@@ -122,7 +121,7 @@ class MainActivity : Activity() {
     private lateinit var tuDebugValue: TextView
     private lateinit var tuDebugExtra: EditText
     private val tuChecks = mutableMapOf<String, android.widget.CheckBox>()
-    private lateinit var turboSwitch: Switch
+    private lateinit var turboSelect: (Int) -> Unit
     private lateinit var lsfgStatusText: TextView
     private lateinit var debugBody: LinearLayout
     private lateinit var permStatusText: TextView
@@ -628,20 +627,31 @@ class MainActivity : Activity() {
 
         val turbo = ui.panel(Cyber.RED)
         turbo.addView(ui.header("02", "GPU Turbo", "KGSL"))
-        val (turboRow, sw) = ui.toggle(
-            tr("Keep the GPU powered", "Не давать GPU засыпать"),
-            tr("Adreno only: the GPU never powers down between frames (KGSL). It does not raise the clock; when the " +
-                "GPU is busy anyway it only adds heat, so the phone throttles sooner. Also switchable in the game.",
-                "Только Adreno: GPU не выключается между кадрами (KGSL). Частоту не поднимает; когда GPU и так " +
-                "загружен, только добавляет нагрев, и телефон раньше сбрасывает частоты. Переключается и в игре."),
-            live.gpuTurbo,
-        ) { live.gpuTurbo = it; savePrefs(); refreshStatus() }
-        turboSwitch = sw
-        liveSync += { if (turboSwitch.isChecked != live.gpuTurbo) turboSwitch.isChecked = live.gpuTurbo }
-        turbo.addView(turboRow)
-        if (!File("/dev/kgsl-3d0").exists()) {
+        val adreno = File("/dev/kgsl-3d0").exists()
+        val (turboSeg, sel) = ui.segmented(LiveSettings.TURBO_LABELS, live.gpuTurbo, Cyber.RED) { i ->
             // Not an Adreno phone: there is no KGSL device to ask (the runtime's request would only log a failure).
-            sw.isEnabled = false
+            live.gpuTurbo = if (adreno) i else LiveSettings.TURBO_OFF
+            if (!adreno) turboSelect(LiveSettings.TURBO_OFF)
+            savePrefs()
+            refreshStatus()
+        }
+        turboSelect = sel
+        liveSync += { turboSelect(live.gpuTurbo) }
+        turbo.addView(turboSeg, ui.full(turboSeg, 8))
+        turbo.addView(ui.body(
+            tr("Adreno only (KGSL). MAX CLOCK: while the game shows frames the GPU is held at the highest clock that " +
+                "heat and the battery still allow; the memory clock keeps adapting and the request ends by itself " +
+                "when the game stops. AWAKE: the GPU never powers down and its frequency control is switched off (the " +
+                "GPU Turbo of earlier versions). Both add heat, so a hot phone throttles sooner; compare with OFF. " +
+                "Also switchable in the game.",
+                "Только Adreno (KGSL). МАКС. ЧАСТОТА: пока игра показывает кадры, GPU держит самую высокую частоту, " +
+                "какую ещё позволяют нагрев и батарея; частота памяти подстраивается как обычно, запрос снимается " +
+                "сам, когда игра останавливается. НЕ СПАТЬ: GPU не выключается, управление его частотой отключено " +
+                "(GPU Turbo прежних версий). Оба режима греют сильнее, и горячий телефон раньше сбросит частоты; " +
+                "сравнивайте с ВЫКЛ. Переключается и в игре."),
+            Cyber.DIM, 11f,
+        ))
+        if (!adreno) {
             turbo.addView(ui.body(tr("Not available: this phone's GPU is not an Adreno.",
                 "Недоступно: GPU этого телефона — не Adreno."), Cyber.DIM, 11f))
         }
@@ -1552,7 +1562,9 @@ class MainActivity : Activity() {
         if (live.fpsLimit != 0) playStatusBox.addView(ui.stat(tr("FPS limit", "Лимит FPS"), "${live.fpsLimit}", Cyber.CYAN))
         if (gameRamMb != 0) playStatusBox.addView(ui.stat(tr("Memory for the game", "Память для игры"), tr("${gameRamMb / 1024} GB", "${gameRamMb / 1024} ГБ"), Cyber.YELLOW))
         if (live.cpuMask != 0L) playStatusBox.addView(ui.stat(tr("CPU cores", "Ядра CPU"), live.cpuSummary(), Cyber.YELLOW))
-        if (live.gpuTurbo) playStatusBox.addView(ui.stat("GPU Turbo", tr("ON", "ВКЛ"), Cyber.YELLOW))
+        if (live.gpuTurbo != LiveSettings.TURBO_OFF) {
+            playStatusBox.addView(ui.stat("GPU Turbo", LiveSettings.turboLabel(live.gpuTurbo), Cyber.YELLOW))
+        }
         val dbg = debugSummary(driver)
         if (dbg.isNotEmpty()) {
             playStatusBox.addView(ui.body(tr("DEBUG: $dbg", "ОТЛАДКА: $dbg"), Cyber.YELLOW, 10.5f).apply { typeface = Cyber.MONO })

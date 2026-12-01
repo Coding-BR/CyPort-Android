@@ -48,8 +48,8 @@ struct RunnerConfig {
     // Mesa ir3 compiler IR3_SHADER_DEBUG flags (e.g. "nopreamble"); empty = unset. Turnip only. A non-empty value
     // also selects its own VkPipelineCache file, so binaries compiled without the flag are not reused.
     std::string ir3_shader_debug;
-    // Adreno KGSL power control: keep the GPU at its top clock while the game runs.
-    bool gpu_turbo = false;
+    // Adreno GPU Turbo (KGSL): gfx::vk::kGpuTurboOff / kGpuTurboMaxClock / kGpuTurboKeepAwake (gpu_turbo.hpp).
+    int gpu_turbo = 0;
     // Frame generation (graphics/framegen): the player's own Lossless.dll for LSFG (empty = frame generation is
     // unavailable in this run), the launcher's values (the in-game panel changes them later) and the display's refresh
     // rate.
