@@ -60,10 +60,25 @@ class MainActivity : Activity() {
         private const val TAB_DEBUG = 3
         private const val TAB_LOGS = 4
 
-        /** "Memory the game sees" choices, MiB (0 = the device's real RAM). */
-        private val GAME_RAM_OPTIONS_MB = listOf(0, 8192, 6144, 4096)
+        /** RAM the kernel manages, MiB (/proc/meminfo MemTotal: a little under the advertised size), 0 = unreadable. */
+        private val DEVICE_RAM_MB: Int by lazy {
+            try {
+                File("/proc/meminfo").useLines { lines ->
+                    lines.first { it.startsWith("MemTotal:") }.split(Regex("\\s+"))[1].toLong() / 1024
+                }.toInt()
+            } catch (_: Exception) {
+                0
+            }
+        }
+
+        /**
+         * "Memory the game sees" choices, MiB (0 = the device's real RAM). Only sizes below the phone's own RAM: an
+         * 8 GB phone (~7.4 GiB managed) is not offered "8 GB", which would be more than it has.
+         */
+        private val GAME_RAM_OPTIONS_MB: List<Int>
+            get() = listOf(0) + listOf(8192, 6144, 4096).filter { DEVICE_RAM_MB == 0 || it < DEVICE_RAM_MB }
         private val GAME_RAM_LABELS: List<String>
-            get() = listOf(tr("AUTO", "АВТО"), tr("8 GB", "8 ГБ"), tr("6 GB", "6 ГБ"), tr("4 GB", "4 ГБ"))
+            get() = GAME_RAM_OPTIONS_MB.map { if (it == 0) tr("AUTO", "АВТО") else tr("${it / 1024} GB", "${it / 1024} ГБ") }
     }
 
     private lateinit var ui: CyberFactory
@@ -81,6 +96,7 @@ class MainActivity : Activity() {
     private var shaderDebug = false
     private var perfDiag = true
     private var psoWarmup = true
+    private var abFlags = 0  // CyPortJni.AB_*: old code paths for A/B runs (debug mode only)
     /** Memory the game is told the machine has, MiB; 0 = the device's real RAM. */
     private var gameRamMb = 0
 
@@ -203,6 +219,11 @@ class MainActivity : Activity() {
         shaderDebug = p.getBoolean(LogStorage.KEY_SHADER_DEBUG, false)
         perfDiag = p.getBoolean(LogStorage.KEY_PERF_DIAG, true)
         psoWarmup = p.getBoolean(LogStorage.KEY_PSO_WARMUP, true)
+        abFlags = p.getInt(LogStorage.KEY_AB_FLAGS, 0).let { f ->
+            // A CPU count above this phone's cores (settings carried over from another phone) falls back to "System".
+            val count = (f and CyPortJni.EXP_CPU_COUNT_MASK) ushr CyPortJni.EXP_CPU_COUNT_SHIFT
+            if (count > LiveSettings.CPU_COUNT) f and CyPortJni.EXP_CPU_COUNT_MASK.inv() else f
+        }
         gameRamMb = p.getInt(LogStorage.KEY_GAME_RAM_MB, 0).let { if (it in GAME_RAM_OPTIONS_MB) it else 0 }
         // First start of a build with the debug switch: an installation that already has saved settings keeps
         // behaving exactly as before (its diagnostics, flags and run limit stay applied); a fresh one starts clean.
@@ -224,6 +245,7 @@ class MainActivity : Activity() {
             .putString(LogStorage.KEY_VK_DRIVER, driverId)
             .putBoolean(LogStorage.KEY_PERF_DIAG, perfDiag)
             .putBoolean(LogStorage.KEY_PSO_WARMUP, psoWarmup)
+            .putInt(LogStorage.KEY_AB_FLAGS, abFlags)
             .putInt(LogStorage.KEY_GAME_RAM_MB, gameRamMb)
             .putString(LogStorage.KEY_TU_DEBUG, TuDebugFlags.ALL.map { it.name }.filter { it in tuFlags }.joinToString(","))
             .putString(LogStorage.KEY_TU_DEBUG_EXTRA, tuDebugExtra.text.toString().trim())
@@ -319,7 +341,7 @@ class MainActivity : Activity() {
         }
         addView(brand)
         addView(TextView(this@MainActivity).apply {
-            text = "${Build.MANUFACTURER} ${Build.MODEL} · ANDROID ${Build.VERSION.RELEASE} · v${appVersion()}".uppercase()
+            text = "${Build.MANUFACTURER} ${Build.MODEL} · ${SocNames.brand()} · ANDROID ${Build.VERSION.RELEASE} · v${appVersion()}".uppercase()
             setTextColor(Cyber.MUTED)
             textSize = 10f
             typeface = Cyber.MONO
@@ -607,14 +629,22 @@ class MainActivity : Activity() {
         val turbo = ui.panel(Cyber.RED)
         turbo.addView(ui.header("02", "GPU Turbo", "KGSL"))
         val (turboRow, sw) = ui.toggle(
-            tr("Keep the GPU at its maximum clock", "Держать GPU на максимальной частоте"),
-            tr("Steadier FPS, but more heat and battery drain. Also switchable in the game.",
-                "FPS стабильнее, но выше нагрев и расход батареи. Переключается и в игре."),
+            tr("Keep the GPU powered", "Не давать GPU засыпать"),
+            tr("Adreno only: the GPU never powers down between frames (KGSL). It does not raise the clock; when the " +
+                "GPU is busy anyway it only adds heat, so the phone throttles sooner. Also switchable in the game.",
+                "Только Adreno: GPU не выключается между кадрами (KGSL). Частоту не поднимает; когда GPU и так " +
+                "загружен, только добавляет нагрев, и телефон раньше сбрасывает частоты. Переключается и в игре."),
             live.gpuTurbo,
         ) { live.gpuTurbo = it; savePrefs(); refreshStatus() }
         turboSwitch = sw
         liveSync += { if (turboSwitch.isChecked != live.gpuTurbo) turboSwitch.isChecked = live.gpuTurbo }
         turbo.addView(turboRow)
+        if (!File("/dev/kgsl-3d0").exists()) {
+            // Not an Adreno phone: there is no KGSL device to ask (the runtime's request would only log a failure).
+            sw.isEnabled = false
+            turbo.addView(ui.body(tr("Not available: this phone's GPU is not an Adreno.",
+                "Недоступно: GPU этого телефона — не Adreno."), Cyber.DIM, 11f))
+        }
         col.addView(turbo, ui.panelLp())
 
         col.addView(buildFrameGenPanel(), ui.panelLp())
@@ -737,33 +767,23 @@ class MainActivity : Activity() {
         panel.addView(del, ui.full(View(this), 8))
     }
 
-    // ---- frame generation (LSFG, WFG, Win-FG) ----
+    // ---- frame generation (LSFG) ----
 
     /** The player's own Lossless.dll, copied into the app's data (never part of the APK). */
     private fun lsfgDll(): File = File(dataDir(), "lsfg/Lossless.dll")
 
     private fun buildFrameGenPanel(): View {
         val fg = ui.panel(Cyber.YELLOW)
-        fg.addView(ui.header("03", tr("Frame generation", "Генерация кадров"), "LSFG / WFG / WIN-FG"))
+        fg.addView(ui.header("03", tr("Frame generation", "Генерация кадров"), "LSFG"))
         fg.addView(ui.body(
-            tr("Frames inserted between the game's frames, by one of three engines. LSFG: Lossless Scaling 3.1; its " +
-                "shaders come from your own Lossless.dll (in the folder of the Lossless Scaling program installed " +
-                "through Steam), which is not part of the app. WFG and WIN-FG: built-in optical-flow engines from " +
-                "Bannerlator / WinNative (MIT), they need no files.",
-                "Вставные кадры между кадрами игры, одним из трёх движков. LSFG — Lossless Scaling 3.1, шейдеры " +
-                "берутся из вашего файла Lossless.dll (папка установленной в Steam программы Lossless Scaling), в " +
-                "приложение он не входит. WFG и WIN-FG — встроенные движки по оптическому потоку из Bannerlator / " +
-                "WinNative (MIT), файлов не требуют."),
+            tr("Frames inserted between the game's frames by LSFG (Lossless Scaling 3.1). Its shaders come from your " +
+                "own Lossless.dll (in the folder of the Lossless Scaling program installed through Steam), which is " +
+                "not part of the app: without it there is no frame generation.",
+                "Вставные кадры между кадрами игры — LSFG (Lossless Scaling 3.1). Шейдеры берутся из вашего файла " +
+                "Lossless.dll (папка установленной в Steam программы Lossless Scaling), в приложение он не входит: " +
+                "без него генерации кадров нет."),
             Cyber.MUTED, 11.5f,
         ))
-        fg.addView(ui.label(tr("Engine", "Движок")))
-        val (engineSeg, setEngine) = ui.segmented(LiveSettings.FG_ENGINE_LABELS,
-            LiveSettings.FG_ENGINE_VALUES.indexOf(live.fgEngine).coerceAtLeast(0)) { i ->
-            live.fgEngine = LiveSettings.FG_ENGINE_VALUES[i]
-            savePrefs()
-            refreshStatus()
-        }
-        fg.addView(engineSeg)
         lsfgStatusText = TextView(this).apply {
             textSize = 11f
             typeface = Cyber.MONO
@@ -805,62 +825,39 @@ class MainActivity : Activity() {
         }
         fg.addView(perf)
         liveSync += {
-            setEngine(LiveSettings.FG_ENGINE_VALUES.indexOf(live.fgEngine).coerceAtLeast(0))
             setMult(LiveSettings.FRAME_GEN_VALUES.indexOf(live.frameGen).coerceAtLeast(0))
             setFlow(LiveSettings.FG_FLOW_VALUES.indexOf(live.fgFlow).coerceAtLeast(0))
             setPerf(if (live.fgPerformance) 0 else 1)
         }
         fg.addView(ui.body(tr("Smoother picture, but the response comes one game frame later, and generation takes GPU time. " +
-            "The first LSFG start with a new DLL translates the shaders (a few seconds, in the background). WFG " +
-            "makes no frames while the game runs below about 24 fps (its own pacer). Mode: LSFG performance / " +
-            "quality network, WFG Fast / Balance, WIN-FG Performance / Balanced. All of this can also be " +
-            "switched in the game.",
+            "The first LSFG start with a new DLL translates the shaders (a few seconds, in the background). Mode: " +
+            "LSFG's performance / quality network. All of this can also be switched in the game.",
             "Плавнее картинка, но отклик позже на кадр игры и генерация занимает время GPU. Первый запуск " +
-            "LSFG с новым DLL транслирует шейдеры (несколько секунд, в фоне). WFG не делает кадров, пока игра идёт " +
-            "медленнее примерно 24 fps (его собственный пейсер). Режим: у LSFG сеть производительность / качество, у " +
-            "WFG Fast / Balance, у WIN-FG Performance / Balanced. Всё это переключается и в игре."),
+            "LSFG с новым DLL транслирует шейдеры (несколько секунд, в фоне). Режим: сеть LSFG производительность / " +
+            "качество. Всё это переключается и в игре."),
             Cyber.DIM, 11f))
 
         // The game's own frame generation (its "MetalFX" setting): which generator makes the frame (0.1.201).
         fg.addView(ui.label(tr("Game frame generation (MetalFX): generator", "Генерация кадров игры (MetalFX): генератор"), top = 10))
-        lateinit var extraSw: Switch
         val (gfgSeg, setGfg) = ui.segmented(LiveSettings.GAME_FG_LABELS, LiveSettings.gameFgIndex(live.gameFgEngine),
             Cyber.CYAN) { i ->
             live.gameFgEngine = LiveSettings.GAME_FG_CHOICES[i]
             live.save(this)
-            extraSw.isEnabled = live.gameFgEngine != LiveSettings.GAME_FG_LSFG
         }
         fg.addView(gfgSeg, ui.full(gfgSeg, 8))
-        val (extraRow, sw) = ui.toggle(
-            tr("Extrapolation (not as in MetalFX)", "Экстраполяция (не как в MetalFX)"),
-            tr("Off (as in MetalFX): a frame between two real ones, shown before the new one: an exact picture, " +
-                "response as with LSFG. On: the frame is predicted forward: response as without generation, but " +
-                "when the camera stops, the picture jerks back for a frame. LSFG always builds the frame in " +
-                "between.",
-                "Выкл (как в MetalFX) — кадр между двумя настоящими, показывается перед новым: картинка точная, отклик " +
-                "как у LSFG. Вкл — кадр угадывается вперёд: отклик как без генерации, но когда камера " +
-                "останавливается, картинка на кадр дёргается назад. LSFG всегда строит кадр между."),
-            live.gameFgExtrapolate,
-        ) { live.gameFgExtrapolate = it; live.save(this) }
-        extraSw = sw
-        extraSw.isEnabled = live.gameFgEngine != LiveSettings.GAME_FG_LSFG
-        liveSync += {
-            setGfg(LiveSettings.gameFgIndex(live.gameFgEngine))
-            if (extraSw.isChecked != live.gameFgExtrapolate) extraSw.isChecked = live.gameFgExtrapolate
-            extraSw.isEnabled = live.gameFgEngine != LiveSettings.GAME_FG_LSFG
-        }
-        fg.addView(extraRow)
+        liveSync += { setGfg(LiveSettings.gameFgIndex(live.gameFgEngine)) }
         fg.addView(ui.body(tr("Works when Graphics → Frame Generation → MetalFX is chosen in the game. The frame is built " +
-            "without the interface; the game draws the interface over it itself. METALFX: as the game " +
-            "intends, from the game's motion vectors (with the MetalFX upscaler) and depth, from the camera " +
-            "without them. CAMERA: from camera motion only (moving objects stand still). FG ENGINE: the engine " +
-            "chosen above (LSFG needs Lossless.dll; WFG / WIN-FG need nothing) on the frame without the " +
-            "interface; the multiplier above can stay off. Also switchable in the game.",
+            "without the interface, between two real ones, and shown before the new one (as MetalFX does); the " +
+            "game draws the interface over it itself. METALFX: as the game intends, from the game's motion " +
+            "vectors (with the MetalFX upscaler) and depth, from the camera without them. CAMERA: from camera " +
+            "motion only (moving objects stand still). LSFG: on the frame without the interface (needs " +
+            "Lossless.dll); the multiplier above can stay off. Also switchable in the game.",
             "Работает, когда в игре выбрано Графика → Генерация кадров → MetalFX. Кадр строится без " +
-            "интерфейса — интерфейс игра рисует поверх сама. METALFX: как задумано в игре — по векторам движения игры " +
-            "(при апскейлере MetalFX) и глубине, без них по камере. КАМЕРА: только по движению камеры (движущиеся " +
-            "объекты стоят). ДВИЖОК FG: движок, выбранный выше (LSFG нужен Lossless.dll, WFG / WIN-FG ничего не нужно), " +
-            "на кадре без интерфейса; множитель выше можно оставить выключенным. Переключается и в игре."), Cyber.DIM, 11f))
+            "интерфейса — между двумя настоящими, показывается перед новым (как в MetalFX); интерфейс игра рисует " +
+            "поверх сама. METALFX: как задумано в игре — по векторам движения игры (при апскейлере MetalFX) и " +
+            "глубине, без них по камере. КАМЕРА: только по движению камеры (движущиеся объекты стоят). LSFG: на " +
+            "кадре без интерфейса (нужен Lossless.dll); множитель выше можно оставить выключенным. Переключается и в " +
+            "игре."), Cyber.DIM, 11f))
         return fg
     }
 
@@ -871,8 +868,8 @@ class MainActivity : Activity() {
             lsfgStatusText.text = tr("Lossless.dll: ${f.length() / 1024} KiB, installed", "Lossless.dll: ${f.length() / 1024} KiB, установлен")
             lsfgStatusText.setTextColor(Cyber.GREEN)
         } else {
-            lsfgStatusText.text = tr("Lossless.dll not chosen: LSFG is unavailable (WFG and WIN-FG still work)",
-                "Lossless.dll не выбран — LSFG недоступен (WFG и WIN-FG работают)")
+            lsfgStatusText.text = tr("Lossless.dll not chosen: frame generation (LSFG) is unavailable",
+                "Lossless.dll не выбран — генерация кадров (LSFG) недоступна")
             lsfgStatusText.setTextColor(Cyber.YELLOW)
         }
     }
@@ -1217,7 +1214,11 @@ class MainActivity : Activity() {
         about.addView(ui.stat(tr("Package", "Пакет"), packageName, Cyber.TEXT))
         about.addView(ui.stat(tr("Device", "Устройство"), "${Build.MANUFACTURER} ${Build.MODEL}", Cyber.TEXT))
         about.addView(ui.stat("Android", "${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})", Cyber.TEXT))
-        about.addView(ui.stat("SoC", Build.SOC_MODEL.ifBlank { Build.HARDWARE }, Cyber.TEXT))
+        about.addView(ui.stat("SoC", SocNames.display(), Cyber.TEXT))
+        about.addView(ui.stat("CPU", LiveSettings.coreClassesText(), Cyber.TEXT))
+        if (DEVICE_RAM_MB > 0) {
+            about.addView(ui.stat("RAM", String.format(Locale.US, tr("%.1f GB", "%.1f ГБ"), DEVICE_RAM_MB / 1024.0), Cyber.TEXT))
+        }
         col.addView(about, ui.panelLp())
         return col
     }
@@ -1353,6 +1354,96 @@ class MainActivity : Activity() {
         tu.addView(tuDebugExtra)
         refreshTuDebug()
         debugBody.addView(tu, ui.panelLp())
+
+        // A/B of the runtime audit (docs/runtime-audit.md, phase 2): each switch brings back the old code path of
+        // one change, to compare two runs of the same scene. Read when the game starts.
+        val ab = ui.panel(Cyber.CYAN)
+        ab.addView(ui.header("05", tr("Runtime A/B", "A/B рантайма"), "AUDIT"))
+        ab.addView(ui.body(tr("Old code paths, to compare a run with and without a runtime change on the same scene. " +
+            "Leave them off for normal play. Applied at the next game start.",
+            "Старые пути кода, чтобы сравнить прогон с изменением рантайма и без него на одной сцене. Для обычной " +
+            "игры оставьте выключенными. Применяются при следующем запуске игры."), Cyber.MUTED, 11.5f))
+        fun abToggle(bit: Int, title: String, text: String) {
+            ab.addView(ui.toggle(title, text, abFlags and bit != 0) { on ->
+                abFlags = if (on) abFlags or bit else abFlags and bit.inv()
+                savePrefs(); refreshStatus()
+            }.first)
+        }
+        abToggle(CyPortJni.AB_LEGACY_RECORDING_LOCK, tr("Old recording lock", "Старая блокировка записи"),
+            tr("Command buffers, commits, texture creation, blits, uploads and mipmaps take the global lock " +
+                "exclusively again, as up to 0.1.222.",
+                "Командные буферы, коммиты, создание текстур, блиты, загрузки и мипмапы снова берут глобальную " +
+                "блокировку эксклюзивно, как до 0.1.222."))
+        abToggle(CyPortJni.AB_LEGACY_RWLOCK, tr("Old shared lock", "Старый общий режим"),
+            tr("The recording lock's shared mode is a pthread rwlock again (one cache line for all recording " +
+                "threads), as up to 0.1.225.",
+                "Общий режим блокировки записи снова на pthread rwlock (одна кэш-линия на все потоки записи), " +
+                "как до 0.1.225."))
+        abToggle(CyPortJni.AB_LEGACY_RECORD_PATHS, tr("Old recording paths", "Старые пути записи"),
+            tr("Arguments ring under one mutex, all raster states re-sent, separate locks for PSO / viewport / " +
+                "dispatch, command pools re-created, as up to 0.1.224.",
+                "Кольцо аргументов под одним мьютексом, все состояния растеризации заново, отдельные захваты на " +
+                "PSO / viewport / dispatch, пулы команд создаются заново, как до 0.1.224."))
+        abToggle(CyPortJni.AB_LEGACY_DARWIN_SYNC, tr("Old Darwin semaphores", "Старые семафоры Darwin"),
+            tr("dispatch and Mach semaphores and os_unfair_lock without the futex fast path, as up to 0.1.222.",
+                "Семафоры dispatch и Mach и os_unfair_lock без быстрого пути на futex, как до 0.1.222."))
+        abToggle(CyPortJni.AB_LEGACY_OBJC, tr("Old ObjC paths", "Старые пути ObjC"),
+            tr("Autorelease pools allocated every time, class lookups and isKindOfClass under the global mutex, " +
+                "no super-send cache, as up to 0.1.225.",
+                "Пулы autorelease выделяются каждый раз, поиск классов и isKindOfClass под общим мьютексом, без " +
+                "кэша super-вызовов, как до 0.1.225."))
+        abToggle(CyPortJni.AB_LEGACY_VK_DISPATCH, tr("Old Vulkan dispatch", "Старые вызовы Vulkan"),
+            tr("Vulkan device calls go through the loader's trampolines again instead of straight into the " +
+                "driver, as up to 0.1.225.",
+                "Вызовы Vulkan снова идут через переходники загрузчика, а не прямо в драйвер, как до 0.1.225."))
+        abToggle(CyPortJni.AB_LEGACY_ADPF_MEASURE, tr("Old ADPF measure", "Старый замер ADPF"),
+            tr("ADPF is told frame period minus waits against 0.9 x GPU time (always \"late\" when the GPU limits), " +
+                "as up to 0.1.225. Only matters with ADPF on.",
+                "ADPF получает период кадра минус ожидания против 0,9 × времени GPU (всегда «опаздываем», когда " +
+                "упор в GPU), как до 0.1.225. Важно только при включённом ADPF."))
+        abToggle(CyPortJni.AB_LEGACY_RUNTIME_THREADS, tr("Old runtime thread priority", "Старый приоритет потоков рантайма"),
+            tr("Completion, pacer and audio threads keep the priority and timer slack they inherit, as up to 0.1.225.",
+                "Потоки завершения, темпа и звука сохраняют унаследованные приоритет и timer slack, как до 0.1.225."))
+        abToggle(CyPortJni.AB_LEGACY_SPATIAL_AUDIO, tr("Old spatial audio", "Старый пространственный звук"),
+            tr("The game renders 36-channel ambisonics and the runtime plays two of the channels, as up to 0.1.225.",
+                "Игра рендерит 36-канальную амбисонику, а рантайм играет два канала из неё, как до 0.1.225."))
+        abToggle(CyPortJni.AB_LEGACY_PRIVATE_MAPPED, tr("Old Private buffers (mapped)", "Старые Private-буферы (отображённые)"),
+            tr("Private Metal buffers get host-visible mapped memory, zeroed by the CPU, and -contents returns the " +
+                "mapping, as up to 0.1.226.",
+                "Private-буферы Metal снова получают отображённую в CPU память, обнуляются процессором, а -contents " +
+                "возвращает отображение, как до 0.1.226."))
+        abToggle(CyPortJni.AB_LEGACY_ALLOCATION, tr("Old memory allocation", "Старое выделение памяти"),
+            tr("Every buffer and texture gets its own vkAllocateMemory on the game's thread (plus the small " +
+                "texture pool), as up to 0.1.226, instead of ranges of shared blocks made in the background.",
+                "Каждый буфер и текстура снова получают свой vkAllocateMemory в потоке игры (плюс малый пул " +
+                "текстур), как до 0.1.226, вместо участков общих блоков, которые готовятся в фоне."))
+
+        // Thread policy matrix (docs/runtime-audit.md D4, D2): experiments, off by default.
+        ab.addView(ui.label(tr("Experiments: thread policy", "Опыты: политика потоков"), top = 14))
+        abToggle(CyPortJni.EXP_BIG_CORE_AFFINITY, tr("Big cores for game threads", "Большие ядра для потоков игры"),
+            tr("GameThread, the render workers and the runtime's frame threads are bound to every core but the " +
+                "slowest class.",
+                "GameThread, рабочие потоки рендера и потоки кадра рантайма привязаны ко всем ядрам, кроме самых " +
+                "медленных."))
+        abToggle(CyPortJni.EXP_STAGED_YIELD, tr("Staged sched_yield", "Ступенчатый sched_yield"),
+            tr("The game's sched_yield pauses without a system call first, then yields, then sleeps 50 us in long " +
+                "waits.",
+                "sched_yield игры сначала ждёт без системного вызова, потом уступает ядро, а в долгих ожиданиях " +
+                "спит 50 мкс."))
+        ab.addView(ui.label(tr("CPU count told to the game", "Число ядер для игры"), top = 10))
+        // "System" = the cores the game may use (all, or the "CPU cores" choice); then this phone's own count and the
+        // two below it (the field holds up to 15).
+        val cpuTop = LiveSettings.CPU_COUNT.coerceAtMost(15)
+        val cpuValues = listOf(0) + (0..2).map { cpuTop - it }.filter { it >= 1 }
+        val cpuNow = (abFlags and CyPortJni.EXP_CPU_COUNT_MASK) ushr CyPortJni.EXP_CPU_COUNT_SHIFT
+        val (cpuSeg, _) = ui.segmented(listOf(tr("System", "Система")) + cpuValues.drop(1).map { it.toString() },
+            cpuValues.indexOf(cpuNow).coerceAtLeast(0), Cyber.CYAN) { i ->
+            abFlags = (abFlags and CyPortJni.EXP_CPU_COUNT_MASK.inv()) or
+                (cpuValues[i] shl CyPortJni.EXP_CPU_COUNT_SHIFT)
+            savePrefs(); refreshStatus()
+        }
+        ab.addView(cpuSeg, ui.full(cpuSeg, 6))
+        debugBody.addView(ab, ui.panelLp())
         return col
     }
 
@@ -1374,6 +1465,7 @@ class MainActivity : Activity() {
         if (perfDiag) parts += tr("diagnostics", "диагностика")
         if (debugLog) parts += tr("debug log", "debug-лог")
         if (shaderDebug) parts += tr("shader debugging", "отладка шейдеров")
+        if (abFlags != 0) parts += "A/B 0x" + Integer.toHexString(abFlags)
         return parts.joinToString(" · ")
     }
 
@@ -1451,10 +1543,10 @@ class MainActivity : Activity() {
         playStatusBox.addView(ui.stat(tr("Upscaler", "Апскейлер"), upscalerLabel(), if (upscalerActive()) Cyber.CYAN else Cyber.MUTED))
         playStatusBox.addView(ui.stat(tr("Driver", "Драйвер"), driver?.name ?: tr("System", "Системный"), if (driver != null) Cyber.CYAN else Cyber.TEXT))
         if (live.frameGen != 0) {
-            // WFG and Win-FG are built in; only LSFG needs the player's Lossless.dll.
-            val ok = live.fgEngine != LiveSettings.FG_ENGINE_LSFG || lsfgDll().exists()
+            // LSFG needs the player's Lossless.dll.
+            val ok = lsfgDll().exists()
             playStatusBox.addView(ui.stat(tr("Frame generation", "Генерация кадров"),
-                if (ok) "${LiveSettings.fgEngineName(live.fgEngine)} x${live.frameGen}" else tr("no Lossless.dll", "нет Lossless.dll"),
+                if (ok) "LSFG x${live.frameGen}" else tr("no Lossless.dll", "нет Lossless.dll"),
                 if (ok) Cyber.CYAN else Cyber.YELLOW))
         }
         if (live.fpsLimit != 0) playStatusBox.addView(ui.stat(tr("FPS limit", "Лимит FPS"), "${live.fpsLimit}", Cyber.CYAN))
@@ -1517,6 +1609,7 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_GPU_TURBO, live.gpuTurbo)
             putExtra(GameActivity.EXTRA_PSO_WARMUP, psoWarmup)
             putExtra(GameActivity.EXTRA_PERF_DIAG, dbg && perfDiag)
+            putExtra(GameActivity.EXTRA_AB_FLAGS, if (dbg) abFlags else 0)
             putExtra(GameActivity.EXTRA_LSFG_DLL, lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, gameRamMb)
         }

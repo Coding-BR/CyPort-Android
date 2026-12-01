@@ -3,8 +3,7 @@
 // used to stand: it is not a translation unit of its own and relies on everything defined above the include.
 
 // --- Frame probe -------------------------------------------------------------------------------------------
-// Black-screen bisection. Every kIntervalNs (at most kMaxProbes per run) one heavy frame (>= kMinDraws draws in
-// the previous frame, i.e. the 3D world rather than menus) is probed: every render pass started during that
+// Black-screen bisection, on demand (see below). Every render pass started during the probed
 // frame copies a kGrid x kGrid grid of texels of its attachments into a host-visible buffer -- before the pass for
 // attachments it loads (what earlier compute/render work left there) and after it for all of them -- and a
 // swapchain pass also samples the textures its fragment shader reads (the image that is put on screen). Once the
@@ -31,8 +30,8 @@
 // flush), ~2700 of them in a world frame, and render passes of the probed frame end under the exclusive recording
 // lock. The 0.1.186 run (log 222940) showed the idle black silhouettes on screen before and after the probed frame
 // while the probed frame itself rendered clean, and for a while after it the picture stayed clean. So since 0.1.187
-// there are no automatic probes (kMaxProbes 0; up to 0.1.186 four per run, one every 20 s): they would hide exactly
-// such hazards. Probe on demand, and read a clean probe of a broken picture as "the probe's synchronization fixes it".
+// there are no automatic probes (up to 0.1.186 four per run, one every 20 s; their code was removed in 0.1.232): they
+// would hide exactly such hazards. Read a clean probe of a broken picture as "the probe's synchronization fixes it".
 namespace frame_probe {
 constexpr uint32_t kGrid = 16;
 constexpr uint32_t kSamples = kGrid * kGrid;
@@ -44,9 +43,6 @@ constexpr const char* kCommandFile = "cyport_probe";
 // Storage textures at least this large are snapshotted after every compute encoder of a probed frame (compute
 // outputs: lighting, upscaling, post-processing); those sample sets are logged only when they changed.
 constexpr uint32_t kWatchMinW = 480, kWatchMinH = 270;
-constexpr uint32_t kMaxProbes = 0;  // automatic probes (see above); on-demand probes are not limited by it
-constexpr uint64_t kMinDraws = 300;
-constexpr int64_t kIntervalNs = 20'000'000'000LL;
 
 struct Rec {
     const void* cb = nullptr;
@@ -64,16 +60,14 @@ struct Stage {
     vk::VkAllocatedImage img{};
     bool usable = false;
 };
-std::mutex g_mtx;  // lock order: g_vk_cmd_mtx -> g_mtx
+std::mutex g_mtx;  // lock order: g_vk_cmd_mtx -> g_submit_mtx -> g_mtx (a leaf)
 std::vector<CypMTLTexture*> g_watch;
 std::unordered_map<int, Stage> g_stage;  // by VkFormat
 vk::VkAllocatedBuffer g_buf{};
 std::vector<Rec> g_recs;
 std::atomic<uint64_t> g_frame{~0ULL};  // g_present_count value while the probed frame is recorded
 bool g_armed = false;                  // records accepted until the probe is flushed
-uint32_t g_probes = 0;
 uint32_t g_pass_seq = 0;
-int64_t g_last_ns = 0;
 uint64_t g_prev_draws = 0;
 // On-demand probes. The command file is polled by its own thread (a stat on /sdcard can take milliseconds; on_present
 // runs under the recording lock). g_req_* are guarded by g_req_mtx, g_on_demand / g_label by g_mtx.
@@ -103,8 +97,10 @@ void watch_remove(CypMTLTexture* t) {
     if (it != g_watch.end()) g_watch.erase(it);
 }
 
+// The probe records into the command buffer being probed and shares its staging images and readback buffer across
+// command buffers: every recording function below needs g_vk_cmd_mtx held exclusively.
 void record(CypMTLCommandBuffer* cb, CypMTLTexture* tex, uint32_t mip, uint32_t layer, const std::string& what,
-            bool changes_only);
+            bool changes_only) CYP_REQUIRES(g_vk_cmd_mtx);
 
 // Texture ids a stage can reach through the game's descriptor tables (Metal shader converter layout): every
 // qword of the top-level argument buffer (index 2) that points into an MTLBuffer is read as a table of 24-byte
@@ -145,7 +141,8 @@ std::string bound_textures(const StageArgs& a) {
 }
 
 // Caller holds g_vk_cmd_mtx; the compute encoder has finished recording (outside any render pass).
-void after_compute(CypMTLCommandBuffer* cb, uint32_t pass, const char* tags, uint32_t ndisp) {
+void after_compute(CypMTLCommandBuffer* cb, uint32_t pass, const char* tags, uint32_t ndisp)
+    CYP_REQUIRES(g_vk_cmd_mtx) {
     std::vector<CypMTLTexture*> watch;
     {
         std::lock_guard lock(g_mtx);
@@ -180,7 +177,7 @@ Stage* stage_for(VkFormat fmt) {
 
 // Caller holds g_vk_cmd_mtx; `cmd` is outside a render pass. `mip` / `layer` are absolute (image) indices.
 void record(CypMTLCommandBuffer* cb, CypMTLTexture* tex, uint32_t mip, uint32_t layer, const std::string& what,
-            bool changes_only = false) {
+            bool changes_only = false) CYP_REQUIRES(g_vk_cmd_mtx) {
     if (!cb || cb->cmd == VK_NULL_HANDLE || !tex || tex->vk_img.image == VK_NULL_HANDLE || tex->is_swapchain_image ||
         tex->tbuf_vk != VK_NULL_HANDLE || tex->vk_img.depth > 1 ||
         (tex->vk_usage != 0 && !(tex->vk_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) {
@@ -200,9 +197,8 @@ void record(CypMTLCommandBuffer* cb, CypMTLTexture* tex, uint32_t mip, uint32_t 
         if (!g_vk->create_buffer(static_cast<VkDeviceSize>(kMaxRecs) * kRecBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, g_buf) ||
             !g_buf.mapped) {
-            CYP_LOGW(kTag, "PROBE: host-visible probe buffer unavailable, frame probe disabled");
+            CYP_LOGW(kTag, "PROBE: host-visible probe buffer unavailable, this probe records nothing");
             g_armed = false;
-            g_probes = kMaxProbes;
             return;
         }
     }
@@ -306,8 +302,10 @@ void record(CypMTLCommandBuffer* cb, CypMTLTexture* tex, uint32_t mip, uint32_t 
     g_recs.push_back(std::move(rec));
 }
 
-// Caller holds g_vk_cmd_mtx (cb_commit, after submit_seq was assigned).
-void on_commit(CypMTLCommandBuffer* cb) {
+// Caller holds g_submit_mtx (cb_commit, after submit_seq was assigned; in either mode of g_vk_cmd_mtx since
+// 2026-11-30: commits while the probed frame is recorded still hold it exclusively, later ones of that frame's
+// command buffers may not). Bookkeeping under g_mtx only.
+void on_commit(CypMTLCommandBuffer* cb) CYP_REQUIRES(g_submit_mtx) {
     std::lock_guard lock(g_mtx);
     if (!g_armed) return;
     for (Rec& r : g_recs) {
@@ -574,7 +572,8 @@ void write_dump(std::string path, uint64_t frame, std::string label, std::vector
              path.c_str());
 }
 
-// Caller holds g_vk_cmd_mtx (cb_commit, right after a present). Arms a probe, or logs a finished one.
+// Called after a present, outside g_vk_cmd_mtx (serialised by the presenting thread's statistics lock; the probe
+// state it touches is under g_mtx). Arms a probe, or logs a finished one.
 void on_present(uint64_t fnum, uint64_t total_draws) {
     static std::once_flag s_poll;
     std::call_once(s_poll, [] { std::thread(poll_thread).detach(); });
@@ -655,43 +654,22 @@ void on_present(uint64_t fnum, uint64_t total_draws) {
         g_frame.store(~0ULL, std::memory_order_relaxed);
         return;
     }
-    const int64_t now = mono_now_ns();
+    // On demand: the next frame with any draws.
+    std::string label;
     {
-        // On demand: the next frame with any draws, outside the automatic schedule.
-        bool req = false;
-        std::string label;
-        {
-            std::lock_guard rl(g_req_mtx);
-            if (g_req_pending && draws > 0) {
-                req = true;
-                label = g_req_label;
-                g_req_pending = false;
-            }
-        }
-        if (req) {
-            g_on_demand = true;
-            g_label = label;
-            ++g_on_demand_n;
-            g_armed = true;
-            g_recs.clear();
-            g_frame.store(fnum, std::memory_order_relaxed);
-            CYP_LOGI(kTag, "PROBE: probing frame %llu on demand (\"%s\", %llu draws in the previous frame, on-demand probe "
-                     "%u)", static_cast<unsigned long long>(fnum), label.c_str(), static_cast<unsigned long long>(draws),
-                     g_on_demand_n);
-            return;
-        }
+        std::lock_guard rl(g_req_mtx);
+        if (!g_req_pending || draws == 0) return;
+        label = g_req_label;
+        g_req_pending = false;
     }
-    if (g_probes >= kMaxProbes || draws < kMinDraws || (g_last_ns != 0 && now - g_last_ns < kIntervalNs)) return;
-    if (g_last_ns == 0) {
-        g_last_ns = now;  // first heavy frame: let the scene settle for one interval
-        return;
-    }
-    g_last_ns = now;
-    ++g_probes;
+    g_on_demand = true;
+    g_label = label;
+    ++g_on_demand_n;
     g_armed = true;
     g_recs.clear();
     g_frame.store(fnum, std::memory_order_relaxed);
-    CYP_LOGI(kTag, "PROBE: probing frame %llu (%llu draws in the previous frame, probe %u/%u)",
-             static_cast<unsigned long long>(fnum), static_cast<unsigned long long>(draws), g_probes, kMaxProbes);
+    CYP_LOGI(kTag, "PROBE: probing frame %llu on demand (\"%s\", %llu draws in the previous frame, on-demand probe "
+             "%u)", static_cast<unsigned long long>(fnum), label.c_str(), static_cast<unsigned long long>(draws),
+             g_on_demand_n);
 }
 }  // namespace frame_probe

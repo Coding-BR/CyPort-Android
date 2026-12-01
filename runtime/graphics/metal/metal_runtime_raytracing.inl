@@ -47,6 +47,7 @@ struct AccelStruct : objc::ObjcObject {
     uint64_t gpu_id = 0;
     VkDeviceAddress address = 0;
     bool top_level = false;  // set by its first build
+    bool built = false;      // a build (or a copy from a built structure) was encoded into it; guarded by g_accel_mtx
     uint64_t built_seq = 0;  // order of top-level builds (newest wins a descriptor slot)
 };
 struct AccelEncoder : objc::ObjcObject {
@@ -190,9 +191,10 @@ bool translate(objc::ObjcObject* desc, Build& b, bool with_data) {
             // The instance buffer is read here, on the CPU, when the build is encoded: the game must have written
             // it by then (it does on a Mac too, unless a shader fills it; that case would show up as garbage).
             const uint64_t stride = id->instance_stride ? id->instance_stride : 72;
-            const CypMTLBuffer* src_buf = id->instance_buffer;
-            if (!src_buf || !src_buf->vk_buf.mapped ||
-                id->instance_offset + stride * count > src_buf->vk_buf.size) {
+            // A Private instance buffer has no host mapping since M2 (phase 3): mapped here on first use.
+            CypMTLBuffer* src_buf = const_cast<CypMTLBuffer*>(id->instance_buffer);
+            const void* src_map = src_buf ? g_vk->map_lazily(src_buf->vk_buf) : nullptr;
+            if (!src_buf || !src_map || id->instance_offset + stride * count > src_buf->vk_buf.size) {
                 refuse("instance descriptor buffer missing, unmapped or too small for instanceCount", count);
                 return false;
             }
@@ -202,7 +204,7 @@ bool translate(objc::ObjcObject* desc, Build& b, bool with_data) {
                 CYP_LOGE(kTag, "RT: no memory for %u converted instances", count);
                 return false;
             }
-            const uint8_t* src = static_cast<const uint8_t*>(src_buf->vk_buf.mapped) + id->instance_offset;
+            const uint8_t* src = static_cast<const uint8_t*>(src_map) + id->instance_offset;
             auto* dst = static_cast<VkAccelerationStructureInstanceKHR*>(b.staging.mapped);
             uint32_t unknown = 0, wide_ids = 0;
             std::lock_guard lock(g_accel_mtx);
@@ -377,6 +379,38 @@ void note_build(const Build& b, bool refit) {
     since = now;
 }
 
+// Acceleration-structure work as a GPU unit of its own (diagnosis 2026-12-01, docs/workarounds.md section 23). Before,
+// a build, refit, copy or size query had no breadcrumb: its GPU time went to the next dispatch / render pass in the
+// "GPU top" rows, and when the driver hung inside a build the DEVICE_LOST dump blamed that unit's shader (on DD-Turnip
+// v1.0.0 cs:1f1b7b125ade, a plain scatter, which then counted towards running as a stub). Each operation is now a
+// unit whose description starts with "accel <kind> <level>": profile_unit_key gives each kind one row, and
+// dump_breadcrumbs never auto-disables a shader for a hang in or right behind one. `trace_item` names the kind in the
+// command buffer's fault trace ("Last 8 submitted command buffers"; consecutive equal items collapse). `stages`: where
+// the recorded command runs; in forensic mode the breadcrumb's slot write waits for them, so a landed breadcrumb means
+// the operation finished. Caller holds the command buffer's RecGuard.
+void accel_unit_locked(CypMTLCommandBuffer* cb, VkPipelineStageFlags stages, const char* trace_item, std::string desc)
+    CYP_REQUIRES_SHARED(g_vk_cmd_mtx) {
+    trace_cb(cb, trace_item);
+    cb->last_traced_pso.store(nullptr, std::memory_order_relaxed);  // the next dispatch names its shader again
+    if (!bc_wanted(cb)) return;
+    if (g_bc_forensic) {
+        vkCmdPipelineBarrier(cb->cmd, stages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 0, nullptr);
+    }
+    breadcrumb(cb, cb->cmd, std::move(desc));
+}
+
+// Once per kind: work on a structure that no build was encoded for before it (recording order; the driver reads an
+// empty or stale structure), or a build into memory smaller than the driver asks for.
+void warn_accel_once(const char* kind, const std::string& detail) {
+    static std::mutex mtx;
+    static std::unordered_set<std::string> seen;
+    {
+        std::lock_guard lock(mtx);
+        if (!seen.insert(kind).second) return;
+    }
+    CYP_LOGE(kTag, "RT: %s (%s); logged once", kind, detail.c_str());
+}
+
 // build (src == nullptr) or refit of `dst` from `src`.
 void encode_build(AccelEncoder* e, AccelStruct* src, AccelStruct* dst, objc::ObjcObject* desc, CypMTLBuffer* scratch,
                   uint64_t scratch_offset) {
@@ -389,6 +423,40 @@ void encode_build(AccelEncoder* e, AccelStruct* src, AccelStruct* dst, objc::Obj
     b.info.srcAccelerationStructure = src ? src->handle : VK_NULL_HANDLE;
     b.info.dstAccelerationStructure = dst->handle;
     b.info.scratchData.deviceAddress = (scratch->vk_buf.device_address + scratch_offset + align - 1) / align * align;
+    // What the driver needs against what the game gave (the game sizes both from dev_accel_sizes): a build past the
+    // end of either writes into other memory.
+    VkAccelerationStructureBuildSizesInfoKHR need{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    vkGetAccelerationStructureBuildSizesKHR(g_vk->device(), VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &b.info,
+                                            b.counts.data(), &need);
+    const uint64_t scratch_used = b.info.scratchData.deviceAddress - scratch->vk_buf.device_address;
+    const uint64_t scratch_have = scratch->vk_buf.size > scratch_used ? scratch->vk_buf.size - scratch_used : 0;
+    const uint64_t scratch_need = src ? need.updateScratchSize : need.buildScratchSize;
+    uint64_t leaves = 0;
+    for (uint32_t c : b.counts) leaves += c;
+    bool src_built = true;
+    if (src) {
+        std::lock_guard lock(g_accel_mtx);
+        src_built = src->built;
+    }
+    char txt[288];
+    std::snprintf(txt, sizeof(txt), "accel %s %s id=0x%llx", src ? "refit" : "build", b.top_level ? "TLAS" : "BLAS",
+                  static_cast<unsigned long long>(dst->gpu_id));
+    std::string desc_str = txt;
+    if (src && src != dst) {
+        std::snprintf(txt, sizeof(txt), " from=0x%llx", static_cast<unsigned long long>(src->gpu_id));
+        desc_str += txt;
+    }
+    std::snprintf(txt, sizeof(txt), " %s=%llu geos=%zu flags=0x%x struct=%llu/%llu scratch=%llu/%llu%s%s%s",
+                  b.top_level ? "instances" : "tris", static_cast<unsigned long long>(leaves), b.counts.size(),
+                  static_cast<unsigned>(b.info.flags), static_cast<unsigned long long>(need.accelerationStructureSize),
+                  static_cast<unsigned long long>(dst->size), static_cast<unsigned long long>(scratch_need),
+                  static_cast<unsigned long long>(scratch_have), leaves == 0 ? " EMPTY" : "",
+                  need.accelerationStructureSize > dst->size || scratch_need > scratch_have ? " TOO SMALL" : "",
+                  src_built ? "" : " SOURCE NEVER BUILT");
+    desc_str += txt;
+    if (need.accelerationStructureSize > dst->size) warn_accel_once("a build into a structure smaller than it needs", desc_str);
+    if (scratch_need > scratch_have) warn_accel_once("a build with less scratch memory than it needs", desc_str);
+    if (!src_built) warn_accel_once("a refit of a structure no build was encoded for", desc_str);
     const VkAccelerationStructureBuildRangeInfoKHR* ranges = b.ranges.data();
     {
         RecGuard rg(e->cmd_buf);
@@ -403,6 +471,9 @@ void encode_build(AccelEncoder* e, AccelStruct* src, AccelStruct* dst, objc::Obj
         vkCmdPipelineBarrier(e->cmd_buf->cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                              VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &mb, 0, nullptr, 0, nullptr);
+        accel_unit_locked(e->cmd_buf, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                          b.top_level ? (src ? "as:tlas-refit" : "as:tlas-build") : (src ? "as:blas-refit" : "as:blas-build"),
+                          std::move(desc_str));
     }
     if (b.staging.buffer != VK_NULL_HANDLE) {  // the converted instances live until the GPU has run the build
         DeferredRelease d;
@@ -411,8 +482,9 @@ void encode_build(AccelEncoder* e, AccelStruct* src, AccelStruct* dst, objc::Obj
         std::lock_guard lock(g_release_mtx);
         g_releases.push_back(std::move(d));
     }
+    std::lock_guard lock(g_accel_mtx);
+    dst->built = true;
     if (b.top_level) {
-        std::lock_guard lock(g_accel_mtx);
         dst->top_level = true;
         dst->built_seq = ++g_tlas_builds;
     }
@@ -452,6 +524,16 @@ void enc_write_compacted(AccelEncoder* e, objc::SEL, AccelStruct* a, CypMTLBuffe
         query = g_compact_next;
         g_compact_next = (g_compact_next + 1) % kCompactQueries;
     }
+    bool built, top_level;
+    {
+        std::lock_guard lock(g_accel_mtx);
+        built = a->built;
+        top_level = a->top_level;
+    }
+    char txt[128];
+    std::snprintf(txt, sizeof(txt), "accel size-query %s id=0x%llx%s", top_level ? "TLAS" : "BLAS",
+                  static_cast<unsigned long long>(a->gpu_id), built ? "" : " NEVER BUILT");
+    if (!built) warn_accel_once("a compacted-size query of a structure no build was encoded for", txt);
     uint64_t wb, we;
     xfer_range(buf->vk_buf, offset, wide ? 8 : 4, wb, we);
     RecGuard rg(e->cmd_buf);
@@ -464,6 +546,8 @@ void enc_write_compacted(AccelEncoder* e, objc::SEL, AccelStruct* a, CypMTLBuffe
     xfer_begin_locked(e->cmd_buf, 0, 0, wb, we);
     vkCmdCopyQueryPoolResults(e->cmd_buf->cmd, g_compact_pool, query, 1, buf->vk_buf.buffer, offset, wide ? 8 : 4,
                               (wide ? VK_QUERY_RESULT_64_BIT : 0) | VK_QUERY_RESULT_WAIT_BIT);
+    accel_unit_locked(e->cmd_buf, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      "as:size-query", txt);
 }
 
 void enc_copy(AccelEncoder* e, AccelStruct* src, AccelStruct* dst, bool compact) {
@@ -472,9 +556,26 @@ void enc_copy(AccelEncoder* e, AccelStruct* src, AccelStruct* dst, bool compact)
     ci.src = src->handle;
     ci.dst = dst->handle;
     ci.mode = compact ? VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR : VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR;
-    RecGuard rg(e->cmd_buf);
-    vkCmdCopyAccelerationStructureKHR(e->cmd_buf->cmd, &ci);
+    bool src_built, src_top;
+    {
+        std::lock_guard lock(g_accel_mtx);
+        src_built = src->built;
+        src_top = src->top_level;
+    }
+    char txt[160];
+    std::snprintf(txt, sizeof(txt), "accel %s %s id=0x%llx from=0x%llx size=%llu->%llu%s", compact ? "compact" : "clone",
+                  src_top ? "TLAS" : "BLAS", static_cast<unsigned long long>(dst->gpu_id),
+                  static_cast<unsigned long long>(src->gpu_id), static_cast<unsigned long long>(src->size),
+                  static_cast<unsigned long long>(dst->size), src_built ? "" : " SOURCE NEVER BUILT");
+    if (!src_built) warn_accel_once("a copy from a structure no build was encoded for", txt);
+    {
+        RecGuard rg(e->cmd_buf);
+        vkCmdCopyAccelerationStructureKHR(e->cmd_buf->cmd, &ci);
+        accel_unit_locked(e->cmd_buf, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                          compact ? "as:compact" : "as:clone", txt);
+    }
     std::lock_guard lock(g_accel_mtx);
+    dst->built = src->built;
     dst->top_level = src->top_level;
     if (dst->top_level) dst->built_seq = ++g_tlas_builds;
 }
@@ -501,7 +602,7 @@ bool top_level_slots(VkAccelerationStructureKHR out[kRtAccelSlots]) {
 // ---- Ray tracing pipelines: linked functions, function tables, the set of top-level structures ----
 //
 // A kernel that traces rays (CypMTLFunction::rt_kernel) is translated a second time when its pipeline is created,
-// together with the functions of the descriptor's MTLLinkedFunctions (air_rt_link.inl). A function's index in that
+// together with the functions of the descriptor's MTLLinkedFunctions (air_rt_link.cpp). A function's index in that
 // list + 1 is its id: what a function handle carries and what a function table stores.
 
 struct FunctionDesc : objc::ObjcObject {  // MTLFunctionDescriptor
@@ -543,13 +644,85 @@ void set_retained(objc::ObjcObject*& slot, objc::ObjcObject* v) {
 std::mutex g_set_mtx;  // guards everything below
 VkDescriptorSetLayout g_set_layout = VK_NULL_HANDLE;
 VkPipelineLayout g_pipeline_layout = VK_NULL_HANDLE;
-VkDescriptorPool g_set_pool = VK_NULL_HANDLE;
 // The set is rewritten only when the top-level structures change (a structure created or freed, not rebuilt), and
-// each rewrite takes the next set of the ring: command buffers in flight keep the ones they were recorded with.
-constexpr uint32_t kSetRing = 64;
-VkDescriptorSet g_sets[kSetRing]{};
+// each rewrite takes another set of the ring: command buffers in flight keep the ones they were recorded with. A set
+// that stops being the current one gets a retire ticket (make_retire_ticket: command buffers that bound it may still
+// be recording, or queued); it is written again only once that ticket is ready. Up to 0.1.214 the ring was reused
+// round-robin with no such check, i.e. a set still read by a pending command buffer could be rewritten.
+// No set free: the ring grows by kSetRing sets (a pool of their own), logged. It never waits for one: the caller
+// records under RecGuard (g_vk_cmd_mtx shared), and a ticket only advances through commits and presents, which a
+// recording thread must not wait for (presenting commits take that lock exclusively).
+constexpr uint32_t kSetRing = 64;              // sets per descriptor pool
+constexpr uint32_t kSetRingMax = 16 * kSetRing;  // beyond this the dispatch is dropped (logged): something leaks
+struct SetSlot {
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    bool used = false;      // written at least once
+    RetireTicket ticket{};  // taken when it stopped being the current set
+};
+std::vector<SetSlot> g_sets;
+std::vector<VkDescriptorPool> g_set_pools;
 uint32_t g_set_cur = UINT32_MAX;
 VkAccelerationStructureKHR g_set_content[kRtAccelSlots]{};
+uint64_t g_set_rewrites = 0;  // statistics for the log lines below
+uint64_t g_set_skipped = 0;   // sets passed over because their ticket was not ready yet
+uint64_t g_set_dropped = 0;   // dispatches dropped with the ring at kSetRingMax
+
+// Adds kSetRing sets, from a descriptor pool of their own, to the ring (caller holds g_set_mtx).
+bool grow_sets_locked(VkDevice dev) {
+    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kSetRing * kRtAccelSlots};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = kSetRing;
+    pi.poolSizeCount = 1;
+    pi.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    if (vkCreateDescriptorPool(dev, &pi, nullptr, &pool) != VK_SUCCESS) return false;
+    VkDescriptorSetLayout per_set[kSetRing];
+    for (VkDescriptorSetLayout& l : per_set) l = g_set_layout;
+    VkDescriptorSet sets[kSetRing]{};
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = pool;
+    ai.descriptorSetCount = kSetRing;
+    ai.pSetLayouts = per_set;
+    if (vkAllocateDescriptorSets(dev, &ai, sets) != VK_SUCCESS) {
+        vkDestroyDescriptorPool(dev, pool, nullptr);
+        return false;
+    }
+    g_set_pools.push_back(pool);
+    for (VkDescriptorSet s : sets) g_sets.push_back(SetSlot{s});
+    return true;
+}
+
+// The set to write the new top-level structures into: the first one after the current set (the oldest first) that
+// no command buffer can still use; the ring grows when there is none. UINT32_MAX = none (logged).
+uint32_t free_set_locked() {
+    const uint32_t n = static_cast<uint32_t>(g_sets.size());
+    const uint32_t start = g_set_cur == UINT32_MAX ? 0 : g_set_cur + 1;
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint32_t i = (start + k) % n;
+        if (i == g_set_cur) continue;
+        SetSlot& s = g_sets[i];
+        if (!s.used || retire_ticket_ready(s.ticket)) return i;
+        ++g_set_skipped;
+    }
+    if (n + kSetRing <= kSetRingMax && grow_sets_locked(g_vk->device())) {
+        CYP_LOGW(kTag, "RT: none of the %u sets of top-level structures is retired yet (rewrite %llu, %llu sets passed "
+                 "over so far; present %llu, submission %llu, completed %llu): ring grown to %u sets", n,
+                 static_cast<unsigned long long>(g_set_rewrites + 1), static_cast<unsigned long long>(g_set_skipped),
+                 static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_last_submitted_seq.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_completed_seq.load(std::memory_order_acquire)), n + kSetRing);
+        return n;  // the first of the new sets
+    }
+    if (g_set_dropped++ % 100 == 0) {
+        CYP_LOGE(kTag, "RT: none of the %u sets of top-level structures is retired and the ring cannot grow (limit %u): "
+                 "ray tracing dispatch dropped (%llu so far; present %llu, submission %llu, completed %llu)", n,
+                 kSetRingMax, static_cast<unsigned long long>(g_set_dropped),
+                 static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_last_submitted_seq.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_completed_seq.load(std::memory_order_acquire)));
+    }
+    return UINT32_MAX;
+}
 
 static_assert(kRtAccelSet == 1, "the ray tracing pipeline layout is [shared set 0, top-level structures]");
 
@@ -567,30 +740,20 @@ VkPipelineLayout pipeline_layout() {
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     li.bindingCount = 1;
     li.pBindings = &b;
-    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kSetRing * kRtAccelSlots};
-    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pi.maxSets = kSetRing;
-    pi.poolSizeCount = 1;
-    pi.pPoolSizes = &ps;
-    VkDescriptorSetLayout per_set[kSetRing];
-    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorSetCount = kSetRing;
-    ai.pSetLayouts = per_set;
     const VkPushConstantRange pcr{VK_SHADER_STAGE_ALL, 0, sizeof(PushConstantsData)};
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 2;
     pl.pushConstantRangeCount = 1;
     pl.pPushConstantRanges = &pcr;
     VkPipelineLayout layout = VK_NULL_HANDLE;
-    bool ok = vkCreateDescriptorSetLayout(dev, &li, nullptr, &g_set_layout) == VK_SUCCESS &&
-              vkCreateDescriptorPool(dev, &pi, nullptr, &g_set_pool) == VK_SUCCESS;
+    // A retry after a failure keeps what the earlier attempt created (the sets belong to g_set_layout).
+    bool ok = (g_set_layout != VK_NULL_HANDLE ||
+               vkCreateDescriptorSetLayout(dev, &li, nullptr, &g_set_layout) == VK_SUCCESS) &&
+              (!g_sets.empty() || grow_sets_locked(dev));
     if (ok) {
-        for (VkDescriptorSetLayout& l : per_set) l = g_set_layout;
-        ai.descriptorPool = g_set_pool;
         const VkDescriptorSetLayout sets[2] = {g_bindless_set_layout, g_set_layout};
         pl.pSetLayouts = sets;
-        ok = vkAllocateDescriptorSets(dev, &ai, g_sets) == VK_SUCCESS &&
-             vkCreatePipelineLayout(dev, &pl, nullptr, &layout) == VK_SUCCESS;
+        ok = vkCreatePipelineLayout(dev, &pl, nullptr, &layout) == VK_SUCCESS;
     }
     if (!ok) {
         CYP_LOGE(kTag, "RT: the pipeline layout with the set of top-level structures could not be created");
@@ -602,7 +765,8 @@ VkPipelineLayout pipeline_layout() {
 
 // Binds the set of top-level structures for a dispatch of a ray tracing pipeline (the caller records into `cmd`).
 // false = there is nothing to trace against, and the dispatch must not be recorded: the pipeline reads the set.
-bool bind_top_level_locked(VkCommandBuffer cmd) {
+// Recording mode (RecGuard) at least: it never waits for a retire ticket (see free_set_locked).
+bool bind_top_level_locked(VkCommandBuffer cmd) CYP_REQUIRES_SHARED(g_vk_cmd_mtx) {
     VkAccelerationStructureKHR want[kRtAccelSlots];
     if (!top_level_slots(want)) {
         refuse("a ray tracing dispatch before any top-level structure was built", 0);
@@ -611,21 +775,26 @@ bool bind_top_level_locked(VkCommandBuffer cmd) {
     std::lock_guard lock(g_set_mtx);
     if (g_pipeline_layout == VK_NULL_HANDLE) return false;
     if (g_set_cur == UINT32_MAX || std::memcmp(want, g_set_content, sizeof(want)) != 0) {
-        g_set_cur = g_set_cur == UINT32_MAX ? 0 : (g_set_cur + 1) % kSetRing;
+        const uint32_t next = free_set_locked();
+        if (next == UINT32_MAX) return false;  // logged; the current set keeps its (old) structures
+        if (g_set_cur != UINT32_MAX) g_sets[g_set_cur].ticket = make_retire_ticket();
+        g_set_cur = next;
+        g_sets[next].used = true;
+        ++g_set_rewrites;
         VkWriteDescriptorSetAccelerationStructureKHR was{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
         was.accelerationStructureCount = kRtAccelSlots;
         was.pAccelerationStructures = want;
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.pNext = &was;
-        w.dstSet = g_sets[g_set_cur];
+        w.dstSet = g_sets[next].set;
         w.dstBinding = kRtAccelBinding;
         w.descriptorCount = kRtAccelSlots;
         w.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
         vkUpdateDescriptorSets(g_vk->device(), 1, &w, 0, nullptr);
         std::memcpy(g_set_content, want, sizeof(want));
     }
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeline_layout, kRtAccelSet, 1, &g_sets[g_set_cur], 0,
-                            nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeline_layout, kRtAccelSet, 1,
+                            &g_sets[g_set_cur].set, 0, nullptr);
     return true;
 }
 

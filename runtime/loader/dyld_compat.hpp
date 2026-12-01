@@ -1,7 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -11,11 +14,19 @@
 
 namespace cyport::loader {
 
+// Thread safety: load_image (also from the game's dlopen while it runs), the lookups and the image accessors take
+// one recursive lock, as dyld's own API lock: a dependency or an initializer that calls dlopen on the same thread
+// re-enters it. Loaded images are never unloaded, so LoadedImage pointers and image names stay valid without it.
+// find_image_for_address reads a separate table without any lock (signal handlers).
 class DyldRuntime {
 public:
     explicit DyldRuntime(SymbolResolver& resolver);
 
-    void set_executable_dir(const std::string& dir) { executable_dir_ = dir; }
+    void set_executable_dir(const std::string& dir);
+
+    // Called before the initializers of newly loaded images run (load_image with run_inits, run_all_initializers),
+    // with the lock held: the runner makes the trampoline stubs bound into those images executable here.
+    void set_before_initializers_hook(std::function<void()> hook);
 
     // Loads an image and recursively resolves its bundled @executable_path / @rpath dylibs.
     // Apple system frameworks/libs are satisfied by SymbolResolver host shims.
@@ -31,18 +42,38 @@ public:
     const char* image_name(uint32_t idx) const;
     size_t image_span(uint32_t idx) const;
 
-    const std::string& last_error() const { return last_error_; }
+    // Lock-free and async-signal-safe (crash handler, stall sampler): the image whose [header, header + span)
+    // holds addr. Returns false when no loaded image does.
+    bool find_image_for_address(uintptr_t addr, uintptr_t& image_base, const char*& image_name) const;
+
+    std::string last_error() const;
     SymbolResolver& resolver() { return resolver_; }
 
 private:
+    LoadedImage* load_image_locked(const std::string& path, std::string& out_error, bool run_inits);
     std::string resolve_dylib_path(const std::string& dylib_ref, const ParsedImage& parent) const;
+    // One line after load_image mapped new images: what was kept out of anonymous memory, and RssAnon / RssFile.
+    void log_image_memory(const std::string& path, size_t first_new_image,
+                          const SymbolResolver::ExportNameStats& names_before) const;
+
+    struct ImageRange {
+        uintptr_t start = 0;
+        size_t span = 0;
+        const char* name = nullptr;
+    };
+    static constexpr uint32_t kMaxImageRanges = 64;
 
     SymbolResolver& resolver_;
+    mutable std::recursive_mutex mtx_;  // everything below except the range table
     std::string executable_dir_;
     std::vector<std::unique_ptr<LoadedImage>> images_;
     std::unordered_map<std::string, LoadedImage*> by_basename_;
     uint64_t next_image_id_ = 1;
     mutable std::string last_error_;
+    std::function<void()> before_initializers_;
+    // Written under mtx_ (entry first, then the count with release), read without a lock.
+    ImageRange ranges_[kMaxImageRanges];
+    std::atomic<uint32_t> range_count_{0};
 };
 
 }  // namespace cyport::loader

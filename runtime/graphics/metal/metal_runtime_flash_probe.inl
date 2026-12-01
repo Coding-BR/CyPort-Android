@@ -19,7 +19,7 @@ Counters read_counters() {
     c.draws = g_total_draw_count.load(std::memory_order_relaxed);
     c.swap_draws = g_swap_draw_count.load(std::memory_order_relaxed);
     c.swap_passes = g_swap_pass_count.load(std::memory_order_relaxed);
-    c.dispatches = g_total_dispatch_count.load(std::memory_order_relaxed);
+    c.dispatches = total_dispatch_count();
     c.pipes = g_pipelines_created.load(std::memory_order_relaxed);
     c.uploads = g_stat_init_ops.load(std::memory_order_relaxed);
     return c;
@@ -49,8 +49,9 @@ int64_t g_win_ns = 0;
 uint64_t g_win_frames = 0, g_win_black = 0, g_win_white = 0, g_win_skipped = 0, g_win_never_rendered = 0;
 double g_win_min = 255.0, g_win_max = 0.0, g_win_sum = 0.0;
 
-// Caller holds g_vk_cmd_mtx; records into cb->cmd right before vkEndCommandBuffer.
-void record_locked(CypMTLCommandBuffer* cb, const char* path) {
+// Caller holds g_vk_cmd_mtx exclusively (cb_commit: the swapchain image of the present); records into cb->cmd right
+// before vkEndCommandBuffer.
+void record_locked(CypMTLCommandBuffer* cb, const char* path) CYP_REQUIRES(g_vk_cmd_mtx) {
     if (!g_perf_diag || !cb || cb->cmd == VK_NULL_HANDLE || !cb->pending_present || !g_vk->swapchain_readable()) return;
     CypCAMetalDrawable* d = cb->pending_present;
     const auto& imgs = g_vk->swapchain_images();

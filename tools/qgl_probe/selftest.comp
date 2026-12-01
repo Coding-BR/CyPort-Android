@@ -42,7 +42,7 @@ void main() {
     U32s elem = U32s(a + uint64_t(idx) * uint64_t(4));
     o.v[base + 31u] = uint64_t(elem.d[0]);
 
-    // The guard itself, as air_to_spirv.cpp emits it: redirect an invalid address to the "null" buffer.
+    // The guard itself, as air_lower_memory.cpp emits it: redirect an invalid address to the "null" buffer.
     uvec2 n = unpackUint2x32(pc.m[10]);
     uvec2 g = unpackUint2x32(pc.m[11]);
     bool ok = g.y < 256u && (g.y != 0u || g.x >= 524288u);

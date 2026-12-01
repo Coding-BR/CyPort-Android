@@ -6,12 +6,18 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime")
 
+# CPU baseline of every library below, the same as ARCH_FLAGS in tools/build_apk.py (docs/runtime-audit.md, 3.8): LSE
+# atomics (ldadd / cas / swp) and LDAPR inline instead of the NDK's ARMv8.0 outline helpers (__aarch64_ldadd8_acq_rel
+# ...). The game binary itself needs ARMv8.5. add_compile_options reaches C, C++ and asm of the targets declared after it.
+add_compile_options(-march=armv8.2-a+lse+rcpc)
+
 # The source lists of the two add_library() calls below are the single description of what goes into the native
 # libraries: tools/build_apk.py (the build that produces every APK) reads them from this file. Keep one source per
 # line, either "${RUNTIME_DIR}/<path>" or a path relative to android-app/.
 add_library(cyport SHARED
     src/main/cpp/jni_bridge.cpp
     "${RUNTIME_DIR}/core/logger.cpp"
+    "${RUNTIME_DIR}/core/device_info.cpp"
     "${RUNTIME_DIR}/core/trampoline_pool.cpp"
     "${RUNTIME_DIR}/loader/macho_parser.cpp"
     "${RUNTIME_DIR}/loader/symbol_resolver.cpp"
@@ -22,6 +28,7 @@ add_library(cyport SHARED
     "${RUNTIME_DIR}/darwin/darwin_errno_fs.cpp"
     "${RUNTIME_DIR}/darwin/darwin_memory.cpp"
     "${RUNTIME_DIR}/darwin/darwin_threads.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_sync.cpp"
     "${RUNTIME_DIR}/darwin/darwin_dispatch.cpp"
     "${RUNTIME_DIR}/darwin/darwin_sysctl_env.cpp"
     "${RUNTIME_DIR}/darwin/darwin_signals.cpp"
@@ -32,18 +39,29 @@ add_library(cyport SHARED
     "${RUNTIME_DIR}/frameworks/frameworks_ext.cpp"
     "${RUNTIME_DIR}/audio/audio_shim.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/vk_context.cpp"
+    "${RUNTIME_DIR}/graphics/vulkan/gpu_allocator.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/vk_dispatch.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/vk_driver_loader.cpp"
-    "${RUNTIME_DIR}/graphics/vulkan/vk_rt_selftest.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/gpu_turbo.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/perf_hint.cpp"
     "${RUNTIME_DIR}/graphics/framegen/lsfg_host.cpp"
     "${RUNTIME_DIR}/graphics/metal/metal_shaders.cpp"
-    "${RUNTIME_DIR}/graphics/metal/air_to_spirv.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_decode.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_layout.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_const_hoist.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_rt_link.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower_interface.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower_memory.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower_cfg.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower_ops.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower_textures.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower_builtins.cpp"
     "${RUNTIME_DIR}/graphics/metal/spirv_relaxed.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_cfg_struct.cpp"
     "${RUNTIME_DIR}/graphics/metal/metal_runtime.cpp"
     "${RUNTIME_DIR}/game/cp2077_runner.cpp"
+    "${RUNTIME_DIR}/game/cp2077_markers.cpp"
     "${RUNTIME_DIR}/game/bink_trace.cpp"
     "${RUNTIME_DIR}/game/cp2077_cvars.cpp"
 )
@@ -116,27 +134,3 @@ target_include_directories(cyp_lsfg PRIVATE
 target_compile_options(cyp_lsfg PRIVATE -fexceptions -frtti -fvisibility=hidden -w -DNDEBUG -DVK_NO_PROTOTYPES=1
     -DVK_USE_PLATFORM_ANDROID_KHR -include "${RUNTIME_DIR}/third_party/lsfg/lsfg_log_redirect.h")
 target_link_libraries(cyp_lsfg PRIVATE log)
-
-# WFG and Win-FG frame generation, a library of its own (runtime/third_party/README.md): two MIT engines from
-# Bannerlator whose shaders are compiled in, so they need nothing from the player. libcyport.so does not link it:
-# graphics/framegen/lsfg_host.cpp opens it with dlopen and talks to it through the C functions of flowfg_bridge.h.
-add_library(cyp_flowfg SHARED
-    "${RUNTIME_DIR}/third_party/flowfg/flowfg_bridge.cpp"
-    "${RUNTIME_DIR}/third_party/wfg/vkr_dis.c"
-    "${RUNTIME_DIR}/third_party/wfg/wfg_engine.cpp"
-    "${RUNTIME_DIR}/third_party/winfg/framegen.cpp"
-    "${RUNTIME_DIR}/third_party/winfg/winfg_engine.cpp"
-    "${RUNTIME_DIR}/third_party/winfg/winfg_vkd.cpp"
-)
-set_target_properties(cyp_flowfg PROPERTIES CXX_STANDARD 17)
-# vkr_dis.c includes "shaders/<name>.spv.h": the pre-generated headers are in wfg/gen/shaders.
-target_include_directories(cyp_flowfg PRIVATE
-    "${RUNTIME_DIR}/third_party/flowfg"
-    "${RUNTIME_DIR}/third_party/wfg"
-    "${RUNTIME_DIR}/third_party/wfg/gen"
-    "${RUNTIME_DIR}/third_party/winfg")
-# Third-party code as it came (-w); only the ffgb_* functions are exported. The engines' logcat lines are redirected
-# into the runtime's log by flowfg_log_redirect.h.
-target_compile_options(cyp_flowfg PRIVATE -fvisibility=hidden -w -DNDEBUG -DVK_NO_PROTOTYPES=1
-    -DVK_USE_PLATFORM_ANDROID_KHR -include "${RUNTIME_DIR}/third_party/flowfg/flowfg_log_redirect.h")
-target_link_libraries(cyp_flowfg PRIVATE log m)

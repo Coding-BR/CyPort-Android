@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <system_error>
@@ -849,12 +850,16 @@ std::atomic<bool> g_sg_inactive_unsafe{false};
 std::string disk_cache_file(const std::string& dir, const MetallibFunction& fn) {
     // "_q<mask>": 1 = no clustered subgroup operations, 2 = no u64 -> uvec2 bitcast, 8 = broadcasts never name a
     // lane that is not running (4 was a withdrawn experiment of 0.1.121). No suffix = none of them (Turnip).
+    // "_e<mask>": translator_env_switches() (developer environment switches; none in a normal run).
     const int quirks = (g_subgroup_clustered.load(std::memory_order_relaxed) ? 0 : 1) |
                        (g_u64_bitcast_split.load(std::memory_order_relaxed) ? 0 : 2) |
                        (g_sg_inactive_unsafe.load(std::memory_order_relaxed) ? 8 : 0);
-    char suffix[8] = "";
-    if (quirks != 0) std::snprintf(suffix, sizeof(suffix), "_q%d", quirks);
-    char name[64];
+    const uint32_t env = translator_env_switches();
+    char suffix[24] = "";
+    int n = 0;
+    if (quirks != 0) n = std::snprintf(suffix, sizeof(suffix), "_q%d", quirks);
+    if (env != 0) std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_e%u", env);
+    char name[80];
     std::snprintf(name, sizeof(name), "/%s_%016llx%s.spv", shader_stage_tag(fn.stage),
                   static_cast<unsigned long long>(function_key(fn, 0xcbf29ce484222325ULL)), suffix);
     return dir + name;
@@ -1089,6 +1094,17 @@ void set_subgroup_inactive_source_unsafe(bool unsafe) {
 }
 
 bool subgroup_inactive_source_unsafe() { return g_sg_inactive_unsafe.load(std::memory_order_relaxed); }
+
+uint32_t translator_env_switches() {
+    static const uint32_t mask = [] {
+        auto on = [](const char* name) {
+            const char* e = std::getenv(name);
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        };
+        return on("CYP_NO_CONST_HOIST") ? 1u : 0u;
+    }();
+    return mask;
+}
 
 bool translate_air_to_spirv(
     const MetallibFunction& fn,

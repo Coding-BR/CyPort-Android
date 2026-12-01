@@ -12,9 +12,6 @@ The APK carries these texts under `assets/licenses/`:
 | `THIRD_PARTY_NOTICES.md` | this file |
 | `GPL-3.0.txt` | `runtime/third_party/lsfg/LICENSE.bannerlator` |
 | `DXVK-zlib.txt` | `runtime/third_party/dxbc/LICENSE.md` |
-| `WFG-MIT.txt` | `runtime/third_party/wfg/LICENSE.wfg` |
-| `Win-FG-MIT.txt` | `runtime/third_party/winfg/LICENSE.win-fg` |
-| `FidelityFX-OpticalFlow-NOTICE.md` | `runtime/third_party/winfg/NOTICE_FIDELITYFX_OPTICALFLOW.md` |
 | `Kotlin-Apache-2.0.txt`, `Kotlin-NOTICE.txt` | `license/LICENSE.txt` and `license/NOTICE.txt` of the Kotlin compiler used for the build |
 
 Not part of this project, and never in the repository or the APK: the game files of Cyberpunk 2077, the
@@ -25,9 +22,6 @@ Not part of this project, and never in the repository or the APK: the game files
 | Component | Licence | Where | In the APK |
 |---|---|---|---|
 | LSFG frame-generation engine (from Bannerlator) | GPL-3.0 | `runtime/third_party/lsfg/` | yes, as the separate `libcyp_lsfg.so` |
-| WFG frame-generation engine (from Bannerlator / WinNative) | MIT | `runtime/third_party/wfg/` | yes, inside the separate `libcyp_flowfg.so` |
-| Win-FG frame-generation engine (from Bannerlator) | MIT | `runtime/third_party/winfg/` | yes, inside `libcyp_flowfg.so` |
-| AMD FidelityFX SDK, FSR 3 Optical Flow (adapted in Win-FG's shaders) | MIT | `runtime/third_party/winfg/embedded_shaders.hpp` | yes, as SPIR-V inside `libcyp_flowfg.so` |
 | DXVK DXBC → SPIR-V translator 2.6.2 | zlib | `runtime/third_party/dxbc/` | yes, inside `libcyp_lsfg.so` |
 | Khronos SPIR-V headers (`spirv.hpp`, `GLSL.std.450.h`) | Khronos (MIT-style) | `runtime/third_party/dxbc/include/spirv/thirdparty/` | compiled in |
 | AMD FidelityFX Super Resolution 1 (EASU, RCAS) | MIT | `runtime/graphics/metal/shaders/fsr1_easu.frag`, `fsr1_rcas.frag`, `mtlfx_rcas.comp` | yes, as SPIR-V inside `libcyport.so` |
@@ -54,30 +48,6 @@ Not part of this project, and never in the repository or the APK: the game files
   `build_lsfg`), are in this repository.
 - The Lossless Scaling shaders are not included. They are read at run time from the user's own copy of `Lossless.dll`
   (Lossless Scaling on Steam, app 993090).
-
-## WFG and Win-FG frame-generation engines: MIT
-
-- Where: `runtime/third_party/wfg/` and `runtime/third_party/winfg/`, with the bridge `runtime/third_party/flowfg/`
-  (the project's own code). All three are built into their own library, `libcyp_flowfg.so`. The runtime
-  (`libcyport.so`) does not link against it. It loads the library with `dlopen` and talks to it only through the C
-  functions in `flowfg_bridge.h`.
-- Origin: Bannerlator, commit `4e42eda9`:
-  - <https://github.com/The412Banner/Bannerlator/tree/main/app/src/main/cpp/winlator/wfg>
-  - <https://github.com/The412Banner/Bannerlator/tree/main/app/src/main/cpp/winlator/winfg>
-
-  `runtime/third_party/README.md` lists the changes made here. Each change is marked `[CyPort-Android]` in the
-  source.
-- Licences:
-  - WFG: MIT, Copyright (c) 2026 qwertypower (DEVAR Entertainment LLC). The text is in
-    `runtime/third_party/wfg/LICENSE.wfg`, and in the APK as `assets/licenses/WFG-MIT.txt`.
-  - Win-FG: MIT, Copyright (c) 2026 The412Banner. The text is in `runtime/third_party/winfg/LICENSE.win-fg`, and in
-    the APK as `assets/licenses/Win-FG-MIT.txt`.
-  - Bannerlator as a whole is GPL-3.0. These two folders carry their own MIT licences, and only these folders were
-    taken.
-- Win-FG's optical-flow shaders adapt passes of the AMD FidelityFX SDK (FSR 3 Optical Flow: luma, luminance pyramid,
-  flow search, flow upscale), MIT, Copyright (C) Advanced Micro Devices, Inc. Win-FG's notice, with the list of
-  adapted files and the full licence text, is `runtime/third_party/winfg/NOTICE_FIDELITYFX_OPTICALFLOW.md`, and is in
-  the APK as `assets/licenses/FidelityFX-OpticalFlow-NOTICE.md`.
 
 ## DXVK DXBC → SPIR-V translator: zlib
 

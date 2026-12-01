@@ -20,6 +20,7 @@ object LogStorage {
     const val KEY_VK_DRIVER = "vk_driver_id"          // DriverStore id, "" = system driver
     const val KEY_GPU_TURBO = "gpu_turbo"
     const val KEY_PERF_DIAG = "perf_diagnostics"      // GPU profiling / driver stats / ir3 dumps in the log
+    const val KEY_AB_FLAGS = "ab_flags"               // CyPortJni.AB_* bits: old code paths of the runtime audit (A/B)
     const val KEY_HUD_LOG = "hud_log_rows"            // last log lines in the in-game HUD
     const val KEY_DEBUG_MODE = "debug_mode"           // the debug tab's switch: off = none of its values is applied
     const val KEY_WIDESCREEN = "widescreen"           // 0.1.102-0.1.103 only; now in LiveSettings (read once from here)

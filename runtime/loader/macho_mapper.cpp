@@ -5,7 +5,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
+#include <string_view>
 
 #include "../core/logger.hpp"
 
@@ -56,6 +59,11 @@ int32_t sign_extend_ord16(uint16_t v) {
     return static_cast<int16_t>(v);
 }
 
+bool valid_lib_ordinal(const ParsedImage& parsed, int32_t ord) {
+    return ord == macho::kOrdinalSelf || ord == macho::kOrdinalMainExecutable || ord == macho::kOrdinalFlatLookup ||
+           ord == macho::kOrdinalWeakLookup || (ord >= 1 && static_cast<size_t>(ord) <= parsed.dylibs.size());
+}
+
 std::string lib_name_from_ordinal(const ParsedImage& parsed, int32_t ord) {
     if (ord == macho::kOrdinalSelf) return "<SELF>";
     if (ord == macho::kOrdinalMainExecutable) return "<MAIN_EXECUTABLE>";
@@ -67,6 +75,16 @@ std::string lib_name_from_ordinal(const ParsedImage& parsed, int32_t ord) {
     return "<UNKNOWN_ORDINAL>";
 }
 
+std::string hex_str(uint64_t v) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
+    return buf;
+}
+
+// Every table offset and count of LC_DYLD_CHAINED_FIXUPS is checked against the blob, and every link of a chain
+// against the segment that the chain starts in, before anything is read or written: a damaged or unexpected binary
+// fails to load with a message instead of writing outside its segments. Out-of-range bind ordinals and library
+// ordinals are errors, as in dyld.
 bool apply_chained_fixups(
     LoadedImage& img,
     SymbolResolver& resolver,
@@ -80,8 +98,26 @@ bool apply_chained_fixups(
     }
 
     const uint8_t* base = slice + cf.dataoff;
+    const uint64_t blob_size = cf.datasize;
     macho::DyldChainedFixupsHeader hdr{};
     std::memcpy(&hdr, base, sizeof(hdr));
+
+    uint64_t import_size = 0;
+    switch (hdr.imports_format) {
+        case macho::kDyldChainedImport: import_size = 4; break;
+        case macho::kDyldChainedImportAddend: import_size = 8; break;
+        case macho::kDyldChainedImportAddend64: import_size = 16; break;
+        default:
+            out_error = "Unsupported dyld chained imports format " + std::to_string(hdr.imports_format);
+            return false;
+    }
+    if (hdr.imports_offset + import_size * hdr.imports_count > blob_size || hdr.symbols_offset > blob_size ||
+        static_cast<uint64_t>(hdr.starts_offset) + 4 > blob_size) {
+        out_error = "LC_DYLD_CHAINED_FIXUPS tables outside the blob (imports " + std::to_string(hdr.imports_count) +
+                    " at " + std::to_string(hdr.imports_offset) + ", symbols at " + std::to_string(hdr.symbols_offset) +
+                    ", starts at " + std::to_string(hdr.starts_offset) + ", size " + std::to_string(blob_size) + ")";
+        return false;
+    }
 
     // 1. Parse and resolve imports table
     std::vector<ChainedImportEntry> imports;
@@ -127,6 +163,12 @@ bool apply_chained_fixups(
             return false;
         }
 
+        if (!valid_lib_ordinal(img.parsed, ord)) {
+            out_error = "Chained import " + std::to_string(i) + " (" + read_cstr_safe(sym_pool, sym_pool_len, name_off) +
+                        ") has library ordinal " + std::to_string(ord) + ", the image names " +
+                        std::to_string(img.parsed.dylibs.size()) + " libraries";
+            return false;
+        }
         entry.name = read_cstr_safe(sym_pool, sym_pool_len, name_off);
         entry.lib_name = lib_name_from_ordinal(img.parsed, ord);
         entry.resolved = resolver.resolve(entry.lib_name, entry.name, entry.weak);
@@ -137,7 +179,12 @@ bool apply_chained_fixups(
     const uint8_t* starts_base = base + hdr.starts_offset;
     uint32_t seg_count = 0;
     std::memcpy(&seg_count, starts_base, 4);
+    if (hdr.starts_offset + 4 + uint64_t{4} * seg_count > blob_size) {
+        out_error = "Chained starts table of " + std::to_string(seg_count) + " segments outside the blob";
+        return false;
+    }
 
+    const uintptr_t span_end = img.span_start + img.span_size;
     size_t rebased = 0;
     size_t bound = 0;
 
@@ -146,23 +193,60 @@ bool apply_chained_fixups(
         std::memcpy(&seg_info_off, starts_base + 4 + s * 4, 4);
         if (seg_info_off == 0) continue;
 
+        const uint64_t seg_info_at = uint64_t{hdr.starts_offset} + seg_info_off;
+        if (seg_info_at + sizeof(macho::DyldChainedStartsInSegment) > blob_size) {
+            out_error = "Chained starts of segment " + std::to_string(s) + " outside the blob";
+            return false;
+        }
         const uint8_t* seg_info_ptr = starts_base + seg_info_off;
         macho::DyldChainedStartsInSegment seg_starts{};
         std::memcpy(&seg_starts, seg_info_ptr, sizeof(seg_starts));
+        // page_start[page_count] and, for multi-start pages, the chain_starts after it lie inside starts_in_segment
+        // (its .size field) and inside the blob.
+        const uint64_t seg_info_end = seg_info_at + std::max<uint64_t>(seg_starts.size, sizeof(seg_starts));
+        if (seg_info_end > blob_size ||
+            seg_info_at + sizeof(seg_starts) + uint64_t{2} * seg_starts.page_count > seg_info_end) {
+            out_error = "Chained page starts of segment " + std::to_string(s) + " outside the blob";
+            return false;
+        }
+        if (seg_starts.pointer_format != macho::kDyldChainedPtr64 &&
+            seg_starts.pointer_format != macho::kDyldChainedPtr64Offset) {
+            out_error = "Unsupported chained pointer_format: " + std::to_string(seg_starts.pointer_format);
+            return false;
+        }
+        // Every link must stay inside the pages this segment's chains describe, and inside the mapped image.
+        const uintptr_t seg_lo = img.base + static_cast<uintptr_t>(seg_starts.segment_offset);
+        const uintptr_t seg_hi = seg_lo + static_cast<uintptr_t>(seg_starts.page_count) * seg_starts.page_size;
+        if (seg_lo < img.span_start || seg_hi > span_end || seg_hi < seg_lo) {
+            out_error = "Chained segment " + std::to_string(s) + " (offset " + hex_str(seg_starts.segment_offset) + ", " +
+                        std::to_string(seg_starts.page_count) + " pages of " + std::to_string(seg_starts.page_size) +
+                        ") lies outside the mapped image";
+            return false;
+        }
 
-        const uint16_t* page_starts =
-            reinterpret_cast<const uint16_t*>(seg_info_ptr + sizeof(macho::DyldChainedStartsInSegment));
-        const uint16_t* chain_starts = page_starts + seg_starts.page_count;
+        const auto* page_starts = seg_info_ptr + sizeof(macho::DyldChainedStartsInSegment);
+        auto u16_at = [&](uint64_t index) {
+            uint16_t v = 0;
+            std::memcpy(&v, page_starts + index * 2, 2);
+            return v;
+        };
+        const uint64_t u16_count = (seg_info_end - (seg_info_at + sizeof(seg_starts))) / 2;
 
         for (uint16_t p = 0; p < seg_starts.page_count; ++p) {
-            uint16_t ps_val = page_starts[p];
+            uint16_t ps_val = u16_at(p);
             if (ps_val == macho::kDyldChainedPtrStartNone) continue;
 
             std::vector<uint16_t> offsets_in_page;
             if (ps_val & macho::kDyldChainedPtrStartMulti) {
-                uint32_t idx = ps_val & 0x7FFFu;
+                // As in dyld: the overflow index counts from page_start[0] (the overflow entries follow the
+                // page_count regular ones). Only 32-bit pointer formats use multi-start pages.
+                uint64_t idx = ps_val & 0x7FFFu;
                 while (true) {
-                    uint16_t sub = chain_starts[idx++];
+                    if (idx >= u16_count) {
+                        out_error = "Chained multi-start list of page " + std::to_string(p) + " outside the blob";
+                        return false;
+                    }
+                    uint16_t sub = u16_at(idx++);
                     offsets_in_page.push_back(sub & 0x7FFFu);
                     if (sub & 0x8000u) break;
                 }
@@ -171,44 +255,47 @@ bool apply_chained_fixups(
             }
 
             for (uint16_t off_in_page : offsets_in_page) {
-                uintptr_t chain_addr = img.base + static_cast<uintptr_t>(seg_starts.segment_offset) +
-                                       static_cast<uintptr_t>(p) * seg_starts.page_size + off_in_page;
+                uintptr_t chain_addr = seg_lo + static_cast<uintptr_t>(p) * seg_starts.page_size + off_in_page;
 
                 while (true) {
-                    uint64_t raw = *reinterpret_cast<const uint64_t*>(chain_addr);
-                    uint64_t next = 0;
-
-                    if (seg_starts.pointer_format == macho::kDyldChainedPtr64 ||
-                        seg_starts.pointer_format == macho::kDyldChainedPtr64Offset) {
-                        bool is_bind = ((raw >> 63) & 1ULL) != 0;
-                        next = (raw >> 51) & 0xFFFULL;
-                        if (is_bind) {
-                            uint32_t ordinal = static_cast<uint32_t>(raw & 0xFFFFFFULL);
-                            uint64_t inline_addend = (raw >> 24) & 0xFFULL;
-                            if (ordinal < imports.size()) {
-                                const auto& imp = imports[ordinal];
-                                uintptr_t target = reinterpret_cast<uintptr_t>(imp.resolved);
-                                uint64_t val = (target == 0)
-                                                   ? 0
-                                                   : static_cast<uint64_t>(static_cast<int64_t>(target) +
-                                                                           static_cast<int64_t>(inline_addend) +
-                                                                           imp.addend);
-                                *reinterpret_cast<uint64_t*>(chain_addr) = val;
-                                ++bound;
-                            }
-                        } else {
-                            uint64_t target = raw & 0xFFFFFFFFFULL;
-                            if (seg_starts.pointer_format == macho::kDyldChainedPtr64Offset) {
-                                *reinterpret_cast<uint64_t*>(chain_addr) = img.base + target;
-                            } else {
-                                *reinterpret_cast<uint64_t*>(chain_addr) =
-                                    static_cast<uint64_t>(static_cast<int64_t>(target) + img.slide);
-                            }
-                            ++rebased;
-                        }
-                    } else {
-                        out_error = "Unsupported chained pointer_format: " + std::to_string(seg_starts.pointer_format);
+                    if (chain_addr < seg_lo || chain_addr + 8 > seg_hi) {
+                        out_error = "Chained fixup at " + hex_str(chain_addr - img.base) + " (image offset) outside its "
+                                    "segment " + hex_str(seg_lo - img.base) + ".." + hex_str(seg_hi - img.base);
                         return false;
+                    }
+                    uint64_t raw = *reinterpret_cast<const uint64_t*>(chain_addr);
+                    // dyld_chained_ptr_64_bind: ordinal:24 addend:8 reserved:19 next:12 bind:1;
+                    // dyld_chained_ptr_64_rebase: target:36 high8:8 reserved:7 next:12 bind:0.
+                    const bool is_bind = ((raw >> 63) & 1ULL) != 0;
+                    const uint64_t next = (raw >> 51) & 0xFFFULL;
+                    if (is_bind) {
+                        uint32_t ordinal = static_cast<uint32_t>(raw & 0xFFFFFFULL);
+                        uint64_t inline_addend = (raw >> 24) & 0xFFULL;
+                        if (ordinal >= imports.size()) {
+                            out_error = "Chained bind at " + hex_str(chain_addr - img.base) + " (image offset) uses import " +
+                                        std::to_string(ordinal) + ", the table has " + std::to_string(imports.size());
+                            return false;
+                        }
+                        const auto& imp = imports[ordinal];
+                        uintptr_t target = reinterpret_cast<uintptr_t>(imp.resolved);
+                        uint64_t val = (target == 0)
+                                           ? 0
+                                           : static_cast<uint64_t>(static_cast<int64_t>(target) +
+                                                                   static_cast<int64_t>(inline_addend) +
+                                                                   imp.addend);
+                        *reinterpret_cast<uint64_t*>(chain_addr) = val;
+                        ++bound;
+                    } else {
+                        // As dyld's unpackedTarget(): the top byte (high8) goes back into bits 56..63, then the
+                        // slide (vmaddr targets) or the image base (offset targets) is added. Apple's libc++ sets
+                        // bit 63 of type_info name pointers of non-unique RTTI this way (the game has 180 such).
+                        const uint64_t unpacked = (((raw >> 36) & 0xFFULL) << 56) | (raw & 0xFFFFFFFFFULL);
+                        if (seg_starts.pointer_format == macho::kDyldChainedPtr64Offset) {
+                            *reinterpret_cast<uint64_t*>(chain_addr) = unpacked + img.base;
+                        } else {
+                            *reinterpret_cast<uint64_t*>(chain_addr) = unpacked + static_cast<uint64_t>(img.slide);
+                        }
+                        ++rebased;
                     }
 
                     if (next == 0) break;
@@ -223,9 +310,26 @@ bool apply_chained_fixups(
     return true;
 }
 
-bool apply_dyld_info_rebase(LoadedImage& img) {
+// Classic (LC_DYLD_INFO) fixups: a slot outside its segment, a pointer type other than REBASE/BIND_TYPE_POINTER
+// (the only one arm64 uses), an unknown opcode or library ordinal stop the load with a message, as in dyld.
+bool slot_in_segment(const LoadedImage& img, int seg_idx, uint64_t seg_offset, const char* what,
+                     std::string& out_error) {
+    if (seg_idx < 0 || static_cast<size_t>(seg_idx) >= img.parsed.segments.size() ||
+        seg_offset > img.parsed.segments[seg_idx].vmsize || img.parsed.segments[seg_idx].vmsize - seg_offset < 8) {
+        out_error = std::string(what) + " slot at segment " + std::to_string(seg_idx) + " + " + hex_str(seg_offset) +
+                    " lies outside the segment";
+        return false;
+    }
+    return true;
+}
+
+bool apply_dyld_info_rebase(LoadedImage& img, std::string& out_error) {
     const auto& di = img.parsed.dyld_info;
     if (di.rebase_off == 0 || di.rebase_size == 0) return true;
+    if (uint64_t{di.rebase_off} + di.rebase_size > img.parsed.slice_size) {
+        out_error = "Rebase opcodes outside the file";
+        return false;
+    }
 
     const uint8_t* slice = img.parsed.slice_data();
     const uint8_t* p = slice + di.rebase_off;
@@ -235,20 +339,28 @@ bool apply_dyld_info_rebase(LoadedImage& img) {
     int seg_idx = 0;
     uint64_t seg_offset = 0;
     size_t count = 0;
+    bool ok = true;
 
     auto do_rebase_at = [&](uint64_t off) {
-        if (seg_idx < 0 || static_cast<size_t>(seg_idx) >= img.parsed.segments.size()) return;
+        if (!ok) return;
+        if (!slot_in_segment(img, seg_idx, off, "Rebase", out_error)) {
+            ok = false;
+            return;
+        }
+        if (type != 1 /* REBASE_TYPE_POINTER */) {
+            out_error = "Rebase type " + std::to_string(type) + " is not supported (arm64 uses only pointers)";
+            ok = false;
+            return;
+        }
         uint64_t vm = img.parsed.segments[seg_idx].vmaddr + off;
         if (void* ptr = img.vm_to_host(vm)) {
-            if (type == 1 /* REBASE_TYPE_POINTER */) {
-                uint64_t val = *reinterpret_cast<uint64_t*>(ptr);
-                *reinterpret_cast<uint64_t*>(ptr) = static_cast<uint64_t>(static_cast<int64_t>(val) + img.slide);
-                ++count;
-            }
+            uint64_t val = *reinterpret_cast<uint64_t*>(ptr);
+            *reinterpret_cast<uint64_t*>(ptr) = static_cast<uint64_t>(static_cast<int64_t>(val) + img.slide);
+            ++count;
         }
     };
 
-    while (p < end) {
+    while (p < end && ok) {
         uint8_t opcode = *p & macho::kRebaseOpcodeMask;
         uint8_t imm = *p & macho::kRebaseImmediateMask;
         ++p;
@@ -291,16 +403,20 @@ bool apply_dyld_info_rebase(LoadedImage& img) {
             case macho::kRebaseOpcodeDoRebaseUlebTimesSkippingUleb: {
                 uint64_t times = read_uleb128(p, end);
                 uint64_t skip = read_uleb128(p, end);
-                for (uint64_t i = 0; i < times; ++i) {
+                for (uint64_t i = 0; i < times && ok; ++i) {
                     do_rebase_at(seg_offset);
                     seg_offset += 8 + skip;
                 }
                 break;
             }
             default:
+                out_error = "Unknown rebase opcode 0x" + hex_str(opcode).substr(2) + " at offset " +
+                            std::to_string((p - 1) - (slice + di.rebase_off));
+                ok = false;
                 break;
         }
     }
+    if (!ok) return false;
     CYP_LOGI(kTag, "Applied classic rebase: %zu pointers", count);
     return true;
 }
@@ -311,8 +427,14 @@ bool apply_dyld_info_bind_region(
     uint32_t off,
     uint32_t size,
     bool is_lazy,
-    bool force_weak) {
+    bool force_weak,
+    std::string& out_error) {
     if (off == 0 || size == 0) return true;
+    const char* const region = is_lazy ? "lazy bind" : (force_weak ? "weak bind" : "bind");
+    if (uint64_t{off} + size > img.parsed.slice_size) {
+        out_error = std::string("Classic ") + region + " opcodes outside the file";
+        return false;
+    }
     const uint8_t* slice = img.parsed.slice_data();
     const uint8_t* p = slice + off;
     const uint8_t* end = p + size;
@@ -324,9 +446,15 @@ bool apply_dyld_info_bind_region(
     int seg_idx = 0;
     uint64_t seg_offset = 0;
     size_t bound = 0;
+    bool ok = true;
 
     auto do_bind = [&]() {
-        if (seg_idx < 0 || static_cast<size_t>(seg_idx) >= img.parsed.segments.size()) return;
+        if (!ok) return;
+        if (!slot_in_segment(img, seg_idx, seg_offset, "Bind", out_error)) {
+            out_error += " (symbol " + sym_name + ")";
+            ok = false;
+            return;
+        }
         std::string lib_name = lib_name_from_ordinal(img.parsed, lib_ord);
         void* resolved = resolver.resolve(lib_name, sym_name, weak_sym);
         uint64_t vm = img.parsed.segments[seg_idx].vmaddr + seg_offset;
@@ -338,8 +466,14 @@ bool apply_dyld_info_bind_region(
             ++bound;
         }
     };
+    auto check_ordinal = [&]() {
+        if (force_weak || valid_lib_ordinal(img.parsed, lib_ord)) return;  // weak binds name no library
+        out_error = std::string("Classic ") + region + " uses library ordinal " + std::to_string(lib_ord) +
+                    ", the image names " + std::to_string(img.parsed.dylibs.size()) + " libraries";
+        ok = false;
+    };
 
-    while (p < end) {
+    while (p < end && ok) {
         uint8_t opcode = *p & macho::kBindOpcodeMask;
         uint8_t imm = *p & macho::kBindImmediateMask;
         ++p;
@@ -350,12 +484,15 @@ bool apply_dyld_info_bind_region(
                 break;
             case macho::kBindOpcodeSetDylibOrdinalImm:
                 lib_ord = imm;
+                check_ordinal();
                 break;
             case macho::kBindOpcodeSetDylibOrdinalUleb:
                 lib_ord = static_cast<int32_t>(read_uleb128(p, end));
+                check_ordinal();
                 break;
             case macho::kBindOpcodeSetDylibSpecialImm:
                 lib_ord = (imm == 0) ? 0 : sign_extend_ord8(static_cast<uint8_t>(imm | 0xF0u));
+                check_ordinal();
                 break;
             case macho::kBindOpcodeSetSymbolTrailingFlagsImm: {
                 weak_sym = force_weak || ((imm & 0x1u) != 0);
@@ -367,6 +504,11 @@ bool apply_dyld_info_bind_region(
                 break;
             }
             case macho::kBindOpcodeSetTypeImm:
+                if (imm != 1 /* BIND_TYPE_POINTER */) {
+                    out_error = std::string("Classic ") + region + " type " + std::to_string(imm) +
+                                " is not supported (arm64 uses only pointers)";
+                    ok = false;
+                }
                 break;
             case macho::kBindOpcodeSetAddendSleb:
                 addend = read_sleb128(p, end);
@@ -393,44 +535,60 @@ bool apply_dyld_info_bind_region(
             case macho::kBindOpcodeDoBindUlebTimesSkippingUleb: {
                 uint64_t times = read_uleb128(p, end);
                 uint64_t skip = read_uleb128(p, end);
-                for (uint64_t i = 0; i < times; ++i) {
+                for (uint64_t i = 0; i < times && ok; ++i) {
                     do_bind();
                     seg_offset += 8 + skip;
                 }
                 break;
             }
             default:
+                out_error = std::string("Unknown ") + region + " opcode 0x" + hex_str(opcode).substr(2) + " at offset " +
+                            std::to_string((p - 1) - (slice + off));
+                ok = false;
                 break;
         }
     }
+    if (!ok) return false;
     CYP_LOGI(kTag, "Applied classic bind (%s): %zu slots", is_lazy ? "lazy" : "eager", bound);
     return true;
 }
 
-void register_all_exports(const LoadedImage& img, SymbolResolver& resolver) {
+bool is_defined_external(const macho::Nlist64& sym) {
+    return (sym.n_type & macho::kNStab) == 0 && (sym.n_type & macho::kNType) == macho::kNSect &&
+           (sym.n_type & macho::kNExt) != 0;
+}
+
+// names_in_image: the string table is read from the mapped __LINKEDIT (the file is already released), so the
+// resolver keeps views of the names instead of copies.
+void register_all_exports(const LoadedImage& img, SymbolResolver& resolver, bool names_in_image) {
     std::string img_base = dylib_basename(img.parsed.path);
     const auto& p = img.parsed;
     // No image links against the main executable by library ordinal (imports from it come through <SELF>, flat or
     // weak lookup, which use the global tables), so its ~73k exports are not copied into a per-library table too.
     const bool by_lib = p.header.filetype != macho::kMhExecute;
-    resolver.reserve_macho_exports(p.has_symtab ? p.symtab.nsyms : 0);
 
     // Register defined external symbols from LC_SYMTAB
     if (p.has_symtab && p.symtab.nsyms > 0) {
         const uint8_t* slice = p.slice_data();
         const auto* syms = reinterpret_cast<const macho::Nlist64*>(slice + p.symtab.symoff);
         const char* strs = reinterpret_cast<const char*>(slice + p.symtab.stroff);
+        // The game's executable defines 73 388: all but one weak.
+        size_t strong = 0, weak = 0;
+        for (uint32_t i = 0; i < p.symtab.nsyms; ++i) {
+            if (!is_defined_external(syms[i]) || syms[i].n_strx >= p.symtab.strsize) continue;
+            ((syms[i].n_desc & macho::kNWeakDef) != 0 ? weak : strong) += 1;
+        }
+        resolver.reserve_macho_exports(strong, weak);
         for (uint32_t i = 0; i < p.symtab.nsyms; ++i) {
             const auto& sym = syms[i];
-            if ((sym.n_type & macho::kNStab) != 0) continue;
-            if ((sym.n_type & macho::kNType) != macho::kNSect) continue;
-            if ((sym.n_type & macho::kNExt) == 0) continue;
+            if (!is_defined_external(sym)) continue;
             if (sym.n_strx >= p.symtab.strsize) continue;
-            std::string name(strs + sym.n_strx);
+            const char* s = strs + sym.n_strx;
+            const std::string_view name(s, strnlen(s, p.symtab.strsize - sym.n_strx));
             void* addr = img.vm_to_host(sym.n_value);
             if (addr) {
                 bool is_weak = (sym.n_desc & macho::kNWeakDef) != 0;
-                resolver.register_macho_export(img_base, name, addr, is_weak, by_lib);
+                resolver.register_macho_export(img_base, name, addr, is_weak, by_lib, names_in_image);
             }
         }
     }
@@ -449,10 +607,54 @@ void register_all_exports(const LoadedImage& img, SymbolResolver& resolver) {
     }
 }
 
+// __LINKEDIT is only read after the fixups (exports trie and symbol table for dlsym), so its whole pages are mapped
+// from the file instead of copied into anonymous memory: clean page-cache pages the kernel can drop and read again,
+// where the copy was 30 MiB of dirty anonymous memory (swapped out under pressure) for the game. MAP_PRIVATE and
+// writable until the final protections, like the copy: a write would get a private page. The last partial page is
+// still copied, so the bytes after the segment's file size read as zeros, as before. `mapped` = bytes mapped from
+// the file (0: the caller copies the whole segment). False only when the anonymous pages could not be put back
+// after a failed mapping.
+bool map_linkedit_from_file(const ParsedImage& parsed, const ParsedSegment& s, uint8_t* dst, size_t ps,
+                            size_t& mapped, std::string& out_error) {
+    mapped = 0;
+    const int fd = parsed.file.fd();
+    const size_t whole = static_cast<size_t>(align_down(static_cast<uintptr_t>(s.filesize), ps));
+    if (fd < 0 || whole == 0) return true;  // bytes from parse_macho_bytes (no file), or less than a page
+    const uint64_t file_off = parsed.slice_offset + s.fileoff;
+    if (file_off % ps != 0 || reinterpret_cast<uintptr_t>(dst) % ps != 0) {
+        CYP_LOGW(kTag, "%s: __LINKEDIT (file offset 0x%llx, address %p) is not aligned to the %zu-byte page: copied "
+                 "into anonymous memory", parsed.path.c_str(), static_cast<unsigned long long>(file_off),
+                 static_cast<void*>(dst), ps);
+        return true;
+    }
+    void* got = mmap(dst, whole, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(file_off));
+    if (got == dst) {
+        mapped = whole;
+        return true;
+    }
+    const int map_errno = errno;
+    // A failed MAP_FIXED may already have unmapped the reservation's pages there: put anonymous ones back.
+    void* back = mmap(dst, whole, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    CYP_LOGW(kTag, "%s: mapping __LINKEDIT (%zu KiB at file offset 0x%llx) from the file failed (errno %d): copied "
+             "into anonymous memory", parsed.path.c_str(), whole / 1024, static_cast<unsigned long long>(file_off),
+             map_errno);
+    if (back != dst) {
+        out_error = "__LINKEDIT: mapping it from the file failed (errno " + std::to_string(map_errno) +
+                    ") and restoring anonymous pages failed (errno " + std::to_string(errno) + ")";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 LoadedImage::~LoadedImage() {
     if (span_start != 0 && span_size > 0) {
+        if (keep_span_mapped) {
+            CYP_LOGW(kTag, "%s: failed while being bound; its %zu KiB stay mapped (the symbol tables hold views of "
+                     "its export names)", parsed.path.c_str(), span_size / 1024);
+            return;
+        }
         munmap(reinterpret_cast<void*>(span_start), span_size);
     }
 }
@@ -549,7 +751,10 @@ std::unique_ptr<LoadedImage> map_macho_image(
     img->base = img->span_start + static_cast<uintptr_t>(text_vm - min_vm);
     img->slide = static_cast<intptr_t>(img->span_start) - static_cast<intptr_t>(min_vm);
 
+    // __TEXT stays a copy in anonymous memory: Android allows no PROT_EXEC on a mapping of a file in shared storage.
+    // The __DATA segments are written by the fixups. __LINKEDIT is mapped from the file (map_linkedit_from_file).
     const uint8_t* slice = img->parsed.slice_data();
+    const uint8_t* mapped_linkedit = nullptr;
     for (const auto& s : img->parsed.segments) {
         if (s.segname == "__PAGEZERO" || s.vmsize == 0) continue;
         uintptr_t seg_start = img->span_start + static_cast<uintptr_t>(align_down(s.vmaddr - min_vm, ps));
@@ -562,17 +767,45 @@ std::unique_ptr<LoadedImage> map_macho_image(
         }
         // No memset: the reservation is a fresh anonymous mapping, which reads as zeros. Writing zeros made every
         // zero-fill page (__DATA bss, segment padding) resident for the whole run.
-        if (s.filesize > 0 && s.fileoff + s.filesize <= img->parsed.slice_size) {
-            std::memcpy(
-                reinterpret_cast<void*>(img->span_start + static_cast<uintptr_t>(s.vmaddr - min_vm)),
-                slice + s.fileoff,
-                static_cast<size_t>(s.filesize));
+        if (s.filesize > 0 && (s.fileoff + s.filesize > img->parsed.slice_size || s.filesize > s.vmsize)) {
+            out_error = "Segment " + s.segname + " file range " + hex_str(s.fileoff) + "+" + hex_str(s.filesize) +
+                        " lies outside the file (" + hex_str(img->parsed.slice_size) + " bytes) or its vmsize";
+            return nullptr;
+        }
+        if (s.filesize > 0) {
+            auto* dst = reinterpret_cast<uint8_t*>(img->span_start + static_cast<uintptr_t>(s.vmaddr - min_vm));
+            size_t from_file = 0;
+            if (s.segname == "__LINKEDIT") {
+                if (!map_linkedit_from_file(img->parsed, s, dst, ps, from_file, out_error)) return nullptr;
+                mapped_linkedit = dst;
+                img->memory.linkedit_size += static_cast<size_t>(s.filesize);
+                img->memory.linkedit_file_backed += from_file;
+            }
+            if (s.filesize > from_file) {
+                std::memcpy(dst + from_file, slice + s.fileoff + from_file, static_cast<size_t>(s.filesize) - from_file);
+            }
         }
         img->mapped_segments.push_back({s.segname, seg_start, seg_len, s.initprot});
     }
 
-    // Register exports before resolving fixups (supports self-imports / weak coalescing)
-    register_all_exports(*img, resolver);
+    // The file was only needed for the segments (157 MiB for the game executable): the fixups, the exports and
+    // later dlsym read their tables from the mapped __LINKEDIT, as dyld does.
+    img->memory.file_size = img->parsed.file.size();
+    img->memory.file_mapped = img->parsed.file.file_mapped();
+    img->memory.file_released = img->parsed.release_file_bytes(mapped_linkedit);
+    if (!img->memory.file_released) {
+        CYP_LOGW(kTag, "%s: a fixup, export or symbol table lies outside __LINKEDIT (or there is none): the file "
+                 "(%zu KiB, %s) stays with the image", img->parsed.path.c_str(), img->memory.file_size / 1024,
+                 img->memory.file_mapped ? "file-mapped" : "heap copy");
+    }
+
+    // Register exports before resolving fixups (supports self-imports / weak coalescing). The executable's export
+    // names stay in its __LINKEDIT (views): only for the executable, whose failed load ends the run, while a dylib
+    // that fails to load at run time is unmapped again. Should the executable fail from here on, its span stays
+    // mapped (keep_span_mapped) so that the resolver's views stay readable.
+    const bool names_in_image = img->memory.file_released && img->parsed.header.filetype == macho::kMhExecute;
+    img->keep_span_mapped = names_in_image;
+    register_all_exports(*img, resolver, names_in_image);
 
     // Apply fixups / bindings while segments are still RW
     if (img->parsed.has_chained_fixups) {
@@ -580,11 +813,13 @@ std::unique_ptr<LoadedImage> map_macho_image(
             return nullptr;
         }
     } else if (img->parsed.has_dyld_info) {
-        apply_dyld_info_rebase(*img);
         const auto& di = img->parsed.dyld_info;
-        apply_dyld_info_bind_region(*img, resolver, di.bind_off, di.bind_size, false, false);
-        apply_dyld_info_bind_region(*img, resolver, di.weak_bind_off, di.weak_bind_size, false, true);
-        apply_dyld_info_bind_region(*img, resolver, di.lazy_bind_off, di.lazy_bind_size, true, false);
+        if (!apply_dyld_info_rebase(*img, out_error) ||
+            !apply_dyld_info_bind_region(*img, resolver, di.bind_off, di.bind_size, false, false, out_error) ||
+            !apply_dyld_info_bind_region(*img, resolver, di.weak_bind_off, di.weak_bind_size, false, true, out_error) ||
+            !apply_dyld_info_bind_region(*img, resolver, di.lazy_bind_off, di.lazy_bind_size, true, false, out_error)) {
+            return nullptr;
+        }
     }
 
     // Initialize Darwin TLS descriptors (__thread_vars)
@@ -602,25 +837,18 @@ std::unique_ptr<LoadedImage> map_macho_image(
         }
     }
 
-    // The file copy (157 MiB for the game executable) was only needed for mapping and fixups: what is read later
-    // (exports trie, symbol table: dlsym) lives in __LINKEDIT, which is mapped.
-    size_t file_copy = img->parsed.raw_bytes.size();
-    const uint8_t* mapped_linkedit = nullptr;
-    for (const auto& s : img->parsed.segments) {
-        if (s.segname == "__LINKEDIT" && s.filesize > 0 && s.vmsize >= s.filesize &&
-            s.fileoff + s.filesize <= img->parsed.slice_size) {
-            mapped_linkedit = reinterpret_cast<const uint8_t*>(img->span_start + static_cast<uintptr_t>(s.vmaddr - min_vm));
-        }
-    }
-    const bool released = img->parsed.release_file_bytes(mapped_linkedit);
-    if (!released) file_copy = 0;
+    // Loaded: images are never unmapped while the game runs, the span goes with the DyldRuntime.
+    img->keep_span_mapped = false;
 
-    CYP_LOGI(kTag, "Mapped %s at 0x%llx (slide=0x%llx, span=%zu, file copy %s: %zu KiB)",
+    const ImageMemoryStats& m = img->memory;
+    CYP_LOGI(kTag, "Mapped %s at 0x%llx (slide=0x%llx, span=%zu, file %zu KiB %s, %s; __LINKEDIT %zu KiB, %zu KiB of "
+             "it file-backed)",
              img->parsed.path.c_str(),
              static_cast<unsigned long long>(img->base),
              static_cast<unsigned long long>(img->slide),
-             img->span_size, released ? "released" : "KEPT (tables outside __LINKEDIT)",
-             (released ? file_copy : img->parsed.raw_bytes.size()) / 1024);
+             img->span_size, m.file_size / 1024, m.file_mapped ? "read through a file mapping" : "read into the heap",
+             m.file_released ? "released" : "KEPT (tables outside __LINKEDIT)", m.linkedit_size / 1024,
+             m.linkedit_file_backed / 1024);
     register_image_unwind(*img);
     return img;
 }

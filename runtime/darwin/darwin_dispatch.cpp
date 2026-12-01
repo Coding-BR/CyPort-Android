@@ -10,14 +10,22 @@
 #include <mutex>
 #include <semaphore.h>
 #include <thread>
+#include <time.h>
 #include <vector>
 
 #include <algorithm>
 
 #include "../core/logger.hpp"
 #include "../objc/objc_runtime.hpp"
+#include "darwin_sync.hpp"
+#include "thread_policy.hpp"
 
 namespace cyport::darwin {
+
+extern "C" void* darwin_NSConcreteMallocBlock[32];
+extern "C" uint8_t darwin_dispatch_main_q[256];
+extern "C" uint64_t darwin_mach_absolute_time();
+
 namespace {
 
 // Apple Block ABI layout
@@ -149,6 +157,7 @@ void* block_copy_impl(void* blk_raw) {
     const size_t sz = blk->descriptor ? blk->descriptor->size : sizeof(BlockLiteral);
     auto* copy = static_cast<BlockLiteral*>(std::malloc(std::max(sz, sizeof(BlockLiteral))));
     std::memmove(copy, blk, sz);
+    copy->isa = darwin_NSConcreteMallocBlock;  // libclosure _Block_copy: the heap copy is a malloc block
     copy->flags &= ~(kBlockRefcountMask | kBlockDeallocating);
     copy->flags |= kBlockNeedsFree | 2;  // refcount 1
     if ((blk->flags & kBlockHasCopyDispose) && blk->descriptor && blk->descriptor->copy_helper) {
@@ -236,6 +245,9 @@ struct DispatchQueue : objc::ObjcObject {
     }
 
     void worker_loop() {
+        // A worker is started by whichever thread enqueues; under the big-core affinity experiment (audit D4b) that
+        // thread may be bound to the big cores, and the worker would inherit the binding without asking for it.
+        reset_inherited_affinity();
         while (true) {
             void* blk = nullptr;
             {
@@ -252,10 +264,21 @@ struct DispatchQueue : objc::ObjcObject {
     }
 };
 
+// Stage 2 (audit D1): a FutexSemaphore (darwin_sync.hpp): signal with nobody waiting is one atomic operation, a wait
+// with a free count one CAS, a signal hands its count to ONE waiter. `legacy` keeps the pre-stage-2 mutex + condition
+// variable (Runtime A/B "old", or an initial value outside 0..INT32_MAX, which the futex word cannot hold).
 struct DispatchSemaphore : objc::ObjcObject {
+    DispatchSemaphore(long value, bool legacy_path)
+        : count(value),
+          fsem(legacy_path ? 0 : static_cast<int32_t>(value), SemKind::Dispatch),
+          legacy(legacy_path) {}
+    // Legacy path.
     std::mutex mtx;
     std::condition_variable cv;
     long count = 0;
+    // Futex path.
+    FutexSemaphore fsem;
+    const bool legacy;
 };
 
 struct DispatchData : objc::ObjcObject {
@@ -269,13 +292,27 @@ struct DispatchData : objc::ObjcObject {
     }
 };
 
+objc::ObjcClass* queue_class() {
+    static objc::ObjcClass* cls = dispatch_class("OS_dispatch_queue", sizeof(DispatchQueue));
+    return cls;
+}
+
 // Queues live for the whole run: their worker threads use the object, and libdispatch itself keeps a released queue
 // alive until its blocks finished. The extra reference keeps release from ever destroying one.
 DispatchQueue* make_queue(const char* label, bool is_serial, size_t num_workers) {
-    static objc::ObjcClass* cls = dispatch_class("OS_dispatch_queue", sizeof(DispatchQueue));
-    auto* q = objc::make_object<DispatchQueue>(cls, std::string(label ? label : "anon"), is_serial, num_workers);
+    auto* q = objc::make_object<DispatchQueue>(queue_class(), std::string(label ? label : "anon"), is_serial,
+                                               num_workers);
     objc::retain_object(q);
     return q;
+}
+
+// Label of a dispatch object for the log: queues have one, anything else (semaphore, source, ...) is named by kind.
+const char* dispatch_object_label(void* obj) {
+    if (!obj) return "NULL";
+    if (obj == darwin_dispatch_main_q) return "main queue";
+    auto* o = static_cast<objc::ObjcObject*>(obj);
+    if (o->isa == queue_class()) return static_cast<DispatchQueue*>(obj)->label.c_str();
+    return "(not a queue)";
 }
 
 DispatchQueue& get_global_queue_singleton() {
@@ -288,6 +325,7 @@ DispatchQueue& get_global_queue_singleton() {
 // Global ABI symbols for Blocks and GCD main queue
 extern "C" void* darwin_NSConcreteGlobalBlock[32] = {};
 extern "C" void* darwin_NSConcreteStackBlock[32] = {};
+extern "C" void* darwin_NSConcreteMallocBlock[32] = {};
 extern "C" uint8_t darwin_dispatch_main_q[256] = {};
 
 extern "C" void* darwin_Block_copy(void* blk) {
@@ -377,7 +415,43 @@ extern "C" void darwin_dispatch_once(std::atomic<intptr_t>* predicate, void* blo
     });
 }
 
-extern "C" void* darwin_dispatch_get_global_queue(long /*identifier*/, unsigned long /*flags*/) {
+namespace {
+
+// Global queue identifiers: QoS classes (USER_INTERACTIVE 0x21, USER_INITIATED 0x19, DEFAULT 0x15, UTILITY 0x11,
+// BACKGROUND 0x09, UNSPECIFIED 0) and the legacy priorities (HIGH 2, DEFAULT 0, LOW -2, BACKGROUND INT16_MIN).
+const char* global_queue_identifier_name(long identifier, unsigned* slot) {
+    switch (identifier) {
+        case 0x21: *slot = 0; return "QOS_CLASS_USER_INTERACTIVE";
+        case 0x19: *slot = 1; return "QOS_CLASS_USER_INITIATED";
+        case 0x15: *slot = 2; return "QOS_CLASS_DEFAULT";
+        case 0x11: *slot = 3; return "QOS_CLASS_UTILITY";
+        case 0x09: *slot = 4; return "QOS_CLASS_BACKGROUND";
+        case 0: *slot = 5; return "DEFAULT (QOS_CLASS_UNSPECIFIED / PRIORITY_DEFAULT)";
+        case 2: *slot = 6; return "DISPATCH_QUEUE_PRIORITY_HIGH";
+        case -2: *slot = 7; return "DISPATCH_QUEUE_PRIORITY_LOW";
+        case -32768: *slot = 8; return "DISPATCH_QUEUE_PRIORITY_BACKGROUND";
+        default: *slot = 9; return "unknown";
+    }
+}
+
+std::atomic<uint32_t> g_global_queue_ids_logged{0};
+std::atomic<uint32_t> g_global_queue_unknown_logs{0};
+std::atomic<uint32_t> g_set_target_logs{0};
+
+}  // namespace
+
+// Every identifier maps to the one shared concurrent pool (no per-QoS pools or thread priorities yet); each distinct
+// identifier is logged once with its call site so the game's use of priorities is known.
+extern "C" void* darwin_dispatch_get_global_queue(long identifier, unsigned long flags) {
+    unsigned slot = 0;
+    const char* name = global_queue_identifier_name(identifier, &slot);
+    const uint32_t bit = 1u << slot;
+    const bool first = (g_global_queue_ids_logged.load(std::memory_order_relaxed) & bit) == 0 &&
+                       (g_global_queue_ids_logged.fetch_or(bit, std::memory_order_relaxed) & bit) == 0;
+    if (first || (slot == 9 && g_global_queue_unknown_logs.fetch_add(1, std::memory_order_relaxed) < 8)) {
+        CYP_LOGI("CYP_GCD", "dispatch_get_global_queue(identifier=%ld %s, flags=0x%lx) caller=%p -> shared pool "
+                 "(first use of this identifier)", identifier, name, flags, __builtin_return_address(0));
+    }
     return &get_global_queue_singleton();
 }
 
@@ -386,7 +460,16 @@ extern "C" void* darwin_dispatch_queue_create(const char* label, void* attr) {
     return make_queue(label, is_serial, is_serial ? 1 : 2);
 }
 
-extern "C" void darwin_dispatch_set_target_queue(void* /*obj*/, void* /*target*/) {}
+// Not implemented: a queue keeps running on its own workers whatever its target. Logged (first 16) so it is known
+// what the game re-targets and to which queue.
+extern "C" void darwin_dispatch_set_target_queue(void* obj, void* target) {
+    if (g_set_target_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+        CYP_LOGW("CYP_GCD", "dispatch_set_target_queue(%p '%s' -> %p '%s') caller=%p: ignored (first 16 logged)", obj,
+                 dispatch_object_label(obj), target,
+                 target == &get_global_queue_singleton() ? "global pool" : dispatch_object_label(target),
+                 __builtin_return_address(0));
+    }
+}
 
 // The main queue is serial and runs on the main thread: blocks wait here until the main run loop pumps
 // (frameworks tick_run_loop_timers: -nextEventMatchingMask:…, -runMode:beforeDate:, NSApp run). Before 0.1.18
@@ -448,14 +531,25 @@ extern "C" void darwin_dispatch_release(void* obj) {
 
 extern "C" void* darwin_dispatch_semaphore_create(long value) {
     static objc::ObjcClass* cls = dispatch_class("OS_dispatch_semaphore", sizeof(DispatchSemaphore));
-    auto* s = objc::make_object<DispatchSemaphore>(cls);
-    s->count = value;
-    return s;
+    log_sync_mode_once();
+    bool legacy = legacy_sync();
+    if (!legacy && (value < 0 || value > INT32_MAX)) {
+        static std::atomic<uint32_t> s_logs{0};
+        if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            CYP_LOGW("CYP_GCD", "dispatch_semaphore_create(%ld) caller=%p: value outside 0..INT32_MAX (libdispatch "
+                     "returns NULL for a negative one); this semaphore keeps the pre-stage-2 mutex path (first 8 "
+                     "logged)", value, __builtin_return_address(0));
+        }
+        legacy = true;
+    }
+    return objc::make_object<DispatchSemaphore>(cls, value, legacy);
 }
 
+// libdispatch: non-zero when a thread was woken. The legacy path always answered 1.
 extern "C" long darwin_dispatch_semaphore_signal(void* sem_raw) {
     auto* s = static_cast<DispatchSemaphore*>(sem_raw);
     if (!s) return 0;
+    if (!s->legacy) return s->fsem.signal() ? 1 : 0;
     {
         std::lock_guard lock(s->mtx);
         ++s->count;
@@ -472,9 +566,46 @@ extern "C" void darwin_dispatch_semaphore_stats(uint64_t* blocked_waits, uint64_
     if (blocked_ns) *blocked_ns = g_sem_blocked_ns.load(std::memory_order_relaxed);
 }
 
-extern "C" long darwin_dispatch_semaphore_wait(void* sem_raw, uint64_t timeout) {
-    auto* s = static_cast<DispatchSemaphore*>(sem_raw);
-    if (!s) return 0;
+namespace {
+
+constexpr long kKernOperationTimedOut = 49;  // what libdispatch's dispatch_semaphore_wait returns on a timeout
+
+// A dispatch_time_t is an absolute deadline (libdispatch _dispatch_time_to_clock_and_value): bit 63 clear = uptime
+// clock in mach_absolute_time units (ns here, timebase 1/1); bits 63..62 = 11 = wall clock, -value ns since the
+// epoch (DISPATCH_WALLTIME_NOW = ~1 is "now"); bits 63..62 = 10 = continuous clock (counts sleep), low 62 bits.
+// Until phase 1 the value was taken as a relative timeout, so dispatch_time(NOW, 5 ms) waited ~days.
+// Returns the time left until the deadline (<= 0: passed). Not for DISPATCH_TIME_NOW / FOREVER.
+int64_t dispatch_timeout_remaining_ns(uint64_t timeout, const void* caller) {
+    int64_t remaining_ns = 0;
+    const char* clock_name = "uptime";
+    if (static_cast<int64_t>(timeout) >= 0) {
+        remaining_ns = static_cast<int64_t>(timeout - darwin_mach_absolute_time());
+    } else if (timeout & (1ULL << 62)) {
+        clock_name = "wall";
+        timespec now{};
+        clock_gettime(CLOCK_REALTIME, &now);
+        const int64_t now_ns = static_cast<int64_t>(now.tv_sec) * 1000000000LL + now.tv_nsec;
+        const int64_t deadline_ns = timeout == ~1ULL ? now_ns : -static_cast<int64_t>(timeout);
+        remaining_ns = deadline_ns - now_ns;
+    } else {
+        clock_name = "continuous";
+        timespec now{};
+        clock_gettime(CLOCK_BOOTTIME, &now);
+        const uint64_t now_ns = static_cast<uint64_t>(now.tv_sec) * 1000000000ULL + static_cast<uint64_t>(now.tv_nsec);
+        remaining_ns = static_cast<int64_t>((timeout & ~(1ULL << 63)) - now_ns);
+    }
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        CYP_LOGI("CYP_GCD", "dispatch_semaphore_wait(timeout=0x%llx: %s clock, %.3f ms from now) caller=%p (first 8 "
+                 "timed waits logged)", static_cast<unsigned long long>(timeout), clock_name,
+                 static_cast<double>(remaining_ns) / 1e6, caller);
+    }
+    return remaining_ns;
+}
+
+// The pre-stage-2 wait (Runtime A/B "old"), unchanged: one mutex per semaphore, a condition variable, and a free
+// count that any thread may take (no handoff). Answers 1 on a timeout.
+long legacy_dispatch_semaphore_wait(DispatchSemaphore* s, uint64_t timeout, const void* caller) {
     std::unique_lock lock(s->mtx);
     if (timeout == ~0ULL /* DISPATCH_TIME_FOREVER */) {
         if (s->count <= 0) {
@@ -495,12 +626,44 @@ extern "C" long darwin_dispatch_semaphore_wait(void* sem_raw, uint64_t timeout) 
         }
         return 1;
     }
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout);
+    const int64_t remaining_ns = dispatch_timeout_remaining_ns(timeout, caller);
+    if (remaining_ns <= 0) {  // deadline already passed: take a free count or time out at once
+        if (s->count > 0) {
+            --s->count;
+            return 0;
+        }
+        return 1;
+    }
+    constexpr int64_t kMaxWaitNs = 365LL * 24 * 3600 * 1000000000LL;  // keeps now() + remaining from overflowing
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(std::min(remaining_ns, kMaxWaitNs));
     if (s->cv.wait_until(lock, deadline, [s]() { return s->count > 0; })) {
         --s->count;
         return 0;
     }
     return 1;
+}
+
+}  // namespace
+
+extern "C" long darwin_dispatch_semaphore_wait(void* sem_raw, uint64_t timeout) {
+    auto* s = static_cast<DispatchSemaphore*>(sem_raw);
+    if (!s) return 0;
+    if (s->legacy) return legacy_dispatch_semaphore_wait(s, timeout, __builtin_return_address(0));
+    if (timeout == ~0ULL /* DISPATCH_TIME_FOREVER */) {
+        if (!s->fsem.try_wait()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            s->fsem.wait();
+            g_sem_blocked_waits.fetch_add(1, std::memory_order_relaxed);
+            g_sem_blocked_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           std::chrono::steady_clock::now() - t0).count()),
+                                       std::memory_order_relaxed);
+        }
+        return 0;
+    }
+    if (timeout == 0 /* DISPATCH_TIME_NOW */) return s->fsem.try_wait() ? 0 : kKernOperationTimedOut;
+    const int64_t remaining_ns = dispatch_timeout_remaining_ns(timeout, __builtin_return_address(0));
+    // remaining_ns <= 0: a try_wait. The deadline becomes a CLOCK_MONOTONIC one, as the legacy path's steady_clock.
+    return s->fsem.wait_for_ns(remaining_ns) ? 0 : kKernOperationTimedOut;
 }
 
 extern "C" void* darwin_dispatch_data_create(

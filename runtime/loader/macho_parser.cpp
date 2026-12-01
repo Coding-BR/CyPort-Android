@@ -1,10 +1,22 @@
 #include "macho_image.hpp"
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <cstring>
-#include <fstream>
+#include <new>
+
+#include "../core/logger.hpp"
 
 namespace cyport::loader {
 namespace {
+
+constexpr const char* kTag = "CYP_MAP";
+
+bool parse_file_bytes(const std::string& name, FileBytes bytes, ParsedImage& out_image, std::string& out_error);
 
 uint32_t bswap32(uint32_t v) {
     return ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v & 0xFF0000u) >> 8) | ((v >> 24) & 0xFFu);
@@ -119,6 +131,87 @@ void enumerate_export_trie(
 
 }  // namespace
 
+FileBytes& FileBytes::operator=(FileBytes&& o) noexcept {
+    if (this == &o) return *this;
+    reset();
+    data_ = o.data_;
+    size_ = o.size_;
+    fd_ = o.fd_;
+    map_ = o.map_;
+    heap_ = std::move(o.heap_);
+    vec_ = std::move(o.vec_);
+    o.data_ = nullptr;
+    o.size_ = 0;
+    o.fd_ = -1;
+    o.map_ = nullptr;
+    return *this;
+}
+
+void FileBytes::reset() {
+    if (map_) munmap(map_, size_);
+    if (fd_ >= 0) close(fd_);
+    data_ = nullptr;
+    size_ = 0;
+    fd_ = -1;
+    map_ = nullptr;
+    heap_.reset();
+    std::vector<uint8_t>().swap(vec_);
+}
+
+void FileBytes::adopt(std::vector<uint8_t> bytes) {
+    reset();
+    vec_ = std::move(bytes);
+    data_ = vec_.data();
+    size_ = vec_.size();
+}
+
+bool FileBytes::open(const std::string& path, std::string& out_error) {
+    reset();
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        out_error = "Cannot open Mach-O file: " + path;
+        return false;
+    }
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        out_error = "Failed reading Mach-O file: " + path + " (not a regular file)";
+        close(fd);
+        return false;
+    }
+    fd_ = fd;
+    size_ = static_cast<size_t>(st.st_size);
+    if (size_ == 0) return true;  // the parser reports the file as too small
+
+    void* m = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (m != MAP_FAILED) {
+        madvise(m, size_, MADV_SEQUENTIAL);  // the segments are copied front to back; a hint only
+        map_ = m;
+        data_ = static_cast<const uint8_t*>(m);
+        return true;
+    }
+    CYP_LOGW(kTag, "mmap of %s (%zu KiB) failed (errno %d): reading it into the heap instead", path.c_str(),
+             size_ / 1024, errno);
+    heap_.reset(new (std::nothrow) uint8_t[size_]);  // default-initialised: not zero-filled before the read
+    if (!heap_) {
+        out_error = "Failed reading Mach-O file: " + path + " (no memory for " + std::to_string(size_) + " bytes)";
+        reset();
+        return false;
+    }
+    size_t done = 0;
+    while (done < size_) {
+        const ssize_t n = pread(fd, heap_.get() + done, size_ - done, static_cast<off_t>(done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            out_error = "Failed reading Mach-O file: " + path;
+            reset();
+            return false;
+        }
+        done += static_cast<size_t>(n);
+    }
+    data_ = heap_.get();
+    return true;
+}
+
 uint64_t read_uleb128(const uint8_t*& p, const uint8_t* end) {
     uint64_t result = 0;
     uint32_t shift = 0;
@@ -174,9 +267,17 @@ bool ParsedImage::release_file_bytes(const uint8_t* mapped_linkedit) {
     auto inside = [&](uint64_t off, uint64_t size) {
         return size == 0 || (off >= le->fileoff && off + size <= le->fileoff + le->filesize);
     };
+    // Everything read through slice_data() from here on: the fixups (the file is released before they run), the
+    // exports and the symbol table.
     bool ok = true;
+    if (has_chained_fixups) ok = ok && inside(chained_fixups.dataoff, chained_fixups.datasize);
     if (has_exports_trie) ok = ok && inside(exports_trie.dataoff, exports_trie.datasize);
-    if (has_dyld_info) ok = ok && inside(dyld_info.export_off, dyld_info.export_size);
+    if (has_dyld_info) {
+        ok = ok && inside(dyld_info.rebase_off, dyld_info.rebase_size) && inside(dyld_info.bind_off, dyld_info.bind_size) &&
+             inside(dyld_info.weak_bind_off, dyld_info.weak_bind_size) &&
+             inside(dyld_info.lazy_bind_off, dyld_info.lazy_bind_size) &&
+             inside(dyld_info.export_off, dyld_info.export_size);
+    }
     if (has_symtab) {
         ok = ok && inside(symtab.symoff, uint64_t{symtab.nsyms} * sizeof(macho::Nlist64)) &&
              inside(symtab.stroff, symtab.strsize);
@@ -184,7 +285,7 @@ bool ParsedImage::release_file_bytes(const uint8_t* mapped_linkedit) {
     if (!ok) return false;
     linkedit_bias = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(mapped_linkedit) -
                                                       static_cast<uintptr_t>(le->fileoff));
-    std::vector<uint8_t>().swap(raw_bytes);
+    file.reset();
     return true;
 }
 
@@ -244,54 +345,54 @@ void ParsedImage::for_each_trie_export(
 }
 
 bool parse_macho_file(const std::string& path, ParsedImage& out_image, std::string& out_error) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) {
-        out_error = "Cannot open Mach-O file: " + path;
-        return false;
-    }
-    auto sz = static_cast<size_t>(f.tellg());
-    f.seekg(0);
-    std::vector<uint8_t> bytes(sz);
-    if (sz > 0 && !f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(sz))) {
-        out_error = "Failed reading Mach-O file: " + path;
-        return false;
-    }
-    return parse_macho_bytes(path, std::move(bytes), out_image, out_error);
+    FileBytes file;
+    if (!file.open(path, out_error)) return false;
+    return parse_file_bytes(path, std::move(file), out_image, out_error);
 }
 
 bool parse_macho_bytes(const std::string& name, std::vector<uint8_t> bytes, ParsedImage& out_image, std::string& out_error) {
+    FileBytes file;
+    file.adopt(std::move(bytes));
+    return parse_file_bytes(name, std::move(file), out_image, out_error);
+}
+
+namespace {
+
+bool parse_file_bytes(const std::string& name, FileBytes bytes, ParsedImage& out_image, std::string& out_error) {
     out_image = ParsedImage{};
     out_image.path = name;
-    out_image.raw_bytes = std::move(bytes);
-    if (out_image.raw_bytes.size() < sizeof(macho::MachHeader64)) {
+    out_image.file = std::move(bytes);
+    const uint8_t* const file_data = out_image.file.data();
+    const size_t file_size = out_image.file.size();
+    if (file_size < sizeof(macho::MachHeader64)) {
         out_error = "File too small for Mach-O header";
         return false;
     }
 
     uint32_t magic = 0;
-    std::memcpy(&magic, out_image.raw_bytes.data(), sizeof(magic));
+    std::memcpy(&magic, file_data, sizeof(magic));
     out_image.slice_offset = 0;
-    out_image.slice_size = out_image.raw_bytes.size();
+    out_image.slice_size = file_size;
 
     if (magic == macho::kFatMagic || magic == macho::kFatCigam) {
         bool swap = (magic == macho::kFatCigam);
         uint32_t nfat = 0;
-        std::memcpy(&nfat, out_image.raw_bytes.data() + 4, 4);
+        std::memcpy(&nfat, file_data + 4, 4);
         if (swap) nfat = bswap32(nfat);
         size_t pos = 8;
         bool found = false;
-        for (uint32_t i = 0; i < nfat && pos + 20 <= out_image.raw_bytes.size(); ++i) {
+        for (uint32_t i = 0; i < nfat && pos + 20 <= file_size; ++i) {
             uint32_t cputype = 0, cpusubtype = 0, off = 0, sz = 0;
-            std::memcpy(&cputype, out_image.raw_bytes.data() + pos, 4);
-            std::memcpy(&cpusubtype, out_image.raw_bytes.data() + pos + 4, 4);
-            std::memcpy(&off, out_image.raw_bytes.data() + pos + 8, 4);
-            std::memcpy(&sz, out_image.raw_bytes.data() + pos + 12, 4);
+            std::memcpy(&cputype, file_data + pos, 4);
+            std::memcpy(&cpusubtype, file_data + pos + 4, 4);
+            std::memcpy(&off, file_data + pos + 8, 4);
+            std::memcpy(&sz, file_data + pos + 12, 4);
             if (swap) {
                 cputype = bswap32(cputype);
                 off = bswap32(off);
                 sz = bswap32(sz);
             }
-            if (cputype == macho::kCpuTypeArm64 && static_cast<uint64_t>(off) + sz <= out_image.raw_bytes.size()) {
+            if (cputype == macho::kCpuTypeArm64 && static_cast<uint64_t>(off) + sz <= file_size) {
                 out_image.slice_offset = off;
                 out_image.slice_size = sz;
                 found = true;
@@ -413,5 +514,7 @@ bool parse_macho_bytes(const std::string& name, std::vector<uint8_t> bytes, Pars
 
     return true;
 }
+
+}  // namespace
 
 }  // namespace cyport::loader

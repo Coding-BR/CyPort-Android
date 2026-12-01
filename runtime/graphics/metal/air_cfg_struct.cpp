@@ -55,16 +55,22 @@ void mark_selection_merges(const std::vector<BlockTerm>& terms, std::vector<Plan
         const size_t e = match[b];
         size_t k = b + 1;
         while (k < e && (plan[k].op == Op::Code || plan[k].op == Op::StorePhis)) ++k;
-        if (k >= e || plan[k].op != Op::IfBegin || match[k] + 1 != e) continue;
-        // A branch to y is lowered as OpBranch y: legal only at the If's arm level (nothing open inside the
-        // If), or as the fall-off break of the innermost enclosing loop (it branches to that loop's merge; the
-        // code after the loop reaches y through another branch, checked on its own).
+        if (k >= e || match[k] + 1 != e) continue;
+        // The construct ends in one If or Switch (y becomes its OpSelectionMerge), or in one loop that is left to
+        // y (y follows the loop's merge block; the wrapper was a loop around a loop).
+        const Op last = plan[k].op;
+        if (last != Op::IfBegin && last != Op::SwitchBegin && !(last == Op::LoopBegin && plan[k].fall == y)) continue;
+        // If / Switch: a branch to y is lowered as OpBranch y, legal only at the arm / case level (nothing open
+        // inside the selection), or as the fall-off break of the innermost enclosing loop (it branches to that
+        // loop's merge; the code after the loop reaches y through another branch, checked on its own).
+        // Loop: a branch to y is the fall-off break of the loop (or of a loop inside it that is left to y), from
+        // any selection depth inside it: a break to the innermost loop's merge.
         auto ref_ok = [&]() {
             for (auto it = inner.rbegin(); it != inner.rend(); ++it) {
                 if (it->op == Op::BlockBegin) return false;
                 if (it->op == Op::LoopBegin) return it->fall == y;
             }
-            return inner.empty();
+            return last == Op::LoopBegin || inner.empty();
         };
         bool ok = true;
         inner.clear();

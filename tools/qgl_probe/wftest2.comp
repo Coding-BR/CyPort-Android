@@ -1,6 +1,6 @@
 #version 460
 // qgl_probe wftest (raw): the waterfall loop as the translator emits it for Metal's 32-lane SIMD-groups
-// (air_to_spirv.cpp, sg_cluster_read): the first active lane of each half of the 64-lane subgroup is read with two
+// (air_lower_builtins.cpp, sg_cluster_read): the first active lane of each half of the 64-lane subgroup is read with two
 // broadcasts and each lane takes the value of its own half. When one half has left the loop, its broadcast names a
 // lane that is no longer running.
 // Compile: glslc --target-env=vulkan1.2 -O0 wftest2.comp -o wftest2.spv ; run: run_probe.py wftest wftest2.spv raw

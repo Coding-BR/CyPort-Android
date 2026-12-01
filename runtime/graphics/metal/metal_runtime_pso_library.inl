@@ -174,10 +174,11 @@ void psolib_record_compute(CypMTLFunction* fn, uint32_t x, uint32_t y, uint32_t 
 }
 
 // PSO library graphics state, line format "R" (0.1.23+; MRT + depth/stencil):
-//   R <vs> <fs> <raster> <ds_fmt> <n> {<fmt> <blendEnable> <srcC> <dstC> <opC> <srcA> <dstA> <opA> <mask>} x n [V2:...]
+//   R <vs> <fs> <raster> <ds_fmt> <n> {<fmt> <blendEnable> <srcC> <dstC> <opC> <srcA> <dstA> <opA> <mask>} x n [DC] [V2:...]
+// DC (0.1.234+): the static depth-clamp variant (g_static_depth_clamp); older builds reject such a line.
 // Older "G" lines (single color attachment, no depth) are still read by the warm-up.
 void psolib_record_graphics(CypMTLFunction* vs, CypMTLFunction* fs, bool raster, const RtSignature& sig,
-                            const BlendStates& blend, const VertexInputState* vin) {
+                            const BlendStates& blend, const VertexInputState* vin, bool depth_clamp) {
     if (t_psolib_warmup || g_debug_opts.pso_library_dir.empty()) return;
     std::lock_guard lock(g_psolib_mtx);
     if (!psolib_load_locked()) return;
@@ -197,6 +198,7 @@ void psolib_record_graphics(CypMTLFunction* vs, CypMTLFunction* fs, bool raster,
                       static_cast<int>(c.dstAlphaBlendFactor), static_cast<int>(c.alphaBlendOp), c.colorWriteMask);
         state += buf;
     }
+    if (depth_clamp) state += " DC";
     if (vin) state += " " + vin->key;
     psolib_add_state_locked(state);
 }
@@ -266,10 +268,12 @@ VkPipeline compile_graphics_pipeline_for_rp(
     VkPipelineLayout layout,
     VkRenderPass rp,
     const VertexInputState* vin,
-    bool debug_fullscreen_vs = false) {
+    bool debug_fullscreen_vs = false,
+    bool depth_clamp = false) {  // static depthClampEnable (g_static_depth_clamp drivers only)
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE || rp == VK_NULL_HANDLE || layout == VK_NULL_HANDLE) {
         return VK_NULL_HANDLE;
     }
+    depth_clamp = depth_clamp && rasterization_enabled && g_vk->depth_clamp_enabled();
     if (vs_fn && vs_fn->isa != g_cls_function) vs_fn = nullptr;
     if (fs_fn && fs_fn->isa != g_cls_function) fs_fn = nullptr;
     VkDevice dev = g_vk->device();
@@ -439,6 +443,7 @@ VkPipeline compile_graphics_pipeline_for_rp(
 
         VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         rs.rasterizerDiscardEnable = rasterization_enabled ? VK_FALSE : VK_TRUE;
+        rs.depthClampEnable = depth_clamp ? VK_TRUE : VK_FALSE;  // ignored when the dynamic state is on
         rs.polygonMode = VK_POLYGON_MODE_FILL;
         rs.cullMode = VK_CULL_MODE_NONE;
         rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
@@ -502,9 +507,10 @@ VkPipeline compile_graphics_pipeline_for_rp(
                                                         cbas[i].blendEnable ? "b" : ""));
             }
             std::snprintf(inflight->desc, sizeof(inflight->desc),
-                          "graphics%s%s%s vs=%s(%zu w)%s fs=%s(%zu w)%s raster=%d colors=[%s] ds=%d "
+                          "graphics%s%s%s%s vs=%s(%zu w)%s fs=%s(%zu w)%s raster=%d colors=[%s] ds=%d "
                           "vin=%u attrs/%u binds dyn=%u",
                           force_stub ? " [stub stages]" : "", debug_fullscreen_vs ? " [debug VS]" : "",
+                          depth_clamp ? " [depth clamp]" : "",
                           (null_fs && !force_stub) ? (null_vs_used ? " [null VS+FS experiment]" : " [null FS experiment]")
                                                    : "",
                           fn_name_or(vs_fn, "stub"), fn_words(vs_fn),
@@ -556,7 +562,7 @@ VkPipeline compile_graphics_pipeline_for_rp(
     }
     VkPipeline pipe = build_with_stages(false);
     if (pipe != VK_NULL_HANDLE && !debug_fullscreen_vs) {
-        psolib_record_graphics(vs_fn, fs_fn, rasterization_enabled, sig, blend, vin);
+        psolib_record_graphics(vs_fn, fs_fn, rasterization_enabled, sig, blend, vin, depth_clamp);
     }
     if (pipe == VK_NULL_HANDLE) {
         CYP_LOGW(kTag, "vkCreateGraphicsPipelines failed (vs=%s, fs=%s) -> retrying with stub stages",
@@ -736,6 +742,7 @@ std::condition_variable g_cs_compiled_cv;
 
 // Compute PSO released by the game: drop its function and its cached variants (a later PSO at the same address
 // must not inherit them). Their VkPipelines go once command buffers in flight are done with them (retire_pipelines).
+// The PSO's variant_slots hold only pipelines that are also in g_cs_variants, so they are retired here too.
 void compute_pso_dtor(objc::ObjcObject* o) {
     auto* pso = static_cast<CypMTLComputePipelineState*>(o);
     std::vector<VkPipeline> pipes{pso->pipeline};
@@ -776,10 +783,38 @@ VkPipeline compute_variant(CypMTLComputePipelineState* pso, MTLSize tg) {
         return VK_NULL_HANDLE;
     }
     const CsVariantKey key{pso, x, y, z};
+    // R10: the PSO's own slots first (no lock); see CypMTLComputePipelineState::variant_slots.
+    const bool use_slots = !legacy_record_paths();
+    const uint64_t slot_key = static_cast<uint64_t>(x) | (static_cast<uint64_t>(y) << 21) | (static_cast<uint64_t>(z) << 42);
+    if (use_slots) {
+        for (const auto& s : pso->variant_slots) {
+            const uint64_t k = s.key.load(std::memory_order_acquire);
+            if (k == slot_key) return s.pipe;
+            if (k == 0) break;  // slots are claimed in order: no later one is in use
+        }
+    }
+    // Caches `pipe`, the value g_cs_variants holds for `key`, in a free slot (first claim wins; full = map only).
+    auto remember = [pso, slot_key, use_slots](VkPipeline pipe) {
+        if (!use_slots) return;
+        for (auto& s : pso->variant_slots) {
+            uint64_t expected = 0;
+            if (s.key.compare_exchange_strong(expected, CypMTLComputePipelineState::kVariantClaiming,
+                                              std::memory_order_acq_rel)) {
+                s.pipe = pipe;
+                s.key.store(slot_key, std::memory_order_release);
+                return;
+            }
+            if (expected == slot_key) return;  // another thread cached it already
+        }
+    };
     {
         std::lock_guard lock(g_cs_variant_mtx);
         auto it = g_cs_variants.find(key);
-        if (it != g_cs_variants.end()) return it->second;
+        if (it != g_cs_variants.end()) {
+            const VkPipeline found = it->second;
+            remember(found);
+            return found;
+        }
         g_cs_compiling.insert(pso);
     }
     // Compiled outside the lock (until 0.1.187 a compile, tens of ms on a pipeline cache miss, held every other
@@ -792,8 +827,10 @@ VkPipeline compute_variant(CypMTLComputePipelineState* pso, MTLSize tg) {
     auto [it, inserted] = g_cs_variants.emplace(key, pipe);  // failures are cached as VK_NULL_HANDLE (logged once)
     if (!inserted) {
         if (pipe != VK_NULL_HANDLE && pipe != it->second) vkDestroyPipeline(g_vk->device(), pipe, nullptr);
+        remember(it->second);
         return it->second;
     }
+    remember(pipe);
     return pipe;
 }
 
@@ -837,6 +874,7 @@ struct WarmState {
     const VertexInputState* vin = nullptr;  // G/R lines since 0.1.15; nullptr = no vertex buffers
     bool legacy_vin = false;                // G line from before 0.1.15 (vertex input unknown)
     bool legacy_sig = false;                // G line (before 0.1.23): attachment signature not recorded
+    bool clamp = false;                     // R line with "DC": static depth-clamp variant (0.1.234+)
     const std::string* line = nullptr;
 };
 
@@ -897,6 +935,11 @@ bool parse_warm_state(const std::string& line, WarmState& s) {
             s.sig.color[i] = static_cast<VkFormat>(fmt);
         }
         s.sig.ds = static_cast<VkFormat>(ds);
+        while (*p == ' ') ++p;
+        if (p[0] == 'D' && p[1] == 'C' && (p[2] == ' ' || p[2] == '\0')) {
+            s.clamp = true;
+            p += 2;
+        }
         if (!parse_warm_vin(p, s)) return false;
         s.fn0 = a;
         s.fn1 = b;
@@ -931,7 +974,8 @@ bool parse_warm_state(const std::string& line, WarmState& s) {
 // Runs fn(i) for i in [0, n) on a few worker threads; fn must be thread-safe.
 template <typename Fn>
 void parallel_for(size_t n, Fn&& fn) {
-    const unsigned hc = std::thread::hardware_concurrency();
+    // The cores the process may use (its cpuset and the launcher's CPU mask), one left for the rest of the app.
+    const unsigned hc = static_cast<unsigned>(device::usable_cpu_count());
     const size_t workers = std::min<size_t>(n, std::clamp<unsigned>(hc > 1 ? hc - 1 : 1, 2u, 6u));
     std::atomic<size_t> next{0};
     auto body = [&] {
@@ -1090,8 +1134,10 @@ PipelineWarmupResult warm_up_pipelines_impl() {
         } else {
             const VkRenderPass rp = compat_render_pass(s.sig);
             if (rp != VK_NULL_HANDLE) {
+                // A DC line recorded on a driver with static depth clamp builds the plain pipeline elsewhere (a cache
+                // hit when the plain line was built too).
                 pipe = compile_graphics_pipeline_for_rp(f0, f1, s.raster, s.sig, s.blend, g_shared_pipeline_layout, rp,
-                                                        s.vin);
+                                                        s.vin, false, s.clamp && g_static_depth_clamp);
             }
             (pipe != VK_NULL_HANDLE ? built : failed).fetch_add(1);
         }

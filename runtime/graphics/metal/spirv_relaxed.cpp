@@ -27,8 +27,8 @@ constexpr uint32_t kSpirvMagic = 0x07230203u;
 
 // SPIR-V opcodes the pass reads.
 enum : uint16_t {
-    kOpExtInstImport = 11, kOpExtInst = 12, kOpTypeFloat = 22, kOpTypeVector = 23, kOpConstant = 43,
-    kOpConstantComposite = 44, kOpFunction = 54, kOpFunctionParameter = 55, kOpFunctionEnd = 56,
+    kOpExtInstImport = 11, kOpExtInst = 12, kOpTypeFloat = 22, kOpTypeVector = 23, kOpTypePointer = 32,
+    kOpConstant = 43, kOpConstantComposite = 44, kOpFunction = 54, kOpFunctionParameter = 55, kOpFunctionEnd = 56,
     kOpFunctionCall = 57, kOpVariable = 59, kOpImageTexelPointer = 60, kOpLoad = 61, kOpStore = 62,
     kOpCopyMemory = 63, kOpCopyMemorySized = 64, kOpAccessChain = 65, kOpInBoundsAccessChain = 66,
     kOpPtrAccessChain = 67, kOpInBoundsPtrAccessChain = 70, kOpDecorate = 71, kOpCopyObject = 83,
@@ -130,13 +130,14 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
         bool in_fn;
     };
     std::vector<Inst> insts;
-    std::vector<int32_t> def(bound, -1);  // result id -> index in insts (function bodies only)
-    std::vector<uint8_t> f32(bound, 0);   // 32-bit float scalar / vector types
-    std::vector<uint32_t> root(bound, 0); // pointer id -> the OpVariable it points into (0 = unknown)
-    std::vector<uint32_t> sc(bound, ~0u); // OpVariable id -> storage class
+    std::vector<int32_t> def(bound, -1);     // result id -> index in insts (function bodies only)
+    std::vector<uint8_t> f32(bound, 0);      // 32-bit float scalar / vector types
+    std::vector<uint8_t> ptr_f32(bound, 0);  // pointer types whose pointee is in f32
+    std::vector<uint32_t> root(bound, 0);    // pointer id -> the OpVariable it points into (0 = unknown)
+    std::vector<uint32_t> sc(bound, ~0u);    // OpVariable id -> storage class
     std::vector<uint8_t> builtin(bound, 0);
     std::vector<uint32_t> builtin_kind(bound, ~0u);
-    std::vector<uint8_t> wide(bound, 0);  // forward rule: may hold a value fp16 does not (see RelaxStats)
+    std::vector<uint8_t> wide(bound, 0);     // forward rule: may hold a value fp16 does not (see RelaxStats)
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> fn_params;  // function id -> its parameters, in order
     uint32_t glsl_set = 0;
     size_t insert_at = 0;
@@ -162,6 +163,8 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
             f32[w(1)] = 1;
         } else if (op == kOpTypeVector && wc >= 4 && id_ok(w(1)) && id_ok(w(2)) && f32[w(2)]) {
             f32[w(1)] = 1;
+        } else if (op == kOpTypePointer && wc >= 4 && id_ok(w(1)) && id_ok(w(3)) && f32[w(3)]) {
+            ptr_f32[w(1)] = 1;
         } else if (op == kOpDecorate && wc >= 3 && w(2) == kDecorationBuiltIn && id_ok(w(1))) {
             builtin[w(1)] = 1;
             if (wc >= 4) builtin_kind[w(1)] = w(3);
@@ -383,14 +386,26 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
         }
     }
 
-    // Decorate what may be relaxed.
+    // Decorate what may be relaxed: ALU ops AND tracked Function/Private OpVariables (so Mesa's vtn +
+    // nir_lower_mediump_vars lowers cross-block temporary variables to fp16 instead of inserting f16<->f32 conversions
+    // on every OpStore/OpLoad).
     std::vector<uint32_t> deco;
     uint32_t candidates = 0, kept_range = 0;
     for (const Inst& in : insts) {
-        if (!in.in_fn || in.wc < 4) continue;
+        if (in.wc < 4) continue;
         const uint32_t* iw = &words[in.at];
         const uint32_t type = iw[1], id = iw[2];
-        if (type >= bound || id >= bound || !f32[type]) continue;
+        if (type >= bound || id >= bound) continue;
+        if (in.op == kOpVariable) {
+            if (!ptr_f32[type] || !tracked_var(id) || stored[id].empty()) continue;
+            if (var_full[id] || var_wide[id] || full[id] || wide[id]) continue;
+            if (in.wc >= 5 && iw[4] < bound && (full[iw[4]] || wide[iw[4]])) continue;
+            deco.push_back((3u << 16) | kOpDecorate);
+            deco.push_back(id);
+            deco.push_back(kDecorationRelaxedPrecision);
+            continue;
+        }
+        if (!in.in_fn || !f32[type]) continue;
         const bool relaxable = core_relaxable(in.op) ||
                                (in.op == kOpExtInst && in.wc >= 5 && iw[3] == glsl_set && glsl_relaxable(iw[4]));
         if (!relaxable) continue;

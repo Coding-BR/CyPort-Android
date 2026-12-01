@@ -37,16 +37,37 @@ object CyPortJni {
         // Mesa ir3 IR3_SHADER_DEBUG flags (e.g. "nopreamble"), empty = unset; non-empty uses its own pipeline cache.
         ir3ShaderDebug: String,
         // Frame generation: the player's own Lossless.dll for LSFG (copied into the app's data by the launcher), empty
-        // = LSFG unavailable in this run (WFG and Win-FG need nothing). frameGen: 0 = off, 2 = x2, 3 = x3; fgEngine:
-        // LiveSettings.FG_ENGINE_* (all changeable in the game).
+        // = frame generation unavailable in this run. frameGen: 0 = off, 2 = x2, 3 = x3 (changeable in the game).
         lsfgDll: String,
         frameGen: Int,
         fgFlowPercent: Int,
         fgPerformance: Boolean,
-        fgEngine: Int,
         // Refresh rate of the display the game is shown on (frame generation paces its frames to it).
         displayHz: Float,
+        // A/B switches of the runtime audit, phase 2 (debug mode only; 0 = every new path, no experiment):
+        // the AB_LEGACY_* bits, the EXP_* bits and the reported CPU count in EXP_CPU_COUNT_SHIFT.
+        abFlags: Int,
     ): Int
+
+    /**
+     * Bits of nativeRunGame's abFlags; must match RunnerConfig::kAb* / kExp* (runtime/game/cp2077_runner.hpp).
+     * AB_LEGACY_*: the old code path of one change. EXP_*: an experiment of the thread policy matrix.
+     */
+    const val AB_LEGACY_RECORDING_LOCK = 1
+    const val AB_LEGACY_DARWIN_SYNC = 2
+    const val AB_LEGACY_RECORD_PATHS = 4
+    const val AB_LEGACY_RWLOCK = 8
+    const val AB_LEGACY_OBJC = 16
+    const val AB_LEGACY_ADPF_MEASURE = 32
+    const val AB_LEGACY_RUNTIME_THREADS = 64
+    const val AB_LEGACY_SPATIAL_AUDIO = 128
+    const val AB_LEGACY_VK_DISPATCH = 256
+    const val AB_LEGACY_PRIVATE_MAPPED = 512   // phase 3 M2
+    const val AB_LEGACY_ALLOCATION = 1024      // phase 3 M1/M3
+    const val EXP_BIG_CORE_AFFINITY = 0x1000
+    const val EXP_STAGED_YIELD = 0x2000
+    const val EXP_CPU_COUNT_SHIFT = 16  // 4 bits: CPU count told to the game, 0 = the system's
+    const val EXP_CPU_COUNT_MASK = 0xF shl EXP_CPU_COUNT_SHIFT
 
     @JvmStatic
     external fun nativeGetPerfStats(outStats: LongArray)
@@ -62,6 +83,10 @@ object CyPortJni {
     // Activity resumed / paused -> game window becomes / resigns key (the game mutes audio in background).
     @JvmStatic
     external fun nativeSetAppFocused(focused: Boolean)
+
+    // Activity.onTrimMemory(level): the runtime gives back GPU memory it holds without using (returns at once).
+    @JvmStatic
+    external fun nativeTrimMemory(level: Int)
 
     // SurfaceView lifecycle while the game runs (app sent to background and back).
     @JvmStatic
@@ -98,11 +123,6 @@ object CyPortJni {
     @JvmStatic
     external fun nativeSetReportedMemoryMb(mb: Int)
 
-    // Body of the ray tracing self-test process (RtSelftestService, ":rtselftest"): runs the test of the driver
-    // (empty lib = system driver), writes its progress file and ends the process. Never returns.
-    @JvmStatic
-    external fun nativeRtSelftestChild(driverDir: String, driverLib: String, progressFile: String)
-
     // The screen the game sees gets another size while it runs (widescreen switched in the panel). The game is
     // notified like a macOS app whose window was resized; whether it follows is up to the game.
     @JvmStatic
@@ -118,11 +138,10 @@ object CyPortJni {
     external fun nativeSetLowLatency(on: Boolean)
 
     // The game's own frame generation (its "MetalFX" Frame Generation setting): engine 0 = auto (motion vectors, else
-    // camera), 1 = camera, 2 = motion vectors, 3 = LSFG on the frame without the interface; extrapolate = the generated
-    // frame continues past the real one (no added latency) instead of lying halfway before it. Before or while the
-    // game runs.
+    // camera), 1 = camera, 2 = motion vectors, 3 = LSFG on the frame without the interface. Every generator
+    // interpolates (the frame between the previous and the real one, shown before it). Before or while the game runs.
     @JvmStatic
-    external fun nativeSetGameFg(engine: Int, extrapolate: Boolean)
+    external fun nativeSetGameFg(engine: Int)
 
     // Which generator made the game's recent generated frames ("" before the game's frame generation ran).
     @JvmStatic
@@ -146,10 +165,10 @@ object CyPortJni {
     external fun nativeGameVarReset(group: String, name: String): Boolean
     external fun nativeGameVarGet(group: String, name: String, type: Int, out: FloatArray): Boolean
 
-    // Frame generation: multiplier 0 = off, 2 = x2, 3 = x3; LSFG's flow field resolution in percent (25..100); the
-    // mode (performance or quality); the engine (LiveSettings.FG_ENGINE_*: LSFG needs a Lossless.dll at launch).
+    // Frame generation (LSFG; it needs a Lossless.dll at launch): multiplier 0 = off, 2 = x2, 3 = x3; LSFG's flow field
+    // resolution in percent (25..100); the mode (performance or quality chain).
     @JvmStatic
-    external fun nativeSetFrameGen(multiplier: Int, flowPercent: Int, performance: Boolean, engine: Int)
+    external fun nativeSetFrameGen(multiplier: Int, flowPercent: Int, performance: Boolean)
 
     // The display switched its refresh rate while the game runs (Hz): frame pacing follows it. Any time.
     @JvmStatic
@@ -163,6 +182,11 @@ object CyPortJni {
     // inherit it. Returns how many threads the kernel refused (0 = applied to all), -1 for an empty mask.
     @JvmStatic
     external fun nativeSetCpuAffinity(mask: Long): Int
+
+    // The SoC's marketing name (SocNames.brand()): the log's device line and the CPU name the game reads. Before
+    // nativeRunGame.
+    @JvmStatic
+    external fun nativeSetSocName(name: String)
 
     // Orderly exit: saves the pipeline cache (if it gained entries) and flushes the log. Blocks while the cache is
     // written; call it off the UI thread, then end the process.

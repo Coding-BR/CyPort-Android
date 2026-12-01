@@ -37,6 +37,12 @@ OBJ_CACHE = ROOT / "work" / "obj_cache"
 SYMBOLS_DIR = ROOT / "work" / "symbols"
 
 TARGET = "--target=aarch64-linux-android34"
+# CPU baseline of every native library (docs/runtime-audit.md, 3.8; android-app/CMakeLists.txt has the same flag). The
+# NDK default is plain ARMv8.0, where each std::atomic read-modify-write / compare-exchange is a call into an outline
+# helper (__aarch64_ldadd8_acq_rel, __aarch64_cas8_acq ...) that checks for LSE at run time. The game binary itself needs
+# ARMv8.5, so every phone that can run it has LSE (v8.1) and RCpc (LDAPR): with them the compiler puts ldadd / cas /
+# swp / ldapr inline. Covers C, C++ and the inline / top-level asm (same integrated assembler; it only accepts more).
+ARCH_FLAGS = ["-march=armv8.2-a+lse+rcpc"]
 CMAKE_LISTS = APP_DIR / "CMakeLists.txt"
 RES_DIR = APP_DIR / "src" / "main" / "res"
 # Licence texts shipped inside the APK (assets/licenses/): the APK carries GPL-3.0 code (libcyp_lsfg.so) and
@@ -46,10 +52,6 @@ LICENSE_FILES = [
     (ROOT / "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
     (ROOT / "runtime" / "third_party" / "lsfg" / "LICENSE.bannerlator", "GPL-3.0.txt"),
     (ROOT / "runtime" / "third_party" / "dxbc" / "LICENSE.md", "DXVK-zlib.txt"),
-    # libcyp_flowfg.so: WFG (WinNative, MIT) and Win-FG (MIT, after AMD FidelityFX Optical Flow, MIT).
-    (ROOT / "runtime" / "third_party" / "wfg" / "LICENSE.wfg", "WFG-MIT.txt"),
-    (ROOT / "runtime" / "third_party" / "winfg" / "LICENSE.win-fg", "Win-FG-MIT.txt"),
-    (ROOT / "runtime" / "third_party" / "winfg" / "NOTICE_FIDELITYFX_OPTICALFLOW.md", "FidelityFX-OpticalFlow-NOTICE.md"),
 ]
 
 # Set by configure_toolchain() from tools/toolchain.py (found on this machine or downloaded into .deps/).
@@ -210,8 +212,8 @@ def build_lsfg(out: Path, version_name: str) -> None:
     """Compiles and links libcyp_lsfg.so from the add_library(cyp_lsfg ...) list of android-app/CMakeLists.txt."""
     third = ROOT / "runtime" / "third_party"
     dxbc_inc = [f"-I{third / 'dxbc' / 'include' / d}" for d in ("dxbc", "spirv", "util", "dxvk")]
-    base = ["-std=c++17", "-O2", "-fPIC", "-fexceptions", "-frtti", "-fvisibility=hidden", "-w", "-DNDEBUG",
-            "-gline-tables-only", "-fno-omit-frame-pointer"]
+    base = ["-std=c++17", "-O2", *ARCH_FLAGS, "-fPIC", "-fexceptions", "-frtti", "-fvisibility=hidden", "-w",
+            "-DNDEBUG", "-gline-tables-only", "-fno-omit-frame-pointer"]
     sources = cmake_sources("cyp_lsfg")
     dxbc_src = [s for s in sources if (third / "dxbc") in s.parents]
     lsfg_src = [s for s in sources if s not in dxbc_src]
@@ -229,26 +231,6 @@ def build_lsfg(out: Path, version_name: str) -> None:
         "cyp_lsfg",
     )
     link_and_strip(objs, ["-static-libstdc++", "-llog", "-Wl,--no-undefined"], "libcyp_lsfg.so", version_name, out)
-
-
-def build_flowfg(out: Path, version_name: str) -> None:
-    """Compiles and links libcyp_flowfg.so (WFG + Win-FG) from the add_library(cyp_flowfg ...) list."""
-    third = ROOT / "runtime" / "third_party"
-    common = ["-O2", "-fPIC", "-fvisibility=hidden", "-w", "-DNDEBUG", "-gline-tables-only", "-fno-omit-frame-pointer",
-              "-DVK_NO_PROTOTYPES=1", "-DVK_USE_PLATFORM_ANDROID_KHR",
-              f"-I{third / 'flowfg'}", f"-I{third / 'wfg'}",
-              # vkr_dis.c includes "shaders/<name>.spv.h": the pre-generated headers are in wfg/gen/shaders.
-              f"-I{third / 'wfg' / 'gen'}", f"-I{third / 'winfg'}",
-              # The engines' __android_log_print lines go to the runtime's log (flowfg_log_redirect.h).
-              "-include", str(third / "flowfg" / "flowfg_log_redirect.h")]
-    sources = cmake_sources("cyp_flowfg")
-    c_src = [s for s in sources if s.suffix == ".c"]
-    cxx_src = [s for s in sources if s.suffix != ".c"]
-    # WinNative's vkr_dis.c is C: the driver is clang++, so the language is named.
-    objs = compile_units(c_src, ["-x", "c", "-std=c11"] + common, {}, "cyp_flowfg_c")
-    objs += compile_units(cxx_src, ["-std=c++17"] + common, {}, "cyp_flowfg")
-    link_and_strip(objs, ["-static-libstdc++", "-llog", "-lm", "-Wl,--no-undefined"], "libcyp_flowfg.so", version_name,
-                   out)
 
 
 def manifest_package() -> str:
@@ -414,6 +396,7 @@ def main() -> int:
     common_flags = [
         "-std=c++20",
         "-O2",
+        *ARCH_FLAGS,  # LSE atomics inline (see ARCH_FLAGS); libcyp_vkhook.so shares these flags
         "-Wall",
         "-Wextra",
         "-fPIC",
@@ -486,9 +469,6 @@ def main() -> int:
     # A library of its own with its own C++ runtime; libcyport.so opens it with dlopen when the player supplied a
     # Lossless.dll, so a build problem or a missing file here can never keep the game from starting.
     build_lsfg(WORK / "lib" / "arm64-v8a" / "libcyp_lsfg.so", version_name)
-    # 1d. libcyp_flowfg.so: WFG and Win-FG frame generation (MIT, shaders compiled in). Opened with dlopen like
-    # libcyp_lsfg.so; it needs nothing from the player.
-    build_flowfg(WORK / "lib" / "arm64-v8a" / "libcyp_flowfg.so", version_name)
 
     # 2. Compile Kotlin sources into one jar (a jar, not loose .class files: their paths would overflow the Windows
     # command line of the d8 wrapper).

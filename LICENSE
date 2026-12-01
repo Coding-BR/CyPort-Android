@@ -27,9 +27,6 @@ third-party code under its own licence, and that licence applies there:
 
   runtime/third_party/lsfg/   GNU General Public License v3.0 (see its LICENSE.bannerlator)
   runtime/third_party/dxbc/   zlib licence (see its LICENSE.md)
-  runtime/third_party/wfg/    MIT licence of WFG (see its LICENSE.wfg)
-  runtime/third_party/winfg/  MIT licence of Win-FG (see its LICENSE.win-fg), with adapted
-                              AMD FidelityFX code (see its NOTICE_FIDELITYFX_OPTICALFLOW.md)
 
 A few shaders are ports of AMD FidelityFX FSR 1 (MIT) and Qualcomm Snapdragon
 Game Super Resolution 1 (BSD-3-Clause). THIRD_PARTY_NOTICES.md lists every

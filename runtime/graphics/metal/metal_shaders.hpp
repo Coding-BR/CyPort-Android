@@ -61,7 +61,7 @@ bool read_cached_spirv(const std::string& path, std::vector<uint32_t>& out_spirv
 // Whether the Vulkan device has clustered subgroup operations (VK_SUBGROUP_FEATURE_CLUSTERED_BIT). Mesa Turnip
 // does; Qualcomm's proprietary driver does not, and its shader compiler crashes on one (0.1.106: SIGSEGV in
 // libllvm-qgl.so on OpGroupNonUniformBitwiseOr ... ClusteredReduce 32 of fs:c56b14babcab). Without them Metal's
-// 32-lane SIMD-group reductions are computed with two whole-subgroup reductions (air_to_spirv.cpp, air.simd_or
+// 32-lane SIMD-group reductions are computed with two whole-subgroup reductions (air_lower_builtins.cpp, air.simd_or
 // and friends). Set once after the device is created and before the first translation; default = supported.
 void set_subgroup_clustered_supported(bool supported);
 bool subgroup_clustered_supported();
@@ -82,6 +82,12 @@ bool u64_split_by_bitcast_ok();
 void set_subgroup_inactive_source_unsafe(bool unsafe);
 bool subgroup_inactive_source_unsafe();
 
+// Developer environment switches that change the translator's output, read once: 1 = CYP_NO_CONST_HOIST (no
+// constant-load hoisting). Bit 2 was CYP_NO_CFG_STRUCT until 0.1.231: the CFG structurizer is now the only path
+// for control flow the block order cannot express. A nonzero mask selects its own disk cache variant ("_e<mask>"),
+// so a run with a switch neither reads nor overwrites the SPIR-V of a run without it.
+uint32_t translator_env_switches();
+
 // Translates an AIR function (or raw SPIR-V passthrough if magic == 0x07230203) into SPIR-V words.
 // When lowering fails, a minimal stub module is produced (vertex: degenerate position,
 // fragment: magenta, compute: empty) and the call still returns true; out_info->fallback reports it.
@@ -92,7 +98,7 @@ bool translate_air_to_spirv(
     ShaderTranslateInfo* out_info = nullptr);
 
 // Version of everything that is persisted between runs: translated SPIR-V modules and the
-// VkPipelineCache. BUMP THIS whenever air_to_spirv / the bindless layout / StageArgs / pipeline
+// VkPipelineCache. BUMP THIS whenever the translator (air_*.cpp) / the bindless layout / StageArgs / pipeline
 // state translation changes: the cache then lives in a new <root>/v<N>/ folder and older
 // version folders are deleted at startup, so every shader and pipeline is rebuilt once.
 // v6: unguarded StageArgs loads, 32-bit bindless slot math.
@@ -182,7 +188,41 @@ bool translate_air_to_spirv(
 // v42: the same for compute shaders whose structured plan opens a loop-once wrapper (non-selection BlockBegin) before
 //      the entry block's code: v41 stopped at that plan item and kept the clip on top (145 of 825 corpus CS, among
 //      them the hot cs:2fc5a7958747 / cs:65a277fea359 of log 194215); the chain run now moves in front of it.
-constexpr uint32_t kShaderCacheVersion = 42;
+// v43: decorate the OpAccessChain, OpLoad, and OpSampledImage results of bindless texture/sampler accesses with
+//      NonUniform (in addition to the slot index tid32/sid32), as required by SPV_EXT_descriptor_indexing and Mesa
+//      Turnip's vtn_handle_texture (which checks SpvDecorationNonUniform on the loaded image/sampler/OpSampledImage
+//      rather than the OpAccessChain index; without it Turnip left texture_non_uniform=0 and emitted .uniform samgq
+//      for per-layer textures inside the 32-lane ClusteredReduce 32 multilayer G-buffer loop of fs:9f78cd2f40f3,
+//      fs:51a44a809b0e, and fs:8b3c157a5d12, causing flickering 8x4/4x2 fragment rectangles across tile borders).
+// v44: correctness round of the translator audit (docs/runtime-audit.md, phase 1):
+//      * aggregate layout per the AIR DataLayout (arrays aligned like their element, structs like their most aligned
+//        field): every ray generation kernel read IRDispatchRaysArgument past the miss table (hit group table,
+//        dispatch size, resource heaps) at wrong offsets; no vertex / fragment / plain compute GEP changes
+//        (tests/test_shaders/gep_layout_diff.cpp);
+//      * LOAD / STORE carry the alignment the AIR record states instead of min(16, size);
+//      * fcmp false / ord / uno / true, icmp eq / ne on i1, every i1 binary operator, trunc to i1 = bit 0 (also for
+//        vectors), zext / sext of <N x i1> lane-wise; unknown predicates / operators fail the translation;
+//      * unknown value-defining function records and unknown metadata records fail the translation (they shifted
+//        value / metadata ids silently); DISTINCT_NODE is metadata code 5 (12 is GENERIC_DEBUG), and every
+//        id-defining metadata record keeps a placeholder;
+//      * pointer arithmetic on local pointers (a nonzero / dynamic first GEP index) is added to the base's array
+//        index (clamped) or fails, instead of becoming a further access-chain index;
+//      * sample_compare with an offset / bias / level above 0 / min_lod, a min_lod_clamp on any sample, a texture
+//        write to a mip level above 0 fail instead of being ignored; [[position, invariant]] -> Invariant, other
+//        unknown output attributes are logged.
+// v45: the flattened-CFG ("dispatch loop") path and its workgroup barrier scheduler are gone (docs/runtime-audit.md,
+//      S16): no shader of the game's two caches took it since the structurizer (v11). Compute shaders with
+//      threadgroup barriers lose the unused Workgroup uint[3] it declared (319 of 825 corpus CS, 13 words each);
+//      every other module is byte-identical to v44.
+// v46: GPU round of the runtime audit (docs/runtime-audit.md, phase 4, measured with tools/qgl_probe/shader_stats.py):
+//      * S11: sample_compare samples with an explicit Lod 0 instead of Grad (0,0),(0,0) (Turnip: same code; Qualcomm:
+//        -0.2..-0.4 % instructions).
+//      * S12: a store / atomic through a pointer the read path already guarded reuses that guarded root and its
+//        mask (store_addr_of) instead of guarding the address again (Turnip: CS -4 %, the 254 changed FS -32 %
+//        instructions; Qualcomm: -1 % / -5.7 %).
+//      * S14: a merge construct whose body ends in one Switch, or is one loop left to the merge, is lowered without
+//        the single-iteration loop around it, like the plain if/else join since v35 (PlanItem::sel).
+constexpr uint32_t kShaderCacheVersion = 46;
 
 // Push-constant layout shared by the translator and metal_runtime's PushConstantsData: 5 u64 members (StageArgs
 // table addresses of VS / FS / CS, null buffer, texture-buffer table), then kPcInlineBufs u64 buffer addresses of
@@ -223,7 +263,9 @@ constexpr uint32_t kGpuFaultCarryFromVersion = 20;
 // 20:41; the log of that run is lost) and ran as a stub there from then on: no volumetric fog, lighting wrong, and the
 // fog volume never written, so distant geometry showed as black silhouettes (colourful garbage with heap aliasing)
 // on Turnip only. Hours of race hunting followed before the stub was noticed (docs/optimization-audit-4.md, P6).
-constexpr uint32_t kGpuFaultRetryEpoch = 9;
+// Epoch 10 (cache v44): every entry retried after the translator correctness round (layout, alignment, decoder);
+// a fault the old translation caused should not keep its shader a stub.
+constexpr uint32_t kGpuFaultRetryEpoch = 10;
 // A shader runs as a stub only after this many DEVICE_LOSTs blamed on it on one driver within the current epoch.
 // The breadcrumb blame is a guess (the first unfinished unit; the heaviest shaders are the likeliest to be caught in
 // flight), and one wrong guess disabled the fog for good. A shader that really faults costs one more crash.
@@ -288,7 +330,7 @@ bool walk_llvm_bitcode(
     const std::function<void(const BitcodeRecord&)>& visitor,
     std::string& out_error);
 
-// Full LLVM 15+ AIR bitcode IR -> SPIR-V 1.5 lowering (defined in air_to_spirv.cpp).
+// Full LLVM 15+ AIR bitcode IR -> SPIR-V 1.5 lowering (air_lower.hpp, air_lower*.cpp).
 // `linked`: for a ray-generation kernel, the functions of its pipeline's MTLLinkedFunctions, in that order. They
 // are built into the kernel's module; a function's index + 1 is the id by which visible / intersection function
 // tables name it (0 = no function). See docs/raytracing.md, section 5.

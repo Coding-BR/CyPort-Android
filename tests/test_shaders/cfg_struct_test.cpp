@@ -2,7 +2,7 @@
 //
 // spirv-val only proves that the translator's output is *structurally* valid. This test checks that it
 // also *means* the same thing: random reducible CFGs are planned, the plan is lowered exactly the way
-// air_to_spirv.cpp lowers it (constructs -> loops, multi-level exits -> break-id variable + dispatch
+// air_lower_cfg.cpp lowers it (constructs -> loops, multi-level exits -> break-id variable + dispatch
 // after the merge), and the lowered graph is executed against a direct walk of the original CFG with the
 // same branch decisions. The block traces must match.
 //
@@ -50,7 +50,7 @@ struct Lowered {
     }
 };
 
-// Mirror of struct_exec / struct_br_to / struct_close_loop in air_to_spirv.cpp.
+// Mirror of struct_exec / struct_br_to / struct_close_loop in air_lower_cfg.cpp.
 bool lower(const std::vector<BlockTerm>& terms, const std::vector<PlanItem>& plan, Lowered& L) {
     struct SCtx {
         Op kind;

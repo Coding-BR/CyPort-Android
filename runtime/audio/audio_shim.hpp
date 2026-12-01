@@ -5,11 +5,41 @@
 
 #include "../loader/symbol_resolver.hpp"
 
+namespace cyport::loader {
+struct LoadedImage;
+}
+
 namespace cyport::audio {
 
 // Registers CoreAudio, AudioToolbox (AUGraph / AudioQueue / AudioUnit), and AVFAudio
 // shims backed by Android AAudio when an output unit/graph starts.
 void register_audio_shims(loader::SymbolResolver& resolver);
+
+// --- Runtime audit O2 (docs/runtime-audit.md): what Wwise renders ------------------------------------------------
+// The game's Wwise sink (AkAVAudioEngineSink::Init, vm 0x1004984b8; its spatial gate at vm 0x100498f5c) goes
+// "spatial" when the sink parameter Allow3DAudio is set (the game's init bank sets it), the output node reports 2
+// channels, the requested config is not mono and the sink context's panning rule is Headphones - which is what the
+// game asks for by default (/audio/misc/NoSpatialAudio = false -> AkOutputSettings.ePanningRule = Headphones). A real
+// Mac with stereo output takes the same path: Wwise then renders a 36-channel 5th-order ambisonic main mix (config
+// 0x224) plus a stereo passthrough and up to ~130 mono object voices for Apple's AVAudioEnvironmentNode, and our
+// AAudio mixer folds all of that to stereo, using only ACN 0 and 1 of the 36 channels. No AVAudio answer keeps the
+// gate closed (the sink never checks the node class, and the only other exit is an ObjC exception from
+// connect:to:format:), so the stereo path patches the gate's one conditional branch (vm 0x100499010, b.ne -> nop,
+// 20 instruction words checked first). The sink then takes its non-spatial path, which reads the output node's
+// stereo layout, exactly like the first engine the game starts before its settings are applied.
+//
+// false (the default) = stereo: the gate is patched, Wwise renders a 2-channel main mix.
+// true = the legacy spatial output (36-channel ambisonic bed + object voices), the binary left as it is.
+// Call it once at start, before the game runs (launcher -> JNI, like the other A/B setters); it only stores the
+// value and logs one line (to logcat when the log file is not open yet). apply_output_mode logs the mode again.
+void set_legacy_spatial_output(bool legacy);
+bool legacy_spatial_output();
+
+// Applies the mode chosen above to the loaded game executable: in stereo mode, verifies the 20 words around vm
+// 0x100499010 and writes the nop (a window that already holds the nop is reported as applied); in legacy mode it
+// only logs. Any mismatch is logged with the words found and the binary is left as it is (= the legacy behaviour).
+// Call it once, after the main image is mapped and before its entry point runs (next to apply_cp2077_patches).
+void apply_output_mode(const loader::LoadedImage& main_img);
 
 // CoreAudio AudioChannelLayout decoded into per-channel labels (kAudioChannelLabel_* values, in buffer order).
 // `known` is false when the tag / labels could not be decoded (logged once per tag by the decoder).

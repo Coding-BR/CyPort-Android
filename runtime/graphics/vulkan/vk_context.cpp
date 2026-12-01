@@ -15,12 +15,43 @@
 #include <string>
 #include <unordered_set>
 
+#include "../../core/device_info.hpp"
 #include "../../core/logger.hpp"
+#include "gpu_allocator.hpp"
 
 namespace cyport::gfx::vk {
 namespace {
 constexpr const char* kTag = "CYP_VK";
+
+// GpuAllocator's reserve thread: its vkAllocateMemory / vkFreeMemory are background work (VkContext::note_alloc_call).
+thread_local bool t_background_alloc = false;
+
+// Bytes a sub-allocated resource holds in its block (GpuAllocator rounds every range up to its granule).
+VkDeviceSize pooled_bytes(VkDeviceSize req_size) {
+    return (std::max<VkDeviceSize>(1, req_size) + GpuAllocator::kGranule - 1) & ~(GpuAllocator::kGranule - 1);
 }
+
+// Names of the results the swapchain and memory paths log (the number is logged next to it).
+const char* result_name(VkResult r) {
+    switch (r) {
+        case VK_SUCCESS: return "VK_SUCCESS";
+        case VK_NOT_READY: return "VK_NOT_READY";
+        case VK_TIMEOUT: return "VK_TIMEOUT";
+        case VK_SUBOPTIMAL_KHR: return "VK_SUBOPTIMAL_KHR";
+        case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY";
+        case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+        case VK_ERROR_INITIALIZATION_FAILED: return "VK_ERROR_INITIALIZATION_FAILED";
+        case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST";
+        case VK_ERROR_MEMORY_MAP_FAILED: return "VK_ERROR_MEMORY_MAP_FAILED";
+        case VK_ERROR_SURFACE_LOST_KHR: return "VK_ERROR_SURFACE_LOST_KHR";
+        case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: return "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR";
+        case VK_ERROR_OUT_OF_DATE_KHR: return "VK_ERROR_OUT_OF_DATE_KHR";
+        default: return "other";
+    }
+}
+}  // namespace
+
+VkContext::VkContext() = default;
 
 VkContext::~VkContext() {
     shutdown();
@@ -126,6 +157,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
              VK_VERSION_MAJOR(props.apiVersion),
              VK_VERSION_MINOR(props.apiVersion),
              VK_VERSION_PATCH(props.apiVersion));
+    device::set_gpu_identity(props.vendorID, props.deviceID, props.deviceName);
     {
         // Which memory a CPU-visible buffer gets (find_memory_type takes the first type that has the flags). Turnip
         // lists a write-combined type first and a cached, IO-coherent one second, the latter only when the kernel
@@ -305,6 +337,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     enable_feat2.features.depthBiasClamp = feat2.features.depthBiasClamp;  // MTL setDepthBias:slopeScale:clamp:
     enable_feat2.features.depthClamp = feat2.features.depthClamp;          // MTL setDepthClipMode:Clamp
     has_depth_bias_clamp_ = feat2.features.depthBiasClamp == VK_TRUE;
+    has_depth_clamp_ = feat2.features.depthClamp == VK_TRUE;
     enable_feat2.features.dualSrcBlend = feat2.features.dualSrcBlend;  // MTLBlendFactorSource1*, [[color(0), index(1)]]
     has_dual_src_blend_ = feat2.features.dualSrcBlend == VK_TRUE;
     CYP_LOGI(kTag, "Blend: dualSrcBlend=%u", feat2.features.dualSrcBlend);
@@ -351,7 +384,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // Out-of-bounds image reads/writes (e.g. a shader writing a full-size grid into a 1x1 fallback
     // descriptor) become well defined instead of faulting the GPU.
     en13.robustImageAccess = vk13.robustImageAccess;
-    // Fragment discard is translated to OpDemoteToHelperInvocation (air_to_spirv.cpp, demote_fn).
+    // Fragment discard is translated to OpDemoteToHelperInvocation (air_lower_builtins.cpp, demote_fn).
     en13.shaderDemoteToHelperInvocation = vk13.shaderDemoteToHelperInvocation;
     CYP_LOGI(kTag, "shaderDemoteToHelperInvocation=%u", vk13.shaderDemoteToHelperInvocation);
     if (!vk13.shaderDemoteToHelperInvocation) {
@@ -395,15 +428,11 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     VkPhysicalDeviceRayQueryFeaturesKHR en_rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     const bool rt_usable = rt_ext && as_feat.accelerationStructure && rq_feat.rayQuery && vk12.bufferDeviceAddress &&
                            feat2.features.shaderInt64;
-    // Turnip offers ray queries on Adreno 8xx, but whether they work depends on the build (tools/qgl_probe/
-    // turnip_rt_checks.py on an Adreno 825: v27.0.0-20261123-A8xx hangs for ~10 s in every structure build above
-    // 8192 leaves, DD-Turnip v0.9.1 builds them). The driver does not say which kind it is: the caller decides with
-    // the self-test (vk_rt_selftest.hpp) and passes on_turnip; without it Turnip stays excluded.
-    const bool turnip_excluded = driver_is_turnip_ && !ray_query_on_turnip_;
-    if (rt_usable && ray_query_requested_ && turnip_excluded) {
-        CYP_LOGW(kTag, "Ray query: requested, but not enabled on Mesa Turnip (no self-test verdict for this build)");
-    }
-    if (rt_usable && ray_query_requested_ && !turnip_excluded) {
+    // Every driver that offers ray queries gets them, Turnip included (0.1.199, user's decision; the game's own
+    // setting decides whether it traces). Known risk: Turnip v27.0.0-20261123-A8xx hangs for ~10 s in every structure
+    // build above 8192 leaves (tools/qgl_probe/turnip_rt_checks.py, docs/workarounds.md item 23). Up to 0.1.230 a
+    // driver self-test in its own process could keep such a build out; it was unused since 0.1.199 and is gone.
+    if (rt_usable && ray_query_requested_) {
         en_as.accelerationStructure = VK_TRUE;
         en_rq.rayQuery = VK_TRUE;
         en_as.pNext = &en_rq;
@@ -440,6 +469,10 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         CYP_LOGE(kTag, "vkCreateDevice failed");
         return false;
     }
+    // First thing after the device exists, before vkGetDeviceQueue and before any other thread can record: the
+    // device-level entry points switch from the loader's trampolines to this device's table (R11; vk_dispatch.hpp).
+    // One device per process (the game's), so the global pointers may belong to it.
+    load_vulkan_device_functions(device_);
     vkGetDeviceQueue(device_, graphics_qf_, 0, &graphics_queue_);
     if (has_display_timing_) {
         get_refresh_cycle_ = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
@@ -478,6 +511,14 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     vkCreatePipelineCache(device_, &pcci, nullptr, &pipeline_cache_);
 
+    if (suballoc_requested_) {
+        allocator_ = std::make_unique<GpuAllocator>(*this);
+        allocator_->start();
+    } else {
+        CYP_LOGI(kTag, "GPU allocator (M1): off - every buffer and image gets an allocation of its own (launcher A/B "
+                 "switch \"Old memory allocation\")");
+    }
+
     if (surface_ != VK_NULL_HANDLE) {
         if (!create_swapchain(window, width, height)) {
             return false;
@@ -488,17 +529,48 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
 
 bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint32_t height) {
     if (surface_ == VK_NULL_HANDLE || device_ == VK_NULL_HANDLE) return false;
-    destroy_swapchain();
+    // The swapchain this one replaces (recreate_swapchain: OUT_OF_DATE, a resize, a rotation) is named as oldSwapchain
+    // and destroyed only once the new one exists: Android refuses a second swapchain on a window that still has one
+    // unless it names it (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR), and hands the window's buffers over from the old one.
+    // vkCreateSwapchainKHR retires the old swapchain even when it fails, so every failure below drops it as well: the
+    // caller is left without a swapchain, as when the old one was destroyed first. Callers guarantee the device is
+    // idle (no GPU work on the old images). replace_surface destroys the old swapchain itself (another surface).
+    VkSwapchainKHR old_swapchain = swapchain_;
+    const bool replacing = old_swapchain != VK_NULL_HANDLE;
+    std::vector<VkImageView> old_views;
+    old_views.swap(swapchain_views_);
+    swapchain_images_.clear();
+    swapchain_ = VK_NULL_HANDLE;
+    auto drop_old = [&] {
+        for (VkImageView iv : old_views) {
+            if (iv != VK_NULL_HANDLE) vkDestroyImageView(device_, iv, nullptr);
+        }
+        old_views.clear();
+        if (old_swapchain != VK_NULL_HANDLE) vkDestroySwapchainKHR(device_, old_swapchain, nullptr);
+        old_swapchain = VK_NULL_HANDLE;
+        // Timings of the old swapchain's presents are gone with it: the next interval starts afresh.
+        dt_last_id_ = 0;
+        dt_last_actual_ns_ = 0;
+    };
 
     VkSurfaceCapabilitiesKHR caps{};
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device_, surface_, &caps);
+    const VkResult caps_res = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device_, surface_, &caps);
+    if (caps_res != VK_SUCCESS) {
+        CYP_LOGE(kTag, "create_swapchain: vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed: %s (%d)%s",
+                 result_name(caps_res), static_cast<int>(caps_res),
+                 caps_res == VK_ERROR_SURFACE_LOST_KHR ? ": the Android window behind the surface is gone" : "");
+        drop_old();
+        return false;
+    }
 
     uint32_t fmt_cnt = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device_, surface_, &fmt_cnt, nullptr);
     std::vector<VkSurfaceFormatKHR> fmts(fmt_cnt);
     vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device_, surface_, &fmt_cnt, fmts.data());
+    fmts.resize(fmt_cnt);
     if (fmts.empty()) {
         CYP_LOGE(kTag, "create_swapchain: surface reports no formats (surface lost?)");
+        drop_old();
         return false;
     }
     VkSurfaceFormatKHR chosen = fmts[0];
@@ -590,28 +662,52 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
                               : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
     swci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     swci.clipped = VK_TRUE;
+    swci.oldSwapchain = old_swapchain;
 
-    if (vkCreateSwapchainKHR(device_, &swci, nullptr, &swapchain_) != VK_SUCCESS) {
-        CYP_LOGE(kTag, "vkCreateSwapchainKHR failed");
+    const VkResult sc_res = vkCreateSwapchainKHR(device_, &swci, nullptr, &swapchain_);
+    drop_old();  // retired by the call whatever it returned; the new one (if any) owns the window now
+    if (sc_res != VK_SUCCESS) {
+        swapchain_ = VK_NULL_HANDLE;
+        CYP_LOGE(kTag, "vkCreateSwapchainKHR failed: %s (%d)%s", result_name(sc_res), static_cast<int>(sc_res),
+                 replacing ? ", the previous swapchain is gone too" : "");
         return false;
     }
     CYP_LOGI(kTag, "Swapchain: %ux%u VkFormat %d, %u images requested, compositeAlpha %s (supported 0x%x), "
-             "readable %d", extent.width, extent.height, static_cast<int>(chosen.format), img_cnt,
+             "readable %d%s", extent.width, extent.height, static_cast<int>(chosen.format), img_cnt,
              swci.compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ? "OPAQUE" : "INHERIT",
-             static_cast<unsigned>(caps.supportedCompositeAlpha), swapchain_readable_ ? 1 : 0);
+             static_cast<unsigned>(caps.supportedCompositeAlpha), swapchain_readable_ ? 1 : 0,
+             replacing ? ", replaces the previous swapchain (oldSwapchain)" : "");
 
+    // Any failure from here on leaves no swapchain (destroy_swapchain): a half-made one would hand out images
+    // without views.
     uint32_t sc_cnt = 0;
-    vkGetSwapchainImagesKHR(device_, swapchain_, &sc_cnt, nullptr);
-    swapchain_images_.resize(sc_cnt);
-    vkGetSwapchainImagesKHR(device_, swapchain_, &sc_cnt, swapchain_images_.data());
-    swapchain_views_.resize(sc_cnt);
+    VkResult img_res = vkGetSwapchainImagesKHR(device_, swapchain_, &sc_cnt, nullptr);
+    if (img_res == VK_SUCCESS) {
+        swapchain_images_.resize(sc_cnt);
+        img_res = vkGetSwapchainImagesKHR(device_, swapchain_, &sc_cnt, swapchain_images_.data());
+        swapchain_images_.resize(sc_cnt);
+    }
+    if (img_res != VK_SUCCESS || sc_cnt == 0) {
+        CYP_LOGE(kTag, "create_swapchain: vkGetSwapchainImagesKHR failed: %s (%d), %u images", result_name(img_res),
+                 static_cast<int>(img_res), sc_cnt);
+        destroy_swapchain();
+        return false;
+    }
+    swapchain_views_.assign(sc_cnt, VK_NULL_HANDLE);
     for (uint32_t i = 0; i < sc_cnt; ++i) {
         VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         ivci.image = swapchain_images_[i];
         ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
         ivci.format = swapchain_format_;
         ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCreateImageView(device_, &ivci, nullptr, &swapchain_views_[i]);
+        const VkResult view_res = vkCreateImageView(device_, &ivci, nullptr, &swapchain_views_[i]);
+        if (view_res != VK_SUCCESS) {
+            swapchain_views_[i] = VK_NULL_HANDLE;
+            CYP_LOGE(kTag, "create_swapchain: vkCreateImageView failed for swapchain image %u of %u: %s (%d)", i, sc_cnt,
+                     result_name(view_res), static_cast<int>(view_res));
+            destroy_swapchain();
+            return false;
+        }
     }
     CYP_LOGI(kTag, "Swapchain created: %ux%u, fmt=%d, images=%u, currentTransform=0x%x preTransform=0x%x, "
              "pre-rotation %s (images %ux%u)", extent.width, extent.height, static_cast<int>(swapchain_format_), sc_cnt,
@@ -645,6 +741,12 @@ void VkContext::shutdown() {
             vkDeviceWaitIdle(device_);
         }
         destroy_swapchain();
+        if (allocator_) {
+            // Its blocks go with the device; resources still bound to them are not destroyed after this (device_ is
+            // null for destroy_buffer / destroy_image).
+            allocator_->shutdown();
+            allocator_.reset();
+        }
         if (pipeline_cache_ != VK_NULL_HANDLE) {
             vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
             pipeline_cache_ = VK_NULL_HANDLE;
@@ -674,7 +776,18 @@ bool VkContext::acquire_next_image(uint32_t& out_image_idx, VkSemaphore signal_s
     }
     // SUBOPTIMAL still returns a usable image (and signals the semaphore). With a finite timeout VK_TIMEOUT /
     // VK_NOT_READY mean "no image yet": nothing was acquired and the semaphore is untouched.
-    const VkResult r = vkAcquireNextImageKHR(device_, swapchain_, timeout_ns, signal_sem, VK_NULL_HANDLE, &out_image_idx);
+    // "Forever" (UINT64_MAX, the default) is waited for in slices of kAcquireForeverSliceNs: Vulkan does not allow
+    // UINT64_MAX on a surface that cannot guarantee forward progress, and a swapchain that stops handing out images is
+    // then logged (note_acquire_result) instead of hanging without a word. The caller still sees one call that returns
+    // with an image or an error, never VK_TIMEOUT. (The Metal runtime's callers pass short timeouts and retry.)
+    const bool forever = timeout_ns == UINT64_MAX;
+    VkResult r = VK_TIMEOUT;
+    for (;;) {
+        r = vkAcquireNextImageKHR(device_, swapchain_, forever ? kAcquireForeverSliceNs : timeout_ns, signal_sem,
+                                  VK_NULL_HANDLE, &out_image_idx);
+        note_acquire_result(r);
+        if (!forever || r != VK_TIMEOUT) break;
+    }
     if (out_result) *out_result = r;
     if (r == VK_SUBOPTIMAL_KHR && prerotate_) {
         // With pre-rotation the swapchain matches the display, so SUBOPTIMAL means the orientation changed (phone
@@ -761,8 +874,58 @@ bool VkContext::present(uint32_t image_idx, VkSemaphore wait_sem, VkResult* out_
     }
     const VkResult r = vkQueuePresentKHR(graphics_queue_, &pi);  // caller holds queue_mtx_
     if (out_result) *out_result = r;
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) log_swapchain_error("present", r);
     if (has_display_timing_ && (ptime.presentID % 8) == 0) collect_display_timing_locked(call_ns);
     return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+}
+
+// Acquire results, for the log: a run of VK_TIMEOUT / VK_NOT_READY with no image in between (the callers retry
+// short timeouts back to back while they wait) is reported once it lasts kAcquireStallLogNs, then at every doubling,
+// and its end once it had been reported. A pause of more than kAcquireStallGapNs between two attempts (nobody was
+// waiting) starts a new run. The fields are atomics: acquires come from the presenting and the pacer thread.
+void VkContext::note_acquire_result(VkResult r) {
+    const int64_t now = steady_ns();
+    const int64_t last = acquire_last_try_ns_.exchange(now, std::memory_order_relaxed);
+    if (r == VK_TIMEOUT || r == VK_NOT_READY) {
+        int64_t since = acquire_wait_since_ns_.load(std::memory_order_relaxed);
+        if (since == 0 || now - last > kAcquireStallGapNs) {
+            acquire_wait_since_ns_.store(now, std::memory_order_relaxed);
+            acquire_wait_next_log_ns_.store(kAcquireStallLogNs, std::memory_order_relaxed);
+            return;
+        }
+        const int64_t waited = now - since;
+        const int64_t next = acquire_wait_next_log_ns_.load(std::memory_order_relaxed);
+        if (waited >= next) {
+            acquire_wait_next_log_ns_.store(next * 2, std::memory_order_relaxed);
+            CYP_LOGW(kTag, "Swapchain: no image acquired for %.1f s (every attempt %s): still trying",
+                     static_cast<double>(waited) / 1e9, result_name(r));
+        }
+        return;
+    }
+    const int64_t since = acquire_wait_since_ns_.exchange(0, std::memory_order_relaxed);
+    if (since != 0 && acquire_wait_next_log_ns_.load(std::memory_order_relaxed) > kAcquireStallLogNs) {
+        CYP_LOGI(kTag, "Swapchain: the wait for an image ended after %.1f s: %s (%d)",
+                 static_cast<double>(now - since) / 1e9, result_name(r), static_cast<int>(r));
+    }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) log_swapchain_error("acquire", r);
+}
+
+// VK_ERROR_OUT_OF_DATE_KHR / VK_ERROR_SURFACE_LOST_KHR from an acquire or a present: what it means, the first three
+// times of each and then at every power of two (the callers meet it every frame until they rebuild or the surface
+// is replaced).
+void VkContext::log_swapchain_error(const char* op, VkResult r) {
+    const bool out_of_date = r == VK_ERROR_OUT_OF_DATE_KHR;
+    std::atomic<uint64_t>& count = out_of_date ? swapchain_out_of_date_ : swapchain_surface_lost_;
+    const uint64_t n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n > 3 && (n & (n - 1)) != 0) return;
+    if (out_of_date) {
+        CYP_LOGW(kTag, "Swapchain %s: VK_ERROR_OUT_OF_DATE_KHR (x%llu): the surface no longer matches the swapchain "
+                 "(size or orientation); it must be rebuilt (recreate_swapchain)", op, static_cast<unsigned long long>(n));
+    } else {
+        CYP_LOGW(kTag, "Swapchain %s: VK_ERROR_SURFACE_LOST_KHR (x%llu): the Android window behind the surface is gone; "
+                 "nothing can be presented until a new window replaces it (replace_surface)", op,
+                 static_cast<unsigned long long>(n));
+    }
 }
 
 int64_t VkContext::steady_ns() {
@@ -775,9 +938,13 @@ void VkContext::note_alloc_call(AllocKind kind, uint64_t bytes, uint32_t mem_typ
                                 bool is_free) {
     const uint64_t d = t1 > t0 ? static_cast<uint64_t>(t1 - t0) : 0;
     const int k = kind < kAllocKinds ? kind : kAllocBlock;
-    alloc_busy_ns_.fetch_add(d, std::memory_order_relaxed);
+    if (!t_background_alloc) alloc_busy_ns_.fetch_add(d, std::memory_order_relaxed);
     std::lock_guard lk(alloc_stats_mtx_);
     AllocWindow& w = alloc_win_;
+    if (t_background_alloc) {
+        ++w.bg_n;
+        w.bg_ns += d;
+    }
     if (is_free) {
         ++w.free_n[k];
         w.free_ns[k] += d;
@@ -1042,6 +1209,9 @@ bool VkContext::create_buffer(
         return false;
     }
 
+    out_buf.suballoc = 0;
+    out_buf.lazily_mapped = false;
+    out_buf.host_mappable = (memory_type_flags(mem_type) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
     if (placer && placer->place) {
         MemoryPlaceRequest pr;
         pr.handle = reinterpret_cast<uint64_t>(out_buf.buffer);
@@ -1069,6 +1239,33 @@ bool VkContext::create_buffer(
         }
     }
 
+    // A buffer that is not bound, or asked for host-visible memory and has no mapping, is no buffer: many callers
+    // write through `mapped` without checking it.
+    const bool host_visible = (mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    if (allocator_) {
+        GpuAllocator::Allocation a;
+        if (allocator_->allocate(GpuAllocator::kLinear, mem_type, host_visible, req, a)) {
+            if ((!host_visible || a.mapped) &&
+                vkBindBufferMemory(device_, out_buf.buffer, a.memory, a.offset) == VK_SUCCESS) {
+                out_buf.memory = VK_NULL_HANDLE;  // the allocator's block
+                out_buf.suballoc = a.handle;
+                out_buf.size = size;
+                out_buf.alloc_bytes = req.size;
+                out_buf.mapped = a.mapped;
+                mem_buffers_.fetch_add(req.size, std::memory_order_relaxed);
+                if (a.mapped) mem_buffers_mapped_.fetch_add(req.size, std::memory_order_relaxed);
+                mem_pool_used_.fetch_add(a.size, std::memory_order_relaxed);
+                if (has_bda_) {
+                    VkBufferDeviceAddressInfo bda_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+                    bda_info.buffer = out_buf.buffer;
+                    out_buf.device_address = vkGetBufferDeviceAddress(device_, &bda_info);
+                }
+                return true;
+            }
+            allocator_->release(a.handle);  // not bound: a dedicated allocation below
+        }
+    }
+
     VkMemoryAllocateFlagsInfo flags_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -1081,15 +1278,27 @@ bool VkContext::create_buffer(
         out_buf.buffer = VK_NULL_HANDLE;
         return false;
     }
-    vkBindBufferMemory(device_, out_buf.buffer, out_buf.memory, 0);
+    const VkResult bind_res = vkBindBufferMemory(device_, out_buf.buffer, out_buf.memory, 0);
+    void* mapped = nullptr;
+    const VkResult map_res = bind_res == VK_SUCCESS && host_visible
+                                 ? vkMapMemory(device_, out_buf.memory, 0, size, 0, &mapped)
+                                 : VK_SUCCESS;
+    if (bind_res != VK_SUCCESS || map_res != VK_SUCCESS || (host_visible && !mapped)) {
+        const VkResult bad = bind_res != VK_SUCCESS ? bind_res : map_res;
+        CYP_LOGE(kTag, "create_buffer: %s failed: %s (%d), %llu bytes, memory type %u, usage 0x%x",
+                 bind_res != VK_SUCCESS ? "vkBindBufferMemory" : "vkMapMemory", result_name(bad), static_cast<int>(bad),
+                 static_cast<unsigned long long>(req.size), mem_type, static_cast<unsigned>(bci.usage));
+        vkDestroyBuffer(device_, out_buf.buffer, nullptr);
+        free_memory(out_buf.memory, req.size, kAllocBuffer);
+        out_buf.buffer = VK_NULL_HANDLE;
+        out_buf.memory = VK_NULL_HANDLE;
+        return false;
+    }
     out_buf.size = size;
     out_buf.alloc_bytes = req.size;
+    out_buf.mapped = mapped;
     mem_buffers_.fetch_add(req.size, std::memory_order_relaxed);
-    if (mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) mem_buffers_mapped_.fetch_add(req.size, std::memory_order_relaxed);
-
-    if (mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
-        vkMapMemory(device_, out_buf.memory, 0, size, 0, &out_buf.mapped);
-    }
+    if (host_visible) mem_buffers_mapped_.fetch_add(req.size, std::memory_order_relaxed);
     if (has_bda_) {
         VkBufferDeviceAddressInfo bda_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         bda_info.buffer = out_buf.buffer;
@@ -1100,25 +1309,96 @@ bool VkContext::create_buffer(
 
 void VkContext::destroy_buffer(VkAllocatedBuffer& buf) {
     if (device_ == VK_NULL_HANDLE) return;
-    const VkDeviceSize freed_bytes = buf.memory != VK_NULL_HANDLE ? buf.alloc_bytes : 0;
-    if (buf.memory != VK_NULL_HANDLE && buf.alloc_bytes != 0) {
-        mem_buffers_.fetch_sub(buf.alloc_bytes, std::memory_order_relaxed);
-        if (buf.mapped) mem_buffers_mapped_.fetch_sub(buf.alloc_bytes, std::memory_order_relaxed);
-        buf.alloc_bytes = 0;
+    const bool own_memory = buf.memory != VK_NULL_HANDLE;
+    const VkDeviceSize bytes = buf.alloc_bytes;
+    if ((own_memory || buf.suballoc != 0) && bytes != 0) {
+        mem_buffers_.fetch_sub(bytes, std::memory_order_relaxed);
+        if (buf.mapped && !buf.lazily_mapped) mem_buffers_mapped_.fetch_sub(bytes, std::memory_order_relaxed);
     }
     if (buf.mapped) {
-        // A placed buffer (memory == null) points into its placer's block mapping: nothing of its own to unmap.
-        if (buf.memory != VK_NULL_HANDLE) vkUnmapMemory(device_, buf.memory);
+        // A placed or sub-allocated buffer (memory == null) points into its block's mapping: nothing of its own to
+        // unmap.
+        if (own_memory) vkUnmapMemory(device_, buf.memory);
         buf.mapped = nullptr;
     }
     if (buf.buffer != VK_NULL_HANDLE) {
         vkDestroyBuffer(device_, buf.buffer, nullptr);
         buf.buffer = VK_NULL_HANDLE;
     }
-    if (buf.memory != VK_NULL_HANDLE) {
-        free_memory(buf.memory, freed_bytes, kAllocBuffer);
+    if (buf.suballoc != 0) {
+        if (allocator_) allocator_->release(buf.suballoc);
+        mem_pool_used_.fetch_sub(pooled_bytes(bytes), std::memory_order_relaxed);
+        buf.suballoc = 0;
+    }
+    if (own_memory) {
+        // On the allocator's thread when it runs: vkFreeMemory of a large allocation takes milliseconds.
+        if (allocator_) {
+            allocator_->queue_free(buf.memory, bytes, kAllocBuffer);
+        } else {
+            free_memory(buf.memory, bytes, kAllocBuffer);
+        }
         buf.memory = VK_NULL_HANDLE;
     }
+    buf.alloc_bytes = 0;
+    buf.lazily_mapped = false;
+}
+
+bool VkContext::allocate_pool_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out) {
+    out = VK_NULL_HANDLE;
+    if (device_ == VK_NULL_HANDLE || size == 0 || mem_type >= mem_props_.memoryTypeCount) return false;
+    VkMemoryAllocateFlagsInfo flags_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = size;
+    mai.memoryTypeIndex = mem_type;
+    if (has_bda_) mai.pNext = &flags_info;
+    if (alloc_memory(mai, out, kAllocPool) != VK_SUCCESS) {
+        out = VK_NULL_HANDLE;
+        return false;
+    }
+    mem_pool_blocks_.fetch_add(size, std::memory_order_relaxed);
+    return true;
+}
+
+void VkContext::free_pool_block(VkDeviceMemory mem, VkDeviceSize size, bool /*mapped: unmapped by the caller*/) {
+    if (device_ == VK_NULL_HANDLE || mem == VK_NULL_HANDLE) return;
+    free_memory(mem, size, kAllocPool);
+    mem_pool_blocks_.fetch_sub(std::min<uint64_t>(size, mem_pool_blocks_.load(std::memory_order_relaxed)),
+                               std::memory_order_relaxed);
+}
+
+void VkContext::free_device_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint8_t kind) {
+    if (device_ == VK_NULL_HANDLE || mem == VK_NULL_HANDLE) return;
+    free_memory(mem, bytes, static_cast<AllocKind>(kind < kAllocKinds ? kind : kAllocBlock));
+}
+
+void VkContext::mark_background_alloc_thread() { t_background_alloc = true; }
+
+bool VkContext::suballoc_range(uint64_t handle, VkBuffer& whole, VkDeviceSize& offset, VkDeviceSize& size) const {
+    whole = VK_NULL_HANDLE;
+    offset = size = 0;
+    return allocator_ && handle != 0 && allocator_->range(handle, whole, offset, size);
+}
+
+void* VkContext::map_lazily(VkAllocatedBuffer& buf) {
+    void* p = __atomic_load_n(&buf.mapped, __ATOMIC_ACQUIRE);
+    if (p || !buf.host_mappable || device_ == VK_NULL_HANDLE) return p;
+    std::lock_guard lk(lazy_map_mtx_);
+    p = __atomic_load_n(&buf.mapped, __ATOMIC_ACQUIRE);
+    if (p) return p;
+    if (buf.suballoc != 0) {
+        if (allocator_) p = allocator_->map(buf.suballoc);
+    } else if (buf.memory != VK_NULL_HANDLE) {
+        if (vkMapMemory(device_, buf.memory, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) p = nullptr;
+    }
+    if (!p) return nullptr;
+    buf.lazily_mapped = true;
+    __atomic_store_n(&buf.mapped, p, __ATOMIC_RELEASE);
+    return p;
+}
+
+void VkContext::trim_memory() {
+    if (allocator_) allocator_->trim();
 }
 
 bool VkContext::allocate_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out) {
@@ -1363,13 +1643,22 @@ bool VkContext::create_image(
     ici.usage = usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     // MUTABLE_FORMAT images list the formats their views use (sRGB <-> UNORM twin): a bounded format
-    // list lets the driver keep framebuffer compression (UBWC on Adreno) instead of disabling it.
+    // list lets the driver keep framebuffer compression (UBWC on Adreno) instead of disabling it. The pairs are those
+    // of srgb_to_unorm / srgb_twin in metal_runtime.cpp.
     VkFormat view_formats[2] = {format, format};
     switch (format) {
         case VK_FORMAT_R8G8B8A8_SRGB: view_formats[1] = VK_FORMAT_R8G8B8A8_UNORM; break;
         case VK_FORMAT_R8G8B8A8_UNORM: view_formats[1] = VK_FORMAT_R8G8B8A8_SRGB; break;
         case VK_FORMAT_B8G8R8A8_SRGB: view_formats[1] = VK_FORMAT_B8G8R8A8_UNORM; break;
         case VK_FORMAT_B8G8R8A8_UNORM: view_formats[1] = VK_FORMAT_B8G8R8A8_SRGB; break;
+        case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: view_formats[1] = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;
+        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC1_RGBA_SRGB_BLOCK; break;
+        case VK_FORMAT_BC2_SRGB_BLOCK: view_formats[1] = VK_FORMAT_BC2_UNORM_BLOCK; break;
+        case VK_FORMAT_BC2_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC2_SRGB_BLOCK; break;
+        case VK_FORMAT_BC3_SRGB_BLOCK: view_formats[1] = VK_FORMAT_BC3_UNORM_BLOCK; break;
+        case VK_FORMAT_BC3_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC3_SRGB_BLOCK; break;
+        case VK_FORMAT_BC7_SRGB_BLOCK: view_formats[1] = VK_FORMAT_BC7_UNORM_BLOCK; break;
+        case VK_FORMAT_BC7_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC7_SRGB_BLOCK; break;
         default: break;
     }
     VkImageFormatListCreateInfo fmt_list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
@@ -1400,22 +1689,27 @@ bool VkContext::create_image(
     uint32_t mem_type = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mem_type == UINT32_MAX) mem_type = find_memory_type(req.memoryTypeBits, 0);
 
-    bool placed = false;
+    out_img.suballoc = 0;
+    bool prefers_dedicated = false, requires_dedicated = false;
+    if (((placer && placer->place) || allocator_) && mem_type != UINT32_MAX && vkGetImageMemoryRequirements2) {
+        VkMemoryDedicatedRequirements dr{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+        VkMemoryRequirements2 r2{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+        r2.pNext = &dr;
+        VkImageMemoryRequirementsInfo2 ri{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
+        ri.image = out_img.image;
+        vkGetImageMemoryRequirements2(device_, &ri, &r2);
+        prefers_dedicated = dr.prefersDedicatedAllocation == VK_TRUE;
+        requires_dedicated = dr.requiresDedicatedAllocation == VK_TRUE;
+    }
+
+    bool placed = false;  // in the placer's memory (a MTLHeap's block)
     if (placer && placer->place && mem_type != UINT32_MAX) {
         MemoryPlaceRequest pr;
         pr.handle = reinterpret_cast<uint64_t>(out_img.image);
         pr.req = req;
         pr.mem_type = mem_type;
-        if (vkGetImageMemoryRequirements2) {
-            VkMemoryDedicatedRequirements dr{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
-            VkMemoryRequirements2 r2{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
-            r2.pNext = &dr;
-            VkImageMemoryRequirementsInfo2 ri{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
-            ri.image = out_img.image;
-            vkGetImageMemoryRequirements2(device_, &ri, &r2);
-            pr.prefers_dedicated = dr.prefersDedicatedAllocation == VK_TRUE;
-            pr.requires_dedicated = dr.requiresDedicatedAllocation == VK_TRUE;
-        }
+        pr.prefers_dedicated = prefers_dedicated;
+        pr.requires_dedicated = requires_dedicated;
         MemoryPlacement pl;
         if (placer->place(placer->ctx, pr, pl)) {
             if (vkBindImageMemory(device_, out_img.image, pl.memory, pl.offset) == VK_SUCCESS) {
@@ -1427,7 +1721,28 @@ bool VkContext::create_image(
             }
         }
     }
-    if (!placed) {
+    // Phase 3 M1/M3: a range of the allocator's image blocks. Lazily allocated memory (transient attachments) and
+    // images the driver wants alone keep a dedicated allocation.
+    if (!placed && allocator_ && mem_type != UINT32_MAX &&
+        (memory_type_flags(mem_type) & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) == 0) {
+        if (prefers_dedicated || requires_dedicated) {
+            img_dedicated_pref_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            GpuAllocator::Allocation a;
+            if (allocator_->allocate(GpuAllocator::kOptimal, mem_type, false, req, a)) {
+                if (vkBindImageMemory(device_, out_img.image, a.memory, a.offset) == VK_SUCCESS) {
+                    out_img.memory = VK_NULL_HANDLE;  // the allocator's block
+                    out_img.suballoc = a.handle;
+                    out_img.alloc_bytes = req.size;
+                    mem_images_.fetch_add(req.size, std::memory_order_relaxed);
+                    mem_pool_used_.fetch_add(pooled_bytes(req.size), std::memory_order_relaxed);
+                } else {
+                    allocator_->release(a.handle);
+                }
+            }
+        }
+    }
+    if (!placed && out_img.suballoc == 0) {
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = mem_type;
@@ -1477,13 +1792,27 @@ void VkContext::destroy_image(VkAllocatedImage& img) {
         vkDestroyImage(device_, img.image, nullptr);
         img.image = VK_NULL_HANDLE;
     }
+    if (img.suballoc != 0) {
+        if (allocator_) allocator_->release(img.suballoc);
+        if (img.alloc_bytes != 0) {
+            mem_images_.fetch_sub(img.alloc_bytes, std::memory_order_relaxed);
+            mem_pool_used_.fetch_sub(pooled_bytes(img.alloc_bytes), std::memory_order_relaxed);
+            img.alloc_bytes = 0;
+        }
+        img.suballoc = 0;
+    }
     if (img.memory != VK_NULL_HANDLE) {
         const VkDeviceSize freed_bytes = img.alloc_bytes;
         if (img.alloc_bytes != 0) {
             mem_images_.fetch_sub(img.alloc_bytes, std::memory_order_relaxed);
             img.alloc_bytes = 0;
         }
-        free_memory(img.memory, freed_bytes, kAllocImage);
+        // On the allocator's thread when it runs: vkFreeMemory of a large image takes milliseconds.
+        if (allocator_) {
+            allocator_->queue_free(img.memory, freed_bytes, kAllocImage);
+        } else {
+            free_memory(img.memory, freed_bytes, kAllocImage);
+        }
         img.memory = VK_NULL_HANDLE;
     }
 }

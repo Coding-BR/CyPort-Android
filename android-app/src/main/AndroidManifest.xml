@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.cyport.android"
-    android:versionCode="214"
-    android:versionName="0.1.214-bringup">
+    android:versionCode="235"
+    android:versionName="0.1.235-bringup">
 
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
@@ -49,12 +49,6 @@
             android:exported="false"
             android:process=":game"
             android:foregroundServiceType="mediaPlayback" />
-
-        <!-- Ray tracing self-test of the Vulkan driver in its own process (a driver crash or hang costs only it). -->
-        <service
-            android:name=".RtSelftestService"
-            android:exported="false"
-            android:process=":rtselftest" />
 
         <!-- authorities = "<package>.logs" (LogFileProvider.authority): tools/build_apk.py rewrites it for the variant
              built under another package name. -->

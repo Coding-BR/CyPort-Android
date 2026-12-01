@@ -1,8 +1,10 @@
 #include "trampoline_pool.hpp"
 
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstring>
 #include <mutex>
 #include <unordered_set>
@@ -24,8 +26,9 @@ struct StubEntry {
 std::mutex g_stub_mtx;
 std::vector<StubEntry> g_entries;
 std::unordered_set<uint32_t> g_logged_calls;
-std::vector<void*> g_pages;
-uint8_t* g_cur_page = nullptr;
+std::vector<void*> g_pages;          // every page, for the destructor
+std::vector<void*> g_unsealed;       // pages with stubs written but not yet executable (RW)
+uint8_t* g_cur_page = nullptr;       // the open page new stubs go into (one of g_unsealed), or nullptr
 size_t g_cur_used = 0;
 size_t g_page_size = 0;
 
@@ -44,11 +47,14 @@ extern "C" void cyp_on_unresolved_call(uint32_t id, uintptr_t lr, uint64_t x0, u
         first_hit = g_logged_calls.insert(id).second;
     }
     if (first_hit) {
-        CYP_LOGW(kTag, "CALL UNRESOLVED [%s] %s (LR=0x%llx, x0=0x%llx, x1=0x%llx)",
+        char thread_name[17] = {};
+        ::prctl(PR_GET_NAME, thread_name, 0, 0, 0);
+        CYP_LOGW(kTag, "CALL UNRESOLVED [%s] %s (LR=0x%llx, x0=0x%llx, x1=0x%llx) on thread %d '%s'",
                  lib.c_str(), sym.c_str(),
                  static_cast<unsigned long long>(lr),
                  static_cast<unsigned long long>(x0),
-                 static_cast<unsigned long long>(x1));
+                 static_cast<unsigned long long>(x1),
+                 static_cast<int>(::gettid()), thread_name);
     }
 }
 
@@ -87,6 +93,7 @@ TrampolinePool::~TrampolinePool() {
         if (p && g_page_size > 0) munmap(p, g_page_size);
     }
     g_pages.clear();
+    g_unsealed.clear();
     g_cur_page = nullptr;
     g_cur_used = 0;
 }
@@ -95,10 +102,18 @@ void* TrampolinePool::allocate_stub(const std::string& lib_name, const std::stri
     std::lock_guard lock(g_stub_mtx);
     if (g_page_size == 0) g_page_size = static_cast<size_t>(getpagesize());
 
+    // The current page used to be flipped to RW for every new stub and back to RX, also while the game ran (dlopen):
+    // a thread calling an earlier stub on that page in between faulted. A sealed page is never written again; new
+    // stubs go to an open (RW, not yet executable) page.
     if (!g_cur_page || g_cur_used + kStubBytes > g_page_size) {
         void* p = mmap(nullptr, g_page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) return nullptr;
+        if (p == MAP_FAILED) {
+            CYP_LOGE(kTag, "mmap of a stub page failed (errno %d): [%s] %s is bound to nullptr", errno,
+                     lib_name.c_str(), sym_name.c_str());
+            return nullptr;
+        }
         g_pages.push_back(p);
+        g_unsealed.push_back(p);
         g_cur_page = static_cast<uint8_t*>(p);
         g_cur_used = 0;
     }
@@ -108,9 +123,6 @@ void* TrampolinePool::allocate_stub(const std::string& lib_name, const std::stri
 
     uint8_t* slot = g_cur_page + g_cur_used;
     g_cur_used += kStubBytes;
-
-    // Temporarily RW to emit stub, then RX
-    mprotect(g_cur_page, g_page_size, PROT_READ | PROT_WRITE);
 
     // ARM64 stub:
     // +0: movz w16, #(id & 0xFFFF)          -> 0x52800010 | ((id & 0xFFFF) << 5)
@@ -129,10 +141,22 @@ void* TrampolinePool::allocate_stub(const std::string& lib_name, const std::stri
     std::memcpy(slot + 8, &insn2, 4);
     std::memcpy(slot + 12, &insn3, 4);
     std::memcpy(slot + 16, &target, 8);
-
-    mprotect(g_cur_page, g_page_size, PROT_READ | PROT_EXEC);
-    __builtin___clear_cache(reinterpret_cast<char*>(slot), reinterpret_cast<char*>(slot + kStubBytes));
     return slot;
+}
+
+void TrampolinePool::seal() {
+    std::lock_guard lock(g_stub_mtx);
+    for (void* p : g_unsealed) {
+        if (mprotect(p, g_page_size, PROT_READ | PROT_EXEC) != 0) {
+            // The stubs on this page cannot run; calling one faults with the stub page as PC.
+            CYP_LOGE(kTag, "mprotect(%p, RX) of a stub page failed (errno %d)", p, errno);
+            continue;
+        }
+        __builtin___clear_cache(static_cast<char*>(p), static_cast<char*>(p) + g_page_size);
+    }
+    g_unsealed.clear();
+    g_cur_page = nullptr;  // the next stub opens a fresh page
+    g_cur_used = 0;
 }
 
 size_t TrampolinePool::stub_count() const {

@@ -11,7 +11,10 @@
 #error "vk_dispatch.hpp must be included after <vulkan/vulkan.h> with VK_NO_PROTOTYPES (use vk_context.hpp)"
 #endif
 
-#define CYP_VK_FUNCTIONS(X)                       \
+// Entry points dispatched on the loader, a VkInstance or a VkPhysicalDevice, plus the vkGetDeviceProcAddr resolver
+// itself: they keep the loader's address (dlsym, else vkGetInstanceProcAddr) for the whole run. vkGetDeviceProcAddr
+// must not be asked for them: it returns NULL (and Android's loader logs every such call as an error).
+#define CYP_VK_INSTANCE_FUNCTIONS(X)              \
     X(vkGetInstanceProcAddr)                      \
     X(vkCreateInstance)                           \
     X(vkDestroyInstance)                          \
@@ -30,8 +33,16 @@
     X(vkCreateAndroidSurfaceKHR)                  \
     X(vkDestroySurfaceKHR)                        \
     X(vkCreateDevice)                             \
+    X(vkGetDeviceProcAddr)
+
+// Entry points dispatched on a VkDevice, VkQueue or VkCommandBuffer (first parameter); a new name belongs here only
+// then. The loader's exported vkCmdDraw & co. are trampolines: Android's libvulkan reads the dispatch table out of the
+// handle and jumps again, on each of the ~27 000 vkCmd* calls of a frame (docs/runtime-audit.md, R11). After
+// vkCreateDevice, load_vulkan_device_functions() replaces them with what vkGetDeviceProcAddr returns: the driver's own
+// functions, or the loader's where the loader must act itself (vkGetDeviceQueue, vkAllocateCommandBuffers,
+// vkDestroyDevice and the swapchain functions, which Android's loader implements).
+#define CYP_VK_DEVICE_FUNCTIONS(X)                \
     X(vkDestroyDevice)                            \
-    X(vkGetDeviceProcAddr)                        \
     X(vkGetDeviceQueue)                           \
     X(vkDeviceWaitIdle)                           \
     X(vkQueueSubmit)                              \
@@ -58,6 +69,7 @@
     X(vkCreateImageView)                          \
     X(vkDestroyImageView)                         \
     X(vkCreateSampler)                            \
+    X(vkDestroySampler)                           \
     X(vkCreateShaderModule)                       \
     X(vkDestroyShaderModule)                      \
     X(vkCreatePipelineCache)                      \
@@ -134,6 +146,8 @@
     X(vkCmdWaitEvents)                            \
     X(vkCmdWriteTimestamp)
 
+#define CYP_VK_FUNCTIONS(X) CYP_VK_INSTANCE_FUNCTIONS(X) CYP_VK_DEVICE_FUNCTIONS(X)
+
 // Ray tracing (VK_KHR_acceleration_structure; ray queries themselves are shader instructions). Not part of the
 // table above: a driver without the extension has none of them, and that is not an error. They are resolved by
 // load_vulkan_ray_tracing_functions() on a device created with the extension, and stay null otherwise.
@@ -166,11 +180,23 @@ bool load_vulkan_global_functions(void* loader, const char* label);
 // logs each one that stays unresolved (calling it would crash, so the name must be visible).
 void load_vulkan_instance_functions(VkInstance instance);
 
+// How load_vulkan_device_functions() fills CYP_VK_DEVICE_FUNCTIONS (docs/runtime-audit.md, R11). true (the default):
+// the device's own table from vkGetDeviceProcAddr, direct calls into the driver. false: the loader's trampolines, as
+// before (an A/B switch). Read once, right after vkCreateDevice: call it before VkContext::init.
+void set_device_dispatch(bool device_table);
+
+// Right after vkCreateDevice, before anything records or submits (and before anyone copies or wraps these pointers,
+// e.g. the Metal runtime's call-accounting thunks): re-resolves CYP_VK_DEVICE_FUNCTIONS for `device` with
+// vkGetDeviceProcAddr, unless set_device_dispatch(false). A name it returns NULL for keeps its loader pointer (logged).
+// Logs one "Vulkan dispatch:" line with the mode and the counts. The pointers then belong to this one device.
+void load_vulkan_device_functions(VkDevice device);
+
 // After vkCreateDevice with VK_KHR_acceleration_structure enabled: resolves CYP_VK_RT_FUNCTIONS through
 // vkGetDeviceProcAddr. false (every missing name logged) when the driver lacks one of them.
 bool load_vulkan_ray_tracing_functions(VkDevice device);
 
-// Clears the table (before switching to another loader).
+// Clears the table (before switching to another loader; the next load_vulkan_global_functions() brings back the
+// loader's addresses of the device-level entry points too).
 void reset_vulkan_functions();
 
 }  // namespace cyport::gfx::vk

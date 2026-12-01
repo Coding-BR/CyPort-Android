@@ -2,12 +2,15 @@
 """Build the host AIR->SPIR-V corpus checker (zig c++) and run it over a shader dump directory.
 
 Usage: python tests/test_shaders/run_air_corpus.py <dump_dir> [--filter SUBSTR] [--no-val] [--show N]
+                                                   [--out NAME] [--target-env ENV] [--jobs N]
 
-Prints translation failure reasons grouped by stage, then runs spirv-val (Vulkan 1.2 env) over every
-produced module and groups validation errors. Outputs go to work/air_corpus/.
+Prints translation failure reasons grouped by stage, then runs spirv-val (default Vulkan 1.3 env, the runtime's
+API version) over every produced module and groups validation errors. Outputs go to work/air_corpus/ (modules in
+work/air_corpus/<NAME>, default "spv"; results.tsv / val_errors.txt get a "_<NAME>" suffix for another NAME).
 """
 import argparse
 import collections
+import concurrent.futures
 import os
 import re
 import subprocess
@@ -16,12 +19,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / "work" / "air_corpus"
-SOURCES = [
-    ROOT / "tests" / "test_shaders" / "air_corpus_main.cpp",
-    ROOT / "runtime" / "graphics" / "metal" / "air_to_spirv.cpp",
-    ROOT / "runtime" / "graphics" / "metal" / "air_cfg_struct.cpp",
-    ROOT / "runtime" / "graphics" / "metal" / "metal_shaders.cpp",
-    ROOT / "runtime" / "graphics" / "metal" / "spirv_relaxed.cpp",  # metal_shaders.cpp calls it (P3 experiment)
+METAL = ROOT / "runtime" / "graphics" / "metal"
+# The translator: AIR module (decode, layout, constant hoisting, ray tracing link) and the lowering (air_lower*.cpp).
+TRANSLATOR = [METAL / f"{n}.cpp" for n in (
+    "air_decode", "air_layout", "air_const_hoist", "air_rt_link", "air_lower", "air_lower_interface",
+    "air_lower_memory", "air_lower_cfg", "air_lower_ops", "air_lower_textures", "air_lower_builtins",
+    "air_cfg_struct")]
+HEADERS = [METAL / n for n in ("air_module.hpp", "air_lower.hpp", "air_cfg_struct.hpp", "metal_shaders.hpp")]
+SOURCES = [ROOT / "tests" / "test_shaders" / "air_corpus_main.cpp"] + TRANSLATOR + [
+    METAL / "metal_shaders.cpp",
+    METAL / "spirv_relaxed.cpp",  # metal_shaders.cpp calls it (P3 experiment)
 ]
 
 
@@ -40,8 +47,7 @@ def find_spirv_val():
 def build():
     WORK.mkdir(parents=True, exist_ok=True)
     exe = WORK / "air_corpus.exe"
-    metal = ROOT / "runtime" / "graphics" / "metal"
-    newest = max(p.stat().st_mtime for p in SOURCES + [metal / "metal_shaders.hpp", metal / "air_rt_link.inl"])
+    newest = max(p.stat().st_mtime for p in SOURCES + HEADERS)
     if exe.exists() and exe.stat().st_mtime >= newest:
         return exe
     cmd = ["zig", "c++", "-target", "x86_64-windows-gnu", "-std=c++20", "-O1", "-g0",
@@ -62,16 +68,20 @@ def main():
     ap.add_argument("--filter", default="")
     ap.add_argument("--no-val", action="store_true")
     ap.add_argument("--show", type=int, default=40)
+    ap.add_argument("--out", default="spv", help="output subdirectory of work/air_corpus")
+    ap.add_argument("--target-env", default="vulkan1.3")
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     args = ap.parse_args()
 
     exe = build()
-    out_dir = WORK / "spv"
+    out_dir = WORK / args.out
+    suffix = "" if args.out == "spv" else f"_{args.out}"
     if out_dir.exists():
         for f in out_dir.glob("*.spv"):
             f.unlink()
     cmd = [str(exe), args.dump_dir, str(out_dir)] + ([args.filter] if args.filter else [])
     res = subprocess.run(cmd, capture_output=True, text=True)
-    (WORK / "results.tsv").write_text(res.stdout, encoding="utf-8")
+    (WORK / f"results{suffix}.tsv").write_text(res.stdout, encoding="utf-8")
     sys.stderr.write(res.stderr)
 
     fails = collections.Counter()
@@ -101,19 +111,24 @@ def main():
     val_errs = collections.Counter()
     examples = {}
     bad = 0
-    for spv in sorted(out_dir.glob("*.spv")):
-        r = subprocess.run([str(val), "--target-env", "vulkan1.2", str(spv)], capture_output=True, text=True)
-        if r.returncode != 0:
-            bad += 1
-            msg = (r.stderr or r.stdout).strip().splitlines()
-            first = msg[0] if msg else "?"
-            key = normalize(re.sub(r"'[^']*'", "'?'", first))[:180]
-            val_errs[key] += 1
-            examples.setdefault(key, spv.name)
-    print(f"-- spirv-val: {len(oks) - bad} valid / {bad} invalid of {len(oks)} --")
+
+    def validate(spv):
+        r = subprocess.run([str(val), "--target-env", args.target_env, str(spv)], capture_output=True, text=True)
+        return spv, r.returncode, (r.stderr or r.stdout)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        for spv, rc, text in pool.map(validate, sorted(out_dir.glob("*.spv"))):
+            if rc != 0:
+                bad += 1
+                msg = text.strip().splitlines()
+                first = msg[0] if msg else "?"
+                key = normalize(re.sub(r"'[^']*'", "'?'", first))[:180]
+                val_errs[key] += 1
+                examples.setdefault(key, spv.name)
+    print(f"-- spirv-val ({args.target_env}): {len(oks) - bad} valid / {bad} invalid of {len(oks)} --")
     for key, n in val_errs.most_common(args.show):
         print(f"{n:6d} {key}   e.g. {examples[key]}")
-    (WORK / "val_errors.txt").write_text(
+    (WORK / f"val_errors{suffix}.txt").write_text(
         "\n".join(f"{n}\t{k}\t{examples[k]}" for k, n in val_errs.most_common()), encoding="utf-8")
     return 0
 

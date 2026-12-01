@@ -14,8 +14,6 @@
 // target view; the host composes them in double precision (world coordinates are kilometres).
 //
 //   glslc --target-env=vulkan1.1 -O -mfmt=num mtlfx_interpolate.comp -o mtlfx_interpolate.spv.inc
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_buffer_reference_uvec2 : require
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0) uniform sampler2DArray u_cur;    // current colour (without the interface), linear filter
@@ -29,21 +27,13 @@ layout(push_constant) uniform InterpParams {
     mat4 cur_to_mid;   // current NDC + depth -> clip space of the halfway camera
     mat4 cur_to_prev;  // current NDC + depth -> clip space of the previous camera
     vec4 params;       // x near plane, y near-field distance (m), z 1 = encode sRGB on store,
-                       // w 1 = reproject + blend the previous frame, 2 = reproject only (extrapolation), 0 = copy
+                       // w 1 = reproject + blend the previous frame, 0 = copy
     vec4 sizes;        // xy output size, zw depth content region / depth texture size (the content sits top-left:
                        // dynamic resolution with the MetalFX upscaler renders 652x367 into 832x468, log 074741)
     vec4 extra;        // x weight of the previous frame's colour where the two agree: how far back from the current
-                       // frame the target camera lies (0.5 = halfway; 0.1.202), y unused, zw address of the late
-                       // parameters (uint bits, 0 = none; 0.1.203): cur_to_mid is then read from there
+                       // frame the target camera lies (0.5 = halfway; 0.1.202), yzw unused (zw: the late camera's
+                       // address of the extrapolation mode until 0.1.235)
 } pc;
-
-// metal_runtime_mtlfx.inl, fg_late (0.1.203, extrapolation): the target camera written by the host after this was
-// recorded - the NEXT frame's camera when it was known before this ran, else the predicted one.
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer LateParams {
-    mat4 cur_to_target;
-};
-
-mat4 g_to_mid;
 
 vec2 ndc_to_uv(vec2 n) { return vec2(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5); }  // Metal: NDC y up, texture y down
 vec2 uv_to_ndc(vec2 uv) { return vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0); }
@@ -63,7 +53,7 @@ vec3 srgb_encode(vec3 c) {
 
 // Where current NDC x at depth d lands in the halfway view (far away when the point is behind that camera).
 vec2 to_mid(vec2 x, float d) {
-    const vec4 c = g_to_mid * vec4(x, d, 1.0);
+    const vec4 c = pc.cur_to_mid * vec4(x, d, 1.0);
     return abs(c.w) < 1e-7 ? vec2(1e6) : c.xy / c.w;
 }
 
@@ -72,8 +62,6 @@ void main() {
     const ivec2 osz = ivec2(pc.sizes.xy);
     if (p.x >= osz.x || p.y >= osz.y) return;
     const vec2 uv = (vec2(p) + 0.5) / vec2(osz);
-    const uvec2 addr = floatBitsToUint(pc.extra.zw);
-    g_to_mid = addr != uvec2(0u) ? LateParams(addr).cur_to_target : pc.cur_to_mid;
 
     vec4 col = textureLod(u_cur, vec3(uv, 0.0), 0.0);
     const float d_out = depth_at(uv);
@@ -130,7 +118,7 @@ void main() {
         const vec4 cur = textureLod(u_cur, vec3(ndc_to_uv(x), 0.0), 0.0);
         col = cur;
         const vec4 pc4 = pc.cur_to_prev * vec4(x, d, 1.0);
-        if (pc.params.w < 1.5 && pc4.w > 1e-7) {  // w = 2: extrapolation, the previous colour is not used
+        if (pc4.w > 1e-7) {
             const vec2 pn = pc4.xy / pc4.w;
             if (all(lessThanEqual(abs(pn), vec2(1.0)))) {
                 // Same world point in the previous frame: averaged where it shows the same thing (calms aliasing

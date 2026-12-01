@@ -33,10 +33,9 @@ class GameSettingsPanel(
     private val onUpscaler: (Int) -> Boolean,
     /** Switches the widescreen render (the screen's own aspect ratio). False = the screen is not wider than 16:9. */
     private val onWidescreen: (Boolean) -> Boolean,
-    /** Frame generation can run in this run (not the shader warm-up run): WFG and Win-FG are built in. */
+    /** Frame generation (LSFG) can run in this run: the launcher passed a Lossless.dll and this is not the shader
+     *  warm-up run. */
     private val frameGenLaunched: Boolean,
-    /** The launcher passed a Lossless.dll: LSFG is among the engines. */
-    private val lsfgLaunched: Boolean,
     private val onPadChanged: () -> Unit,
     private val onHudChanged: () -> Unit,
     private val onExit: () -> Unit,
@@ -207,27 +206,17 @@ class GameSettingsPanel(
         fgStatus = ui.body("", Cyber.MUTED, 11f)
         parent.addView(fgStatus)
         if (!frameGenLaunched) {
-            fgStatus.text = tr("Unavailable in this run (the shader warm-up run shows no game).",
-                "Недоступна в этом запуске (прогрев шейдеров игру не показывает).")
+            fgStatus.text = tr("Unavailable in this run: LSFG needs a Lossless.dll chosen in the launcher before the " +
+                "game starts (the shader warm-up run shows no game).",
+                "Недоступна в этом запуске: LSFG нужен Lossless.dll, выбранный в лаунчере до запуска игры (прогрев " +
+                "шейдеров игру не показывает).")
             return
         }
         fun apply() {
-            CyPortJni.nativeSetFrameGen(live.frameGen, live.fgFlow, live.fgPerformance, live.fgEngine)
+            CyPortJni.nativeSetFrameGen(live.frameGen, live.fgFlow, live.fgPerformance)
             live.save(activity)
         }
-        parent.addView(ui.label(tr("Engine", "Движок"), top = 4))
-        val (engine, _) = ui.segmented(LiveSettings.FG_ENGINE_LABELS,
-            LiveSettings.FG_ENGINE_VALUES.indexOf(live.fgEngine).coerceAtLeast(0), Cyber.CYAN) { i ->
-            live.fgEngine = LiveSettings.FG_ENGINE_VALUES[i]
-            apply()
-            refreshStatus()
-        }
-        parent.addView(engine, ui.full(engine, 8))
-        if (!lsfgLaunched) {
-            parent.addView(ui.body(tr("LSFG needs a Lossless.dll chosen in the launcher before the game starts.",
-                "LSFG нужен Lossless.dll, выбранный в лаунчере до запуска игры."), Cyber.DIM, 10.5f))
-        }
-        parent.addView(ui.label(tr("Frame multiplier", "Множитель кадров"), top = 10))
+        parent.addView(ui.label(tr("Frame multiplier", "Множитель кадров"), top = 4))
         val (mult, _) = ui.segmented(LiveSettings.FRAME_GEN_LABELS,
             LiveSettings.FRAME_GEN_VALUES.indexOf(live.frameGen).coerceAtLeast(0), Cyber.CYAN) { i ->
             live.frameGen = LiveSettings.FRAME_GEN_VALUES[i]
@@ -248,63 +237,43 @@ class GameSettingsPanel(
         }
         parent.addView(perf)
         parent.addView(ui.body(tr("Generated frames are built between two real ones: smoother motion, but the response comes one " +
-            "game frame later, and the generation itself takes GPU time. Mode: LSFG's performance or quality " +
-            "chain; WFG's Fast or Balance flow; WIN-FG's Performance or Balanced preset. WFG generates nothing " +
-            "while the game runs below about 24 fps (its own rule: the motion outruns its search there).",
+            "game frame later, and the generation itself takes GPU time. Mode: LSFG's performance or quality chain.",
             "Вставные кадры строятся между двумя настоящими: картинка плавнее, но отклик " +
-            "позже на один кадр игры, а сама генерация занимает время GPU. Режим: у LSFG цепочка производительности " +
-            "или качества, у WFG поток Fast или Balance, у WIN-FG пресет Performance или Balanced. WFG не " +
-            "генерирует, пока игра идёт ниже примерно 24 fps (его собственное правило: движение там обгоняет его " +
-            "поиск)."), Cyber.DIM, 10.5f))
+            "позже на один кадр игры, а сама генерация занимает время GPU. Режим: цепочка производительности или " +
+            "качества LSFG."), Cyber.DIM, 10.5f))
     }
 
-    /** The game's own frame generation (its "Frame Generation: MetalFX" setting): generator and extrapolation. */
+    /** The game's own frame generation (its "Frame Generation: MetalFX" setting): the generator. */
     private fun buildGameFg(parent: LinearLayout) {
         section(parent, tr("Game frame generation (MetalFX)", "Генерация кадров игры (MetalFX)"))
         gameFgStatus = ui.body("", Cyber.MUTED, 11f)
         parent.addView(gameFgStatus)
-        lateinit var extraSw: Switch
         val (seg, _) = ui.segmented(LiveSettings.GAME_FG_LABELS, LiveSettings.gameFgIndex(live.gameFgEngine),
             Cyber.CYAN) { i ->
             live.gameFgEngine = LiveSettings.GAME_FG_CHOICES[i]
-            CyPortJni.nativeSetGameFg(live.gameFgEngine, live.gameFgExtrapolate)
+            CyPortJni.nativeSetGameFg(live.gameFgEngine)
             live.save(activity)
-            extraSw.isEnabled = live.gameFgEngine != LiveSettings.GAME_FG_LSFG
             refreshStatus()
         }
         parent.addView(seg, ui.full(seg, 8))
-        val (row, sw) = ui.toggle(tr("Extrapolation (not as in MetalFX)", "Экстраполяция (не как в MetalFX)"),
-            tr("Off (as in MetalFX): a frame between two real ones, shown before the new one: an exact picture, " +
-                "response as with LSFG. On: the frame is predicted forward after the real one: response as " +
-                "without generation, but when the camera stops, the picture jerks back for a frame. LSFG always " +
-                "builds the frame in between.",
-                "Выкл (как в MetalFX) — кадр между двумя настоящими, показывается перед новым: картинка точная, отклик " +
-                "как у LSFG. Вкл — кадр угадывается вперёд после настоящего: отклик как без генерации, но когда " +
-                "камера останавливается, картинка на кадр дёргается назад. LSFG всегда строит кадр между."),
-            live.gameFgExtrapolate) { on ->
-            live.gameFgExtrapolate = on
-            CyPortJni.nativeSetGameFg(live.gameFgEngine, live.gameFgExtrapolate)
-            live.save(activity)
-        }
-        extraSw = sw
-        extraSw.isEnabled = live.gameFgEngine != LiveSettings.GAME_FG_LSFG
-        parent.addView(row)
         parent.addView(ui.body(tr("Turned on in the game's menu: Graphics → Frame Generation → MetalFX. The frame without the " +
-            "interface is built here; the game draws the interface itself. METALFX: as the game intends, from " +
-            "the game's motion vectors (when the MetalFX upscaler is on) and depth, from the camera without " +
-            "them. CAMERA: from camera motion only (moving objects stand still). FG ENGINE: the engine chosen " +
-            "under Frame generation (LSFG, WFG or WIN-FG) on the frame without the interface. Changes at once.",
+            "interface is built here, between two real ones and shown before the new one (as MetalFX does); the " +
+            "game draws the interface itself. METALFX: as the game intends, from the game's motion vectors (when " +
+            "the MetalFX upscaler is on) and depth, from the camera without them. CAMERA: from camera motion only " +
+            "(moving objects stand still). LSFG: on the frame without the interface (needs a Lossless.dll chosen in " +
+            "the launcher). Changes at once.",
             "Включается в меню игры: Графика → Генерация кадров → MetalFX. Кадр без интерфейса " +
-            "строится здесь, интерфейс игра рисует сама. METALFX — как задумано в игре: по векторам движения игры " +
-            "(когда включён апскейлер MetalFX) и глубине, без них по камере. КАМЕРА — только по движению камеры " +
-            "(движущиеся объекты стоят на месте). ДВИЖОК FG — движок из раздела «Генерация кадров» (LSFG, WFG " +
-            "или WIN-FG) на кадре без интерфейса. Меняется сразу."), Cyber.DIM, 10.5f))
+            "строится здесь — между двумя настоящими, показывается перед новым (как в MetalFX); интерфейс игра " +
+            "рисует сама. METALFX — как задумано в игре: по векторам движения игры (когда включён апскейлер MetalFX) " +
+            "и глубине, без них по камере. КАМЕРА — только по движению камеры (движущиеся объекты стоят на месте). " +
+            "LSFG — на кадре без интерфейса (нужен Lossless.dll, выбранный в лаунчере). Меняется сразу."), Cyber.DIM, 10.5f))
     }
 
     private fun buildGpu(parent: LinearLayout) {
         section(parent, "GPU")
         lateinit var sw: Switch
-        val (row, s) = ui.toggle("GPU Turbo", tr("Adreno holds its maximum clock (KGSL). More heat.", "Adreno держит максимальную частоту (KGSL). Больше нагрев."),
+        val (row, s) = ui.toggle("GPU Turbo", tr("Adreno only (KGSL): the GPU never powers down between frames. Does not raise the clock; more heat.",
+            "Только Adreno (KGSL): GPU не засыпает между кадрами. Частоту не поднимает; больше нагрев."),
             live.gpuTurbo) { on ->
             if (CyPortJni.nativeSetGpuTurbo(on)) {
                 live.gpuTurbo = on
@@ -532,7 +501,7 @@ class GameSettingsPanel(
         gameFgStatus.text = gst.ifEmpty { tr("Not active in this run (off in the game, or MetalFX not chosen there)",
             "Не работала в этом запуске (в игре выключена или не выбрана MetalFX)") }
         // ". <engine>: <why>" = the chosen engine made no frame (game_fg_status_text, metal_runtime_mtlfx.inl).
-        val fgWhy = listOf("LSFG:", "WFG:", "Win-FG:").any { gst.contains(it) }
+        val fgWhy = gst.contains("LSFG:")
         gameFgStatus.setTextColor(if (gst.isEmpty()) Cyber.MUTED else if (fgWhy) Cyber.YELLOW else Cyber.GREEN)
     }
 

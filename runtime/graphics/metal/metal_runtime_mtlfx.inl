@@ -147,9 +147,19 @@ Tag g_tags[kColors];
 std::vector<Retired> g_retired;
 CypMTLTexture* g_fi_depth = nullptr;  // the interpolator's depth texture (retained): the source without an upscaler
 bool g_fi_reversed = true;
+// When MetalFX Upscaler is off (FSR 2.1 / XeSS / TAA), ApplyMetalFXFrameInterpolation (0x10439c34c) passes the depth
+// texture handle for both depth and motion. However, the game's G-buffer and velocity render passes (0x10451f2b0,
+// 0x104520380, 0x104520f40) always render the RG16Float (MTLPixelFormat 65) motion-vector texture 0x15eab19c alongside
+// the scene depth attachment 0x61f178d4. Capturing that pair and its dynamic-resolution viewport lets MetalFX Frame
+// Generation run the full motion-vector scatter + gather pipeline with FSR 2.1 / XeSS / no upscaler too.
+CypMTLTexture* g_vel_depth = nullptr;
+CypMTLTexture* g_vel_motion = nullptr;
+std::atomic<uint32_t> g_vel_cw{0}, g_vel_ch{0};
 std::atomic<uint64_t> g_watch[kColors]{};  // VkImage handles of the interpolator's colour / previous colour
-std::atomic<bool> g_on{false};             // an interpolator has encoded in this run
+std::atomic<bool> g_on{false};             // an interpolator exists or has encoded in this run
+std::atomic<int64_t> g_created_ns{0};      // when the latest interpolator was created (snapshots start immediately)
 std::atomic<uint64_t> g_epoch{0};          // interpolator encodes
+uint64_t g_consumed_seq = 0;               // latest snapshot seq consumed by fg_snap::lookup
 
 // Keeps a texture the game may release while a snapshot is still to be taken from it.
 void hold(CypMTLTexture*& slot, CypMTLTexture* t) {
@@ -159,8 +169,34 @@ void hold(CypMTLTexture*& slot, CypMTLTexture* t) {
     slot = t;
 }
 
-// The game's frame generation is running (an interpolator encode in the last 250 ms).
-bool active() { return g_on.load(std::memory_order_relaxed) && game_fg::active(mono_now_ns()); }
+void note_velocity(CypMTLTexture* depth, CypMTLTexture* motion) {
+    if (!depth || !motion) return;
+    std::lock_guard lk(g_mtx);
+    if (g_vel_depth != depth || g_vel_motion != motion) {
+        hold(g_vel_depth, depth);
+        hold(g_vel_motion, motion);
+        g_vel_cw.store(static_cast<uint32_t>(depth->width), std::memory_order_relaxed);
+        g_vel_ch.store(static_cast<uint32_t>(depth->height), std::memory_order_relaxed);
+    }
+}
+
+void note_velocity_viewport(uint32_t cw, uint32_t ch) {
+    g_vel_cw.store(cw, std::memory_order_relaxed);
+    g_vel_ch.store(ch, std::memory_order_relaxed);
+}
+
+void note_created() {
+    g_created_ns.store(mono_now_ns(), std::memory_order_relaxed);
+    g_on.store(true, std::memory_order_relaxed);
+}
+
+// The game's frame generation is running (an interpolator encode in the last 250 ms, or within 2 s of creation so the
+// very first frames after startup take their snapshot before interpolation #0 runs at the end of Frame 1).
+bool active() {
+    if (!g_on.load(std::memory_order_relaxed)) return false;
+    const int64_t now = mono_now_ns();
+    return game_fg::active(now) || (now - g_created_ns.load(std::memory_order_relaxed) < 2'000'000'000LL);
+}
 
 bool watched(VkImage img) {
     const uint64_t k = reinterpret_cast<uint64_t>(img);
@@ -363,6 +399,23 @@ const char* tex_desc(const CypMTLTexture* t, char* buf, size_t n) {
     return buf;
 }
 
+// Brings a texture the shader reads into its home layout (where its descriptors expect it).
+void interp_to_home(VkCommandBuffer cmd, CypMTLTexture* t) {
+    if (!t || t->vk_img.image == VK_NULL_HANDLE) return;
+    const VkImageLayout home = tex_home_layout(t);
+    const VkImageLayout cur = layout_now(t->vk_img);  // recording mode: other threads' render passes update it
+    if (cur == home) return;
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    const VkFormat fmt = t->vk_img.format;
+    if (fmt == VK_FORMAT_D32_SFLOAT || fmt == VK_FORMAT_D16_UNORM) {
+        aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    } else if (fmt == VK_FORMAT_D32_SFLOAT_S8_UINT || fmt == VK_FORMAT_D24_UNORM_S8_UINT) {
+        aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    cmd_transition_image(cmd, t->vk_img.image, aspect, t->vk_img.mip_levels, t->vk_img.array_layers, cur, home);
+    set_layout(t->vk_img, home);
+}
+
 void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
     static std::atomic<uint32_t> s_err{0};
     auto fail = [&](const char* why) {
@@ -482,6 +535,11 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
     RecGuard rg(cb);
     upload_run_close_locked(cb);
     VkCommandBuffer cmd = cb->cmd;
+    interp_to_home(cmd, s->color);
+    if (use_motion) interp_to_home(cmd, motion);
+    if (use_depth) interp_to_home(cmd, depth);
+    if (use_reactive) interp_to_home(cmd, reactive);
+    if (direct_out) interp_to_home(cmd, s->output);
     for (int i = 0; i < 2; ++i) {
         if (s->hist[i].current_layout != VK_IMAGE_LAYOUT_GENERAL) {
             cmd_transition_image(cmd, s->hist[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -637,8 +695,8 @@ struct InterpPush {
     float cur_to_prev[16];
     float params[4];  // near plane, near-field distance (m), encode sRGB, reproject
     float sizes[4];   // output width, height
-    float extra[4];   // weight of the previous frame's colour where the two agree (0.1.202), unused, address of the
-                      // late camera (fg_late, 0.1.203; two uint32 as float bits, 0 = cur_to_mid is used)
+    float extra[4];   // weight of the previous frame's colour where the two agree (0.1.202); y, z, w unused (zw held
+                      // the late camera's address until 0.1.235, when extrapolation and fg_late were removed)
 };
 static_assert(sizeof(InterpPush) == 176, "push constant block must match mtlfx_interpolate.comp");
 
@@ -712,21 +770,15 @@ struct CameraWarp {
     const char* why = nullptr;  // why there is no warp (camera_warp returned false)
 };
 
-// The target camera of the generated frame, from the previous and the current camera. Interpolation: halfway between
-// them (rotation halfway along the shortest arc - the view matrices are reflections, det -1, so the rotation is taken
-// from R_cur * R_prev^T, which is a proper one - position halfway, projection averaged). Extrapolation: the current
-// camera moved on by half of that step (the same half rotation applied once more, position continued, the current
-// projection). Then the two transforms the shader needs, from current NDC + depth.
-// rot_ahead (extrapolation): how far the turn is continued, `ahead` scaled by look_follow() since 0.1.201 - the
-// position goes on by `ahead` (the player's movement eases out in the game itself; the turn stops with the stick).
-// Interpolation (0.1.202): `ahead` is how far back from the current camera towards the previous one the target lies
-// (game_fg::interpolation_back: the time the frame is shown at; 0.5 = halfway, as before).
-// The matrices are passed one by one since 0.1.203: fg_late also calls it with the NEXT frame's camera as "previous"
-// (interpolation from the current frame towards the next one, warping the current frame's pixels).
-bool camera_warp_m(const float* wv_cur, const float* vc_cur, const float* wv_prev, const float* vc_prev, CameraWarp& w,
-                   bool extrapolate, double ahead, double rot_ahead) {
-    const Mat4d v_cur = mat4d_from(wv_cur), v_prev = mat4d_from(wv_prev);
-    const Mat4d p_cur = mat4d_from(vc_cur), p_prev = mat4d_from(vc_prev);
+// The target camera of the generated frame, between the previous and the current camera: rotation along the shortest
+// arc (the view matrices are reflections, det -1, so the rotation is taken from R_cur * R_prev^T, which is a proper
+// one), position and projection interpolated. `back` is how far back from the current camera towards the previous one
+// the target lies (game_fg::interpolation_back: the time the frame is shown at; 0.5 = halfway). Then the two
+// transforms the shader needs, from current NDC + depth. (Extrapolation - the current camera moved on - was removed in
+// 0.1.235, runtime audit V6.)
+bool camera_warp(const CypMTLFXFrameInterpolator* f, CameraWarp& w, double back) {
+    const Mat4d v_cur = mat4d_from(f->world_to_view), v_prev = mat4d_from(f->prev_world_to_view);
+    const Mat4d p_cur = mat4d_from(f->view_to_clip), p_prev = mat4d_from(f->prev_view_to_clip);
     auto affine = [](const Mat4d& v) {
         return std::fabs(v[3]) < 1e-6 && std::fabs(v[7]) < 1e-6 && std::fabs(v[11]) < 1e-6 && std::fabs(v[15] - 1.0) < 1e-6;
     };
@@ -795,11 +847,10 @@ bool camera_warp_m(const float* wv_cur, const float* vc_cur, const float* wv_pre
         qy = -qy;
         qz = -qz;
     }
-    // H = the rotation D scaled by t about the same axis: for interpolation the share from the previous camera
-    // (1 - back), `rot_ahead` for extrapolation.
-    const double from_prev = std::clamp(1.0 - ahead, 0.0, 1.0);
-    const double t = extrapolate ? rot_ahead : from_prev;
-    w.prev_weight = extrapolate ? 0.0 : std::clamp(ahead, 0.0, 1.0);
+    // H = the rotation D scaled by t about the same axis: the share from the previous camera (1 - back).
+    const double from_prev = std::clamp(1.0 - back, 0.0, 1.0);
+    const double t = from_prev;
+    w.prev_weight = std::clamp(back, 0.0, 1.0);
     {
         const double half = std::acos(std::clamp(qw, -1.0, 1.0));  // half the turn angle
         const double s = std::sin(half);
@@ -819,24 +870,21 @@ bool camera_warp_m(const float* wv_cur, const float* vc_cur, const float* wv_pre
         {2.0 * (qx * qy + qz * qw), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qx * qw)},
         {2.0 * (qx * qz - qy * qw), 2.0 * (qy * qz + qx * qw), 1.0 - 2.0 * (qx * qx + qy * qy)},
     };
-    // Target view = [H * R_base | -(H * R_base) * c_target], R_base = R_prev (interpolation) or R_cur (extrapolation).
-    const Mat4d& v_base = extrapolate ? v_cur : v_prev;
+    // Target view = [H * R_prev | -(H * R_prev) * c_target].
     Mat4d v_mid{};
     for (int i = 0; i < 3; ++i) {
         for (int j = 0; j < 3; ++j) {
-            v_mid[j * 4 + i] = h[i][0] * R(v_base, 0, j) + h[i][1] * R(v_base, 1, j) + h[i][2] * R(v_base, 2, j);
+            v_mid[j * 4 + i] = h[i][0] * R(v_prev, 0, j) + h[i][1] * R(v_prev, 1, j) + h[i][2] * R(v_prev, 2, j);
         }
     }
     double c_mid[3];
-    for (int j = 0; j < 3; ++j) {
-        c_mid[j] = extrapolate ? c_cur[j] + ahead * (c_cur[j] - c_prev[j]) : c_prev[j] + from_prev * (c_cur[j] - c_prev[j]);
-    }
+    for (int j = 0; j < 3; ++j) c_mid[j] = c_prev[j] + from_prev * (c_cur[j] - c_prev[j]);
     for (int i = 0; i < 3; ++i) {
         v_mid[12 + i] = -(v_mid[0 * 4 + i] * c_mid[0] + v_mid[1 * 4 + i] * c_mid[1] + v_mid[2 * 4 + i] * c_mid[2]);
     }
     v_mid[15] = 1.0;
     Mat4d p_mid{};
-    for (int i = 0; i < 16; ++i) p_mid[i] = extrapolate ? p_cur[i] : p_prev[i] + from_prev * (p_cur[i] - p_prev[i]);
+    for (int i = 0; i < 16; ++i) p_mid[i] = p_prev[i] + from_prev * (p_cur[i] - p_prev[i]);
 
     Mat4d v_cur_inv{}, p_cur_inv{};
     if (!mat4d_inverse(v_cur, v_cur_inv) || !mat4d_inverse(p_cur, p_cur_inv)) {
@@ -851,11 +899,6 @@ bool camera_warp_m(const float* wv_cur, const float* vc_cur, const float* wv_pre
         w.cur_to_prev[i] = static_cast<float>(to_prev[i]);
     }
     return true;
-}
-
-bool camera_warp(const CypMTLFXFrameInterpolator* f, CameraWarp& w, bool extrapolate, double ahead, double rot_ahead) {
-    return camera_warp_m(f->world_to_view, f->view_to_clip, f->prev_world_to_view, f->prev_view_to_clip, w, extrapolate,
-                         ahead, rot_ahead);
 }
 
 // Compute pipeline of the reprojection: 3 sampled images + 1 storage image, descriptor sets reused round-robin with
@@ -969,22 +1012,6 @@ bool ensure_interp_pipeline() {
     CYP_LOGI(kTag, "MTLFX frame interpolation: camera reprojection pipeline ready (near field %.1f m, cut at %.0f deg / "
              "%.0f m)", static_cast<double>(kNearFieldM), kCutAngleDeg, kCutMoveM);
     return true;
-}
-
-// Brings a texture the shader reads into its home layout (where its descriptors expect it).
-void interp_to_home(VkCommandBuffer cmd, CypMTLTexture* t) {
-    const VkImageLayout home = tex_home_layout(t);
-    const VkImageLayout cur = layout_now(t->vk_img);  // recording mode: other threads' render passes update it
-    if (cur == home) return;
-    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    const VkFormat fmt = t->vk_img.format;
-    if (fmt == VK_FORMAT_D32_SFLOAT || fmt == VK_FORMAT_D16_UNORM) {
-        aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
-    } else if (fmt == VK_FORMAT_D32_SFLOAT_S8_UINT || fmt == VK_FORMAT_D24_UNORM_S8_UINT) {
-        aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-    }
-    cmd_transition_image(cmd, t->vk_img.image, aspect, t->vk_img.mip_levels, t->vk_img.array_layers, cur, home);
-    set_layout(t->vk_img, home);
 }
 
 // --- Game frame generation: snapshots, motion vectors, LSFG (0.1.201; docs/metalfx_frame_interpolation.md, s. 9) --
@@ -1146,6 +1173,7 @@ void release_image(vk::VkAllocatedImage& img, VkImageView extra_view) {
     d.image = img.image;
     d.owner.memory = img.memory;
     d.owner.alloc_bytes = img.alloc_bytes;
+    d.owner.suballoc = img.suballoc;
     if (img.view != VK_NULL_HANDLE) d.owner.views.push_back(img.view);
     if (extra_view != VK_NULL_HANDLE) d.owner.views.push_back(extra_view);
     {
@@ -1297,7 +1325,7 @@ bool record_locked(CypMTLCommandBuffer* cb, CypMTLTexture* depth, CypMTLTexture*
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 2, ib);
         fgen::dispatch(cmd, fgen::kSnap, set, pc, cw, ch);
         cb->compute_desc_bound = false;
-        cenc_finish_dispatch(cmd);
+        cb->compute_finish_pending = true;
     }
     s.cw = cw;
     s.ch = ch;
@@ -1327,6 +1355,33 @@ void from_scaler(const CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
     if (record_locked(cb, s->depth, s->motion, cw, ch, mx, my, s->depth_reversed, s, s->encodes)) {
         g_scaler_ns = mono_now_ns();
     }
+}
+
+// When MetalFX Upscaler is off (FSR 2.1 / XeSS / TAA / no upscaler), snapshots this frame's depth and the RG16Float
+// motion-vector texture captured from the velocity render pass (0x15eab19c) right at the start of interpolate_encode.
+void from_interpolator(const CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* cb, uint64_t n) {
+    if (!f || !f->depth || (f->desc.scaler && f->desc.scaler->temporal)) return;
+    CypMTLTexture* depth = f->depth;
+    const uint32_t dw = static_cast<uint32_t>(depth->width), dh = static_cast<uint32_t>(depth->height);
+    if (dw == 0 || dh == 0) return;
+    std::lock_guard lk(g_mtx);
+    CypMTLTexture* motion =
+        (f->motion && f->motion != depth && f->motion->array_view != VK_NULL_HANDLE) ? f->motion : nullptr;
+    if (!motion && g_vel_motion && g_vel_motion != depth && g_vel_motion->array_view != VK_NULL_HANDLE &&
+        g_vel_motion->width == depth->width && g_vel_motion->height == depth->height) {
+        motion = g_vel_motion;
+    }
+    uint32_t cw = g_vel_cw.load(std::memory_order_relaxed);
+    uint32_t ch = g_vel_ch.load(std::memory_order_relaxed);
+    if (cw == 0 || cw > dw || ch == 0 || ch > dh) {
+        cw = static_cast<uint32_t>(f->desc.in_w && f->desc.in_w <= dw ? f->desc.in_w : dw);
+        ch = static_cast<uint32_t>(f->desc.in_h && f->desc.in_h <= dh ? f->desc.in_h : dh);
+    }
+    // The RG16Float velocity texture 0x15eab19c stores motion in content UV units (ApplyMetalFXTemporalScaler sets
+    // mv_scale = (cw, ch), ApplyMetalFXFrameInterpolation sets mv_scale = (dw, dh), so mx = my = 1.0f).
+    const float mx = (f->mv_scale_x < 0.0f) ? -1.0f : 1.0f;
+    const float my = (f->mv_scale_y < 0.0f) ? -1.0f : 1.0f;
+    record_locked(cb, depth, motion, cw, ch, mx, my, f->depth_reversed, f, n);
 }
 
 // A render pass writes `color` (render thread, no RecGuard held).
@@ -1395,25 +1450,27 @@ void fill(const Slot& s, View& v) {
 }
 
 // The snapshot for interpolator encode `n` of `f` with colour `color` (present thread); False when there is none from
-// the last 250 ms. alt (may be null): the snapshot of the other pairing (scaler encode n + 1 - offset), for the check in
-// the scatter; alt->has_mv stays false when there is none.
-bool lookup(const CypMTLFXFrameInterpolator* f, uint64_t n, VkImage color, View& v, View* alt) {
+// the last 250 ms.
+bool lookup(const CypMTLFXFrameInterpolator* f, uint64_t n, VkImage color, View& v) {
     const int64_t now = mono_now_ns();
     std::lock_guard lk(g_mtx);
     auto fresh = [now](const Slot& s) { return s.seq != 0 && now - s.taken_ns <= 250'000'000; };
     const Slot* found = nullptr;
     bool own = false;
     const CypMTLFXScaler* sc = f->desc.scaler;
-    if (sc && sc->temporal) {
-        const int off = game_fg::g_pair_offset.load(std::memory_order_relaxed);
-        const uint64_t want = n + static_cast<uint64_t>(off);
-        const uint64_t other = n + static_cast<uint64_t>(off == 0 ? 1 : 0);
-        for (const Slot& s : g_ring) {
-            if (!fresh(s) || s.owner != sc) continue;
-            if (s.index == want) found = &s;
-            if (alt && s.index == other && s.has_mv) fill(s, *alt);
-        }
-        own = found != nullptr;
+    const void* want_owner = (sc && sc->temporal) ? static_cast<const void*>(sc) : static_cast<const void*>(f);
+    // Disassembly of 0x10439dac0..0x103a96fec proves MTLFXTemporalScaler::encodeToCommandBuffer: (or from_interpolator
+    // when scaler is none, e.g. FSR 2.1 / XeSS) always runs earlier in the same frame on the same render thread before
+    // lookup. Therefore the current frame's snapshot is always the newest unconsumed snapshot from `want_owner`.
+    for (const Slot& s : g_ring) {
+        if (!fresh(s) || s.owner != want_owner) continue;
+        if (s.seq > g_consumed_seq && (!found || s.seq > found->seq)) found = &s;
+    }
+    if (found) {
+        g_consumed_seq = found->seq;
+        own = true;
+        game_fg::g_pair_offset.store(static_cast<int>(static_cast<int64_t>(found->index) - static_cast<int64_t>(n)),
+                                     std::memory_order_relaxed);
     } else {
         for (const Tag& t : g_tags) {
             if (t.color != color || t.seq == 0) continue;
@@ -1434,318 +1491,6 @@ bool lookup(const CypMTLFXFrameInterpolator* f, uint64_t n, VkImage color, View&
 }
 
 }  // namespace fg_snap
-
-// --- Extrapolation from the next frame's camera (0.1.203) -------------------------------------------------------------
-// Reported for 0.1.162-0.1.202 with extrapolation on: "when you move the camera and stop, the camera jerks back for a
-// frame". The extrapolated frame continued the camera's last step (look_follow cut it only on a released stick, and too
-// late: the game has turned a frame further by then); when the camera stopped, the next real frame was behind it.
-// The next frame's camera is known at the next interpolator encode, and that comes before the GPU runs this frame's
-// generated frame in most frames: log 194215 (0.1.18x, extrapolation) has the next encode 34-59 ms after this one and
-// this frame's real present finished 45-63 ms after it - the generated frame's pass runs just before that, behind the
-// frame's own rendering. So that pass reads its camera from a slot of a host-visible buffer (by its device address)
-// and waits on the GPU, right before the pass, for an event the host sets once the slot holds the final camera:
-//   * at the next encode (finish): the camera between this frame's and the next frame's, at the time the generated
-//     frame is shown (game_fg::extrapolation_fraction of the next frame's time step) - no guess left; a cut -> this
-//     frame's own camera;
-//   * when the GPU got to the wait first (an event the GPU sets right before it), after kGraceNs: the predicted camera
-//     the slot was filled with at the encode (the behaviour before 0.1.203) - the GPU never idles longer than that;
-//   * kDeadlineNs after the encode at the latest (the game stopped calling the interpolator: menu, loading).
-// A third event, set by the GPU after the pass, tells the host the slot can be reused. The thread cyp-fg-late watches
-// the slots that wait. Vulkan allows vkCmdWaitEvents on an event that vkSetEvent sets after the submission, outside a
-// render pass (the interpolator's passes are compute).
-namespace fg_late {
-
-constexpr uint32_t kSlots = 8;
-constexpr VkDeviceSize kSlotBytes = 256;
-constexpr int64_t kGraceNs = 2'000'000;
-constexpr int64_t kDeadlineNs = 150'000'000;
-
-// A slot as the shaders read it (std430; mtlfx_interpolate.comp reads cur_to_target only).
-struct Params {
-    float cur_to_target[16];  // current NDC + depth -> clip of the camera the generated frame is seen from
-    float cur_to_prev[16];    // current NDC + depth -> clip of the previous camera (the scatter's camera motion)
-    float p[4];               // own-motion factor of the scatter, near plane, near-field distance (m), unused
-    float q[4];               // x 1 = check only (interpolation, 0.1.205), y 1 = the other pairing's snapshot is bound,
-                              // zw its content size
-    // The scatter's check of the game's motion vectors on sampled still pixels (atomics): the paired snapshot's agree
-    // with the camera's motion / with the opposite sign / of samples; the other pairing's agree / of samples; samples
-    // where only the paired one agrees / only the other one.
-    uint32_t agree, flipped, samples, alt_agree, alt_samples, only_cur, only_alt;
-};
-static_assert(sizeof(Params) == 188 && sizeof(Params) <= kSlotBytes, "slot layout must match the shaders");
-
-enum Kind { kExact, kGpu, kDeadline, kLost };
-// kWait: extrapolation, the pass waits for the slot's camera; kCheck: interpolation, the slot only carries the
-// camera's motion to the scatter's check of the snapshot pairing (no wait, no events but `done`).
-enum Mode { kWait, kCheck };
-
-struct Slot {
-    VkEvent reached = VK_NULL_HANDLE, go = VK_NULL_HANDLE, done = VK_NULL_HANDLE;
-    bool used = false;      // a wait on it was recorded; free again once `done` is seen set
-    bool pending = false;   // armed: waiting for the next frame's camera
-    bool released = false;  // `go` set
-    const void* interp = nullptr;  // the interpolator of the frame
-    float wv[16]{}, vc[16]{};      // that frame's camera
-    int64_t encode_ns = 0, reached_ns = 0;
-    int pair_offset = 0;           // game_fg::g_pair_offset when the slot was filled (its check's "paired")
-};
-
-// Guards everything below. Never taken under a RecGuard (record_wait / record_done read only the event handles, which
-// change only in ensure_locked on the same present thread).
-std::mutex g_mtx;
-std::condition_variable g_cv;
-VkDevice g_dev = VK_NULL_HANDLE;
-bool g_ready = false, g_failed = false, g_thread = false;
-vk::VkAllocatedBuffer g_buf{};
-Slot g_slots[kSlots];
-uint32_t g_next = 0;
-
-CYP_NO_THREAD_SAFETY_ANALYSIS Params* mem(uint32_t s) {
-    return reinterpret_cast<Params*>(static_cast<uint8_t*>(g_buf.mapped) + s * kSlotBytes);
-}
-
-CYP_NO_THREAD_SAFETY_ANALYSIS void release_locked(Slot& s, Kind k, int64_t now) {
-    vkSetEvent(g_dev, s.go);
-    s.released = true;
-    s.pending = false;
-    switch (k) {
-        case kExact: game_fg::g_late_exact.fetch_add(1, std::memory_order_relaxed); break;
-        case kGpu: game_fg::g_late_gpu.fetch_add(1, std::memory_order_relaxed); break;
-        case kDeadline: game_fg::g_late_deadline.fetch_add(1, std::memory_order_relaxed); break;
-        case kLost: game_fg::g_late_lost.fetch_add(1, std::memory_order_relaxed); break;
-    }
-    if (s.reached_ns > 0 && now > s.reached_ns) {
-        game_fg::g_late_stall_ns.fetch_add(static_cast<uint64_t>(now - s.reached_ns), std::memory_order_relaxed);
-        game_fg::g_late_stalls.fetch_add(1, std::memory_order_relaxed);
-    }
-}
-
-CYP_NO_THREAD_SAFETY_ANALYSIS void thread_main() {
-    pthread_setname_np(pthread_self(), "cyp-fg-late");
-    std::unique_lock lk(g_mtx);
-    for (;;) {
-        bool waiting = false;
-        const int64_t now = mono_now_ns();
-        for (Slot& s : g_slots) {
-            if (!s.pending) continue;
-            if (now - s.encode_ns > kDeadlineNs) {
-                release_locked(s, kDeadline, now);
-                continue;
-            }
-            if (s.reached_ns == 0 && vkGetEventStatus(g_dev, s.reached) == VK_EVENT_SET) s.reached_ns = now;
-            if (s.reached_ns > 0 && now - s.reached_ns >= kGraceNs) {
-                release_locked(s, kGpu, now);
-                continue;
-            }
-            waiting = true;
-        }
-        // Polled while a slot waits (the GPU's arrival is only seen by polling its event).
-        if (waiting) {
-            g_cv.wait_for(lk, std::chrono::milliseconds(1));
-        } else {
-            g_cv.wait(lk);
-        }
-    }
-}
-
-// The buffer, the events and the thread, once per device. False: no late camera (frames use the predicted one).
-CYP_NO_THREAD_SAFETY_ANALYSIS bool ensure_locked() {
-    if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return false;
-    VkDevice dev = g_vk->device();
-    if (g_dev != dev) {
-        g_dev = dev;
-        g_ready = g_failed = false;
-        g_buf = {};
-        for (Slot& s : g_slots) s = Slot{};
-    }
-    if (g_ready) return true;
-    if (g_failed) return false;
-    g_failed = true;
-    if (!g_vk->create_buffer(kSlots * kSlotBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, g_buf) ||
-        !g_buf.mapped || g_buf.device_address == 0) {
-        CYP_LOGE(kTag, "Game frame generation: late camera buffer unavailable (host-visible memory or device address); "
-                 "extrapolated frames keep the predicted camera");
-        return false;
-    }
-    std::memset(g_buf.mapped, 0, kSlots * kSlotBytes);
-    for (Slot& s : g_slots) {
-        for (VkEvent* e : {&s.reached, &s.go, &s.done}) {
-            VkEventCreateInfo eci{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
-            if (vkCreateEvent(dev, &eci, nullptr, e) != VK_SUCCESS) {
-                CYP_LOGE(kTag, "Game frame generation: vkCreateEvent failed; extrapolated frames keep the predicted "
-                         "camera");
-                return false;
-            }
-        }
-    }
-    if (!g_thread) {
-        g_thread = true;
-        std::thread(thread_main).detach();
-    }
-    g_failed = false;
-    g_ready = true;
-    CYP_LOGI(kTag, "Game frame generation: parameter slots ready - extrapolated frames take the next frame's camera when "
-             "it comes before the GPU runs them, the motion-vector scatter checks the snapshot pairing (%u slots, GPU "
-             "wait at most %.1f ms, deadline %.0f ms)", kSlots,
-             static_cast<double>(kGraceNs) / 1e6, static_cast<double>(kDeadlineNs) / 1e6);
-    return true;
-}
-
-// The pairing check of the slots harvested since the last decision: samples won by pairing offset 0 / 1 (only that
-// pairing's motion vector agreed with the camera's motion).
-uint64_t g_pair_win[2]{};
-
-// A finished slot's check results into the statistics; switches the snapshot pairing when the other one has won
-// clearly more of the samples where only one fits (caller holds g_mtx). A steady turn fits both and decides nothing.
-CYP_NO_THREAD_SAFETY_ANALYSIS void harvest_locked(const Slot& s, const Params* m) {
-    game_fg::g_mv_agree.fetch_add(m->agree, std::memory_order_relaxed);
-    game_fg::g_mv_flipped.fetch_add(m->flipped, std::memory_order_relaxed);
-    game_fg::g_mv_samples.fetch_add(m->samples, std::memory_order_relaxed);
-    game_fg::g_pair_alt_agree.fetch_add(m->alt_agree, std::memory_order_relaxed);
-    game_fg::g_pair_alt_samples.fetch_add(m->alt_samples, std::memory_order_relaxed);
-    game_fg::g_pair_only_cur.fetch_add(m->only_cur, std::memory_order_relaxed);
-    game_fg::g_pair_only_alt.fetch_add(m->only_alt, std::memory_order_relaxed);
-    const int own = s.pair_offset != 0 ? 1 : 0;
-    g_pair_win[own] += m->only_cur;
-    g_pair_win[1 - own] += m->only_alt;
-    constexpr uint64_t kEnough = 2000;  // a few camera starts / stops
-    const uint64_t total = g_pair_win[0] + g_pair_win[1];
-    if (total < kEnough) return;
-    const int cur = game_fg::g_pair_offset.load(std::memory_order_relaxed) != 0 ? 1 : 0;
-    const double r_alt = static_cast<double>(g_pair_win[1 - cur]) / static_cast<double>(total);
-    if (r_alt > 0.7) {
-        game_fg::g_pair_offset.store(1 - cur, std::memory_order_relaxed);
-        game_fg::g_pair_switches.fetch_add(1, std::memory_order_relaxed);
-        CYP_LOGW(kTag, "Game frame generation: depth / motion snapshot pairing switched to interpolator encode n <-> "
-                 "scaler encode n+%d: of %llu sampled still pixels where only one pairing's motion vector agrees with "
-                 "the camera's motion, it won %.0f %%", 1 - cur, static_cast<unsigned long long>(total), r_alt * 100.0);
-    }
-    g_pair_win[0] = g_pair_win[1] = 0;
-}
-
-// A free slot filled with the predicted parameters, or -1 (no late camera for this frame). kCheck: the slot only
-// carries cur_to_prev and the snapshot check (alt_cw / alt_ch: content of the other pairing's snapshot, 0 = none bound).
-int acquire(const float* cur_to_target, const float* cur_to_prev, float own, float near_plane, float near_field_m,
-            Mode mode = kWait, uint32_t alt_cw = 0, uint32_t alt_ch = 0) {
-    std::lock_guard lk(g_mtx);
-    if (!ensure_locked()) return -1;
-    for (uint32_t i = 0; i < kSlots; ++i) {
-        const uint32_t idx = (g_next + i) % kSlots;
-        Slot& s = g_slots[idx];
-        if (s.used) {
-            if (!s.released || vkGetEventStatus(g_dev, s.done) != VK_EVENT_SET) continue;
-            harvest_locked(s, mem(idx));
-        }
-        vkResetEvent(g_dev, s.reached);
-        vkResetEvent(g_dev, s.go);
-        vkResetEvent(g_dev, s.done);
-        // kCheck: nothing waits for a camera - `go` is set now (the recorded wait passes at once), and the slot is free
-        // again once the GPU set `done`.
-        if (mode == kCheck) vkSetEvent(g_dev, s.go);
-        s = Slot{s.reached, s.go, s.done};
-        s.used = true;
-        s.released = mode == kCheck;
-        s.pair_offset = game_fg::g_pair_offset.load(std::memory_order_relaxed);
-        Params* m = mem(idx);
-        std::memcpy(m->cur_to_target, cur_to_target, sizeof(m->cur_to_target));
-        std::memcpy(m->cur_to_prev, cur_to_prev, sizeof(m->cur_to_prev));
-        m->p[0] = own;
-        m->p[1] = near_plane;
-        m->p[2] = near_field_m;
-        m->p[3] = 0.0f;
-        m->q[0] = mode == kCheck ? 1.0f : 0.0f;
-        m->q[1] = alt_cw && alt_ch ? 1.0f : 0.0f;
-        m->q[2] = static_cast<float>(alt_cw);
-        m->q[3] = static_cast<float>(alt_ch);
-        m->agree = m->flipped = m->samples = m->alt_agree = m->alt_samples = m->only_cur = m->only_alt = 0;
-        g_next = idx + 1;
-        return static_cast<int>(idx);
-    }
-    if (mode == kWait) game_fg::g_late_noslot.fetch_add(1, std::memory_order_relaxed);
-    return -1;
-}
-
-// The slot's device address as two uint32 in float bits (the shaders' uvec2: low, high).
-CYP_NO_THREAD_SAFETY_ANALYSIS void address_bits(int slot, float* lo_hi) {
-    const uint64_t a = g_buf.device_address + static_cast<uint64_t>(slot) * kSlotBytes;
-    const uint32_t w[2] = {static_cast<uint32_t>(a), static_cast<uint32_t>(a >> 32)};
-    std::memcpy(lo_hi, w, sizeof(w));
-}
-
-// Right before the pass that reads the slot: "reached" for the host, then the wait for "go".
-CYP_NO_THREAD_SAFETY_ANALYSIS void record_wait(VkCommandBuffer cmd, int slot) {
-    const Slot& s = g_slots[slot];
-    vkCmdSetEvent(cmd, s.reached, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdWaitEvents(cmd, 1, &s.go, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1, &mb, 0, nullptr, 0,
-                    nullptr);
-}
-
-// Right after it: the slot's writes (diagnostics) to the host, and "done".
-CYP_NO_THREAD_SAFETY_ANALYSIS void record_done(VkCommandBuffer cmd, int slot) {
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0,
-                         nullptr);
-    vkCmdSetEvent(cmd, g_slots[slot].done, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-}
-
-// The slot was not recorded after all (the pass did not run).
-void cancel(int slot) {
-    if (slot < 0) return;
-    std::lock_guard lk(g_mtx);
-    g_slots[slot].used = false;
-}
-
-// The pass was recorded: the slot waits for the next frame's camera. Any other slot still waiting is let go first
-// (the frame before was skipped).
-void arm(int slot, const void* interp, const float* wv, const float* vc, int64_t now) {
-    std::lock_guard lk(g_mtx);
-    for (Slot& s : g_slots) {
-        if (s.pending) release_locked(s, kLost, now);
-    }
-    Slot& s = g_slots[slot];
-    s.pending = true;
-    s.interp = interp;
-    std::memcpy(s.wv, wv, sizeof(s.wv));
-    std::memcpy(s.vc, vc, sizeof(s.vc));
-    s.encode_ns = now;
-    s.reached_ns = 0;
-    g_cv.notify_all();
-}
-
-// The next encode of the interpolator: the waiting slot gets the camera between its frame and this one (has_cam:
-// this frame has matrices and continues the last one), else keeps the predicted one.
-void finish(const void* interp, bool has_cam, const float* wv, const float* vc, float game_dt_s) {
-    std::lock_guard lk(g_mtx);
-    const int64_t now = mono_now_ns();
-    for (uint32_t i = 0; i < kSlots; ++i) {
-        Slot& s = g_slots[i];
-        if (!s.pending) continue;
-        if (s.interp != interp || !has_cam) {
-            release_locked(s, kLost, now);
-            continue;
-        }
-        // Interpolation from the slot's frame ("current", its pixels) towards this one ("previous"), `a` of the way:
-        // the time the generated frame is shown after its real frame over the time to this frame's real one.
-        const double a = game_fg::extrapolation_fraction(game_dt_s);
-        CameraWarp w;
-        Params* m = mem(i);
-        if (camera_warp_m(s.wv, s.vc, wv, vc, w, /*extrapolate=*/false, /*ahead (back towards "previous")=*/a, a)) {
-            std::memcpy(m->cur_to_target, w.cur_to_mid, sizeof(m->cur_to_target));
-        } else {
-            // A cut (or odd matrices) between the two: the frame's own camera, no warp.
-            for (int k = 0; k < 16; ++k) m->cur_to_target[k] = k % 5 == 0 ? 1.0f : 0.0f;
-        }
-        release_locked(s, kExact, now);
-    }
-}
-
-}  // namespace fg_late
 
 // Where the reprojection reads depth: a snapshot (R32F, GENERAL) or the game's live texture.
 struct DepthSrc {
@@ -1893,37 +1638,34 @@ PrevSrc prev_source(const CypMTLFXFrameInterpolator* f, uint64_t n, bool reset) 
 }
 
 // --- Generator 2: the game's motion vectors (shaders/mtlfx_fg_scatter.comp + mtlfx_fg_gather.comp) -------------------
-// The motion field of the generated frame (two R32_UINT images, content size; present thread only).
-vk::VkAllocatedImage g_mv_field[2]{};
-VkImageView g_mv_field_view[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+// The motion field of the generated frame (one R32_UINT image, content size; present thread only). Two until 0.1.235:
+// the second held the y words of the extrapolation mode's two-run scatter.
+vk::VkAllocatedImage g_mv_field{};
+VkImageView g_mv_field_view = VK_NULL_HANDLE;
 uint32_t g_mv_field_w = 0, g_mv_field_h = 0;
 
-// t: target = x + t * mv (-ahead: extrapolation, +back: interpolation, game_fg::interpolation_back - 0.5 = halfway).
-// late: an fg_late slot. Extrapolation (0.1.203): the scatter then moves pixels by the camera in it (the next frame's
-// when known in time) plus their own motion; interpolation (0.1.205, kCheck): only the pairing check. -1 = t * mv.
-// alt: the other pairing's snapshot for the check (has_mv false = none). pv: the previous colour (interpolation).
-// Returns nullptr when recorded, else why not (nothing recorded).
-const char* interpolate_vectors(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* cb, const fg_snap::View& sv,
-                                bool extrapolate, double t, int late, const fg_snap::View& alt, const PrevSrc& pv) {
+// t: target = x + t * mv (game_fg::interpolation_back: how far back towards the previous frame, 0.5 = halfway).
+// pv: the previous colour (none: the current frame's colour only). Returns nullptr when recorded, else why not
+// (nothing recorded).
+const char* interpolate_vectors(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* cb, const fg_snap::View& sv, double t,
+                                const PrevSrc& pv) {
     CypMTLTexture* cur = f->color;
     CypMTLTexture* out = f->output;
-    const bool interp = !extrapolate && pv.view != VK_NULL_HANDLE;
+    const bool interp = pv.view != VK_NULL_HANDLE;
     if (!sv.has_mv || sv.mv == VK_NULL_HANDLE) return "no motion vectors in the snapshot";
     if (cur->array_view == VK_NULL_HANDLE) return "color texture has no sampling view";
     if (!out->storage || out->storage_view == VK_NULL_HANDLE) return "output is not a storage texture";
     if (interp && out->vk_img.image == pv.image) return "output is also an input";
     if (!fgen::ensure()) return "pipelines unavailable";
-    if (g_mv_field[0].image == VK_NULL_HANDLE || g_mv_field_w < sv.cw || g_mv_field_h < sv.ch) {
+    if (g_mv_field.image == VK_NULL_HANDLE || g_mv_field_w < sv.cw || g_mv_field_h < sv.ch) {
         const uint32_t nw = std::max(sv.cw, g_mv_field_w), nh = std::max(sv.ch, g_mv_field_h);
         std::lock_guard lk(fg_snap::g_mtx);  // the retired-image list
-        for (int i = 0; i < 2; ++i) fg_snap::bury_locked(g_mv_field[i], g_mv_field_view[i]);
+        fg_snap::bury_locked(g_mv_field, g_mv_field_view);
         g_mv_field_w = g_mv_field_h = 0;
         const VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        for (int i = 0; i < 2; ++i) {
-            if (!fgen::make_image(nw, nh, VK_FORMAT_R32_UINT, u, g_mv_field[i], &g_mv_field_view[i], "motion field")) {
-                for (int j = 0; j < 2; ++j) fg_snap::bury_locked(g_mv_field[j], g_mv_field_view[j]);
-                return "motion field images unavailable";
-            }
+        if (!fgen::make_image(nw, nh, VK_FORMAT_R32_UINT, u, g_mv_field, &g_mv_field_view, "motion field")) {
+            fg_snap::bury_locked(g_mv_field, g_mv_field_view);
+            return "motion field image unavailable";
         }
         g_mv_field_w = nw;
         g_mv_field_h = nh;
@@ -1936,7 +1678,6 @@ const char* interpolate_vectors(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffe
     sp.p[1] = static_cast<float>(sv.ch);
     sp.p[2] = static_cast<float>(t);
     sp.p[3] = sv.reversed ? 1.0f : 0.0f;
-    if (late >= 0) fg_late::address_bits(late, &sp.p[4]);
     fgen::Push gp;
     gp.p[0] = static_cast<float>(ow);
     gp.p[1] = static_cast<float>(oh);
@@ -1946,28 +1687,24 @@ const char* interpolate_vectors(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffe
     gp.p[5] = interp ? 1.0f : 0.0f;
     // Sampling an sRGB view decodes to linear: the store through the UNORM storage view encodes again.
     gp.p[6] = srgb_to_unorm(cur->vk_img.format) != cur->vk_img.format ? 1.0f : 0.0f;
-    // Bindings 2 / 3: the other pairing's snapshot for the check (the same one again when there is none: unused then).
-    const bool has_alt = late >= 0 && alt.has_mv && alt.depth != VK_NULL_HANDLE && alt.mv != VK_NULL_HANDLE;
-    const uint32_t sbind[6] = {0, 1, 2, 3, 4, 5};
-    const VkDescriptorImageInfo sii[6] = {
+    gp.p[7] = sv.reversed ? 1.0f : 0.0f;
+    const uint32_t sbind[3] = {0, 1, 4};
+    const VkDescriptorImageInfo sii[3] = {
         {g_fi_nearest, sv.depth, VK_IMAGE_LAYOUT_GENERAL},
         {g_fi_nearest, sv.mv, VK_IMAGE_LAYOUT_GENERAL},
-        {g_fi_nearest, has_alt ? alt.depth : sv.depth, VK_IMAGE_LAYOUT_GENERAL},
-        {g_fi_nearest, has_alt ? alt.mv : sv.mv, VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, g_mv_field_view[0], VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, g_mv_field_view[1], VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, g_mv_field_view, VK_IMAGE_LAYOUT_GENERAL},
     };
-    const uint32_t gbind[6] = {1, 2, 3, 4, 5, 6};
+    const uint32_t gbind[6] = {0, 1, 2, 3, 4, 6};
     const VkDescriptorImageInfo gii[6] = {
+        {g_fi_nearest, sv.depth, VK_IMAGE_LAYOUT_GENERAL},
         {g_fi_nearest, sv.mv, VK_IMAGE_LAYOUT_GENERAL},
         {g_fi_linear, cur->array_view, tex_home_layout(cur)},
         interp ? VkDescriptorImageInfo{g_fi_linear, pv.view, pv.layout}
                : VkDescriptorImageInfo{g_fi_linear, cur->array_view, tex_home_layout(cur)},
-        {VK_NULL_HANDLE, g_mv_field_view[0], VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, g_mv_field_view[1], VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, g_mv_field_view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, out->storage_view, VK_IMAGE_LAYOUT_GENERAL},
     };
-    const VkDescriptorSet sset = fgen::write_set(fgen::kScatter, sbind, sii, 6);
+    const VkDescriptorSet sset = fgen::write_set(fgen::kScatter, sbind, sii, 3);
     const VkDescriptorSet gset = fgen::write_set(fgen::kGather, gbind, gii, 6);
 
     RecGuard rg(cb);
@@ -1977,24 +1714,21 @@ const char* interpolate_vectors(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffe
     if (interp && pv.tex) interp_to_home(cmd, pv.tex);
     interp_to_home(cmd, out);
     // The field: what the previous frame's gather read goes; cleared to 0 (= nothing landed).
-    VkImageMemoryBarrier fb[2]{};
-    for (int i = 0; i < 2; ++i) {
-        fb[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        fb[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        fb[i].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        fb[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        fb[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        fb[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        fb[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        fb[i].image = g_mv_field[i].image;
-        fb[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        g_mv_field[i].current_layout = VK_IMAGE_LAYOUT_GENERAL;
-    }
+    VkImageMemoryBarrier fb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    fb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    fb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    fb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    fb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    fb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    fb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    fb.image = g_mv_field.image;
+    fb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    g_mv_field.current_layout = VK_IMAGE_LAYOUT_GENERAL;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                         nullptr, 2, fb);
+                         nullptr, 1, &fb);
     const VkClearColorValue zero{};
     const VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    for (int i = 0; i < 2; ++i) vkCmdClearColorImage(cmd, g_mv_field[i].image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vkCmdClearColorImage(cmd, g_mv_field.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     // The clears and the frame's earlier writes (colour, the snapshot) before the scatter; earlier reads of the output
     // (the previous generated frame's composite) before the gather writes it.
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -2007,19 +1741,7 @@ const char* interpolate_vectors(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffe
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    if (late >= 0) fg_late::record_wait(cmd, late);
     fgen::dispatch(cmd, fgen::kScatter, sset, sp, sv.cw, sv.ch);
-    // Second run of the scatter (p2.x = 1): the winner of each x word writes its own y word, so the two components
-    // always come from one pixel (docs/optimization-audit-7.md, 2.4). Both runs read the same late parameters.
-    VkMemoryBarrier mbx{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mbx.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mbx.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mbx, 0,
-                         nullptr, 0, nullptr);
-    fgen::Push sp2 = sp;
-    sp2.p[8] = 1.0f;
-    fgen::dispatch(cmd, fgen::kScatter, sset, sp2, sv.cw, sv.ch);
-    if (late >= 0) fg_late::record_done(cmd, late);
     VkMemoryBarrier mb2{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb2.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -2045,7 +1767,6 @@ vk::VkAllocatedImage g_lsfg_target{};
 uint32_t g_lsfg_w = 0, g_lsfg_h = 0;
 std::atomic<const char*> g_lsfg_why{nullptr};  // why the last frame did not come from LSFG (status line)
 
-// (Since 0.1.209 the engine is the one chosen for frame generation: LSFG, WFG or Win-FG; the names stayed.)
 const char* interpolate_lsfg(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* cb) {
     if (!framegen::armed()) return "no frame generation engine is loaded in this run";
     CypMTLTexture* cur = f->color;
@@ -2064,10 +1785,9 @@ const char* interpolate_lsfg(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* 
             framegen::forget_targets();  // the engine's descriptor sets name the old view
         }
         g_lsfg_w = g_lsfg_h = 0;
-        // TRANSFER_DST: WFG writes its frame with a blit (LSFG and Win-FG from a compute shader).
+        // LSFG writes its frame from a compute shader (STORAGE); the copy into the output reads it (TRANSFER_SRC).
         if (fgen::make_image(w, h, VK_FORMAT_R8G8B8A8_UNORM,
-                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                              g_lsfg_target, nullptr, "LSFG target")) {
             g_lsfg_w = w;
             g_lsfg_h = h;
@@ -2097,9 +1817,8 @@ const char* interpolate_lsfg(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* 
         tb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;  // the last copy out of it read it last
         tb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         tb.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        tb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;  // (WFG: a blit)
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+        tb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
                              nullptr, 1, &tb);
         framegen::generate(cmd, 0, kLsfgTargetIndex, g_lsfg_target.image, g_lsfg_target.view, w, h);
         // Into the interpolator's output (bytes as they are: both hold display-encoded values).
@@ -2137,47 +1856,23 @@ const char* interpolate_lsfg(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* 
     cb->raster_owner = nullptr;
     if (gen == 0) {
         return "the engine is filling its history (the first frames after a start or a pause) or its pacer made no "
-               "frame (WFG: none below ~24 fps)";
+               "frame";
     }
     framegen::note_frame(1, 0);
     return nullptr;
 }
 
-// Extrapolation must not continue a turn the player has stopped (0.1.201; reported: "when you move the camera and let
-// go, it jerks back for a frame"). The generated frame continues the camera's last step - which came from the look
-// stick as it was about a game frame ago - and is shown after the real frame; when the stick was let go meanwhile, the
-// next real frame no longer turns and the picture jumps back by what the generated frame added. Returns how much of
-// the turn to continue: the share of the earlier deflection (the stick at the previous encode) that is still held now,
-// along its direction - 0 when let go or reversed, 1 when held as before or further. 1 when the earlier deflection was
-// inside the dead zone: the turn came from elsewhere (a vehicle, a scripted camera). The on-screen and a physical
-// controller both arrive through set_virtual_gamepad_state. Present thread.
-double look_follow() {
-    static float s_prev[2] = {0.0f, 0.0f};
-    const frameworks::VirtualGamepadState st = frameworks::current_virtual_gamepad_state();
-    const float px = s_prev[0], py = s_prev[1];
-    s_prev[0] = st.rx;
-    s_prev[1] = st.ry;
-    constexpr float kDead = 0.15f;
-    const float pm2 = px * px + py * py;
-    if (pm2 < kDead * kDead) return 1.0;
-    if (st.rx * st.rx + st.ry * st.ry < kDead * kDead) return 0.0;
-    return std::clamp(static_cast<double>(st.rx * px + st.ry * py) / static_cast<double>(pm2), 0.0, 1.0);
-}
-
 // Records the reprojection into the output texture. Returns nullptr when done, else why it could not run (nothing
-// recorded; the caller then copies the current frame). late (0.1.203, extrapolation): an fg_late slot the target camera
-// is read from (the next frame's when known in time), -1 = w.cur_to_mid. pv: the previous colour (interpolation).
+// recorded; the caller then copies the current frame). pv: the previous colour.
 const char* interpolate_reproject(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* cb, const CameraWarp& w,
-                                  bool extrapolate, const DepthSrc& ds, int late, const PrevSrc& pv) {
+                                  const DepthSrc& ds, const PrevSrc& pv) {
     CypMTLTexture* cur = f->color;
     CypMTLTexture* out = f->output;
-    // Extrapolation does not read the previous colour; the descriptor then points at the current one.
-    const bool use_prev = !extrapolate && pv.view != VK_NULL_HANDLE;
     if (cur->array_view == VK_NULL_HANDLE) return "color texture has no sampling view";
-    if (!extrapolate && !use_prev) return "no previous color texture";
+    if (pv.view == VK_NULL_HANDLE) return "no previous color texture";
     if (ds.view == VK_NULL_HANDLE) return "no depth texture";
     if (!out->storage || out->storage_view == VK_NULL_HANDLE) return "output is not a storage texture";
-    if ((use_prev && out->vk_img.image == pv.image) || (ds.live && out->vk_img.image == ds.live->vk_img.image)) {
+    if (out->vk_img.image == pv.image || (ds.live && out->vk_img.image == ds.live->vk_img.image)) {
         return "output is also an input";
     }
     if (!ensure_interp_pipeline()) return "reprojection pipeline unavailable";
@@ -2192,7 +1887,7 @@ const char* interpolate_reproject(CypMTLFXFrameInterpolator* f, CypMTLCommandBuf
     // Sampling an sRGB view decodes to linear: the store (through the UNORM storage view) encodes again, so the
     // output bytes are in the same encoding as the input's.
     pc.params[2] = srgb_to_unorm(cur->vk_img.format) != cur->vk_img.format ? 1.0f : 0.0f;
-    pc.params[3] = extrapolate ? 2.0f : 1.0f;  // 2 = reproject without the previous frame's colour
+    pc.params[3] = 1.0f;  // reproject + blend the previous frame's colour
     const uint32_t ow = std::max(1u, out->vk_img.width >> out->view_base_mip);
     const uint32_t oh = std::max(1u, out->vk_img.height >> out->view_base_mip);
     pc.sizes[0] = static_cast<float>(ow);
@@ -2200,13 +1895,12 @@ const char* interpolate_reproject(CypMTLFXFrameInterpolator* f, CypMTLCommandBuf
     pc.sizes[2] = ds.uv_scale[0];
     pc.sizes[3] = ds.uv_scale[1];
     pc.extra[0] = static_cast<float>(w.prev_weight);
-    if (late >= 0) fg_late::address_bits(late, &pc.extra[2]);
 
     RecGuard rg(cb);
     flush_compute_writes_locked(cb);
     VkCommandBuffer cmd = cb->cmd;
     interp_to_home(cmd, cur);
-    if (use_prev && pv.tex) interp_to_home(cmd, pv.tex);
+    if (pv.tex) interp_to_home(cmd, pv.tex);
     if (ds.live) interp_to_home(cmd, ds.live);
     interp_to_home(cmd, out);
 
@@ -2214,8 +1908,7 @@ const char* interpolate_reproject(CypMTLFXFrameInterpolator* f, CypMTLCommandBuf
     VkDescriptorSet set = g_fi_sets[slot];
     const VkDescriptorImageInfo ii[4] = {
         {g_fi_linear, cur->array_view, tex_home_layout(cur)},
-        use_prev ? VkDescriptorImageInfo{g_fi_linear, pv.view, pv.layout}
-                 : VkDescriptorImageInfo{g_fi_linear, cur->array_view, tex_home_layout(cur)},
+        {g_fi_linear, pv.view, pv.layout},
         {g_fi_nearest, ds.view, ds.layout},
         {VK_NULL_HANDLE, out->storage_view, VK_IMAGE_LAYOUT_GENERAL},
     };
@@ -2245,9 +1938,7 @@ const char* interpolate_reproject(CypMTLFXFrameInterpolator* f, CypMTLCommandBuf
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fi_pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fi_layout, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cmd, g_fi_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    if (late >= 0) fg_late::record_wait(cmd, late);
     vkCmdDispatch(cmd, (ow + 7) / 8, (oh + 7) / 8, 1);
-    if (late >= 0) fg_late::record_done(cmd, late);
     cb->compute_desc_bound = false;
     cenc_finish_dispatch(cmd);
     if (bc_wanted(cb)) {
@@ -2303,13 +1994,12 @@ void interpolate_encode(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* cb) {
                  static_cast<unsigned long long>(n), cols(f->world_to_view, wv, sizeof(wv)),
                  cols(f->view_to_clip, vc, sizeof(vc)));
     }
-    const bool reset = f->reset;
+    // Back from the background (apply_surface_changes): the previous frame is from before it, treated as the game's own
+    // history reset.
+    const bool reset = f->reset || g_fg_stale_game.exchange(false, std::memory_order_relaxed);
     f->reset = false;
     game_fg::note_encode(now, f->delta_time);
     fg_snap::register_interp(f);  // after note_encode: the snapshots run while the frame generation is active
-    // This frame's camera settles the previous extrapolated frame's (fg_late, 0.1.203) - before anything that returns.
-    fg_late::finish(f, f->has_world_to_view && f->has_view_to_clip && !reset, f->world_to_view, f->view_to_clip,
-                    f->delta_time);
 
     static std::atomic<uint32_t> s_err{0};
     auto fail = [&](const char* why) {
@@ -2324,16 +2014,12 @@ void interpolate_encode(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* cb) {
     if (!dst || dst->vk_img.image == VK_NULL_HANDLE) return fail("no output texture");
     if (src->vk_img.image == dst->vk_img.image) return fail("color and output are the same image");
 
-    // The generator of this frame (0.1.201, set_game_fg): LSFG always interpolates; the others follow the player's
-    // choice. The pacer orders the game's pair by this frame's mode.
-    // `ahead`: extrapolation - how far past the current frame; interpolation (the MetalFX behaviour, the default since
-    // 0.1.202) - how far back from it towards the previous frame, at the time the generated frame is shown.
+    // The generator of this frame (0.1.201, set_game_fg). Every generator interpolates (the MetalFX behaviour; the
+    // extrapolation mode was removed in 0.1.235): `back` - how far back from the current frame towards the previous one
+    // the generated frame lies, at the time it is shown.
     const uint32_t engine = game_fg::g_engine.load(std::memory_order_relaxed);
     const bool lsfg = engine == game_fg::kEngineLsfg;
-    const bool extrapolate = !lsfg && game_fg::g_user_extrapolate.load(std::memory_order_relaxed);
-    game_fg::g_extrapolate.store(extrapolate, std::memory_order_relaxed);
-    const double ahead = extrapolate ? game_fg::extrapolation_fraction(f->delta_time) : game_fg::interpolation_back();
-    const double look = extrapolate ? look_follow() : 1.0;
+    const double back = game_fg::interpolation_back();
 
     // The camera of this frame; it becomes the previous one for the next encode whatever happens below.
     const bool has_cam = f->has_world_to_view && f->has_view_to_clip;
@@ -2345,7 +2031,7 @@ void interpolate_encode(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* cb) {
         cam_why = "history reset by the game";
     } else if (!f->has_prev) {
         cam_why = "first frame of this interpolator";
-    } else if (!camera_warp(f, warp, extrapolate, ahead, ahead * look)) {
+    } else if (!camera_warp(f, warp, back)) {
         cam_why = warp.why;
     }
     // A cut (or odd matrices) between the frames: no generator has anything to go on.
@@ -2355,28 +2041,14 @@ void interpolate_encode(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* cb) {
         std::memcpy(f->prev_view_to_clip, f->view_to_clip, sizeof(f->view_to_clip));
     }
     f->has_prev = has_cam;
-    // The depth / motion snapshot of this frame (0.1.205: by the scaler encode it pairs with) and the other pairing's,
-    // which the scatter checks against it.
-    fg_snap::View sv, sva;
-    const bool snap = fg_snap::lookup(f, n, src->vk_img.image, sv, &sva);
+    // When MetalFX Upscaler is off (FSR 2.1 / XeSS / TAA / no upscaler), snapshot depth + the velocity render pass's
+    // RG16Float motion-vector texture (0x15eab19c) now so the motion-vector scatter + gather pipeline runs here too.
+    fg_snap::from_interpolator(f, cb, n);
+    // The depth / motion snapshot of this frame.
+    fg_snap::View sv;
+    const bool snap = fg_snap::lookup(f, n, src->vk_img.image, sv);
     // The previous colour of interpolation: our copy of the last encode's (0.1.205), else the game's texture.
     const PrevSrc pv = prev_source(f, n, reset);
-    // Extrapolation (0.1.203): a slot for the camera the frame is seen from, filled with the predicted one now; the next
-    // encode puts the next frame's camera there if the GPU has not got to the frame yet (fg_late). Interpolation
-    // (0.1.205): a slot that only carries the camera's motion to the scatter's check of the snapshot pairing.
-    int late = -1;
-    bool late_used = false;
-    const float proj_near = f->view_to_clip[14];
-    const float near_plane = proj_near > 0.0f ? proj_near : f->near_plane;
-    const uint32_t alt_cw = sva.has_mv ? sva.cw : 0, alt_ch = sva.has_mv ? sva.ch : 0;
-    if (extrapolate && !cam_why) {
-        late = fg_late::acquire(warp.cur_to_mid, warp.cur_to_prev, static_cast<float>(-ahead), near_plane, kNearFieldM,
-                                fg_late::kWait, alt_cw, alt_ch);
-    } else if (!extrapolate && !lsfg && !cam_why && engine != game_fg::kEngineCamera && snap && sv.has_mv &&
-               sv.reversed && sv.tagged) {
-        late = fg_late::acquire(warp.cur_to_mid, warp.cur_to_prev, static_cast<float>(ahead), near_plane, kNearFieldM,
-                                fg_late::kCheck, alt_cw, alt_ch);
-    }
 
     uint32_t made = 0;  // game_fg::Engine of what made the frame, 0 = a copy
     const char* why_copy = nullptr;
@@ -2403,13 +2075,9 @@ void interpolate_encode(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* cb) {
             }
         }
         if (!made && engine != game_fg::kEngineCamera && snap && sv.has_mv) {
-            // The scatter splits camera and own motion with reversed-Z depth only (the near field is distance = near / z).
-            const int vl = sv.reversed ? late : -1;
-            const char* why =
-                interpolate_vectors(f, cb, sv, extrapolate, extrapolate ? -ahead * look : ahead, vl, sva, pv);
+            const char* why = interpolate_vectors(f, cb, sv, back, pv);
             if (!why) {
                 made = game_fg::kEngineVectors;
-                late_used = vl >= 0;
             } else {
                 note_fallback("motion vectors", why);
             }
@@ -2421,37 +2089,23 @@ void interpolate_encode(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* cb) {
             if (cam_why) {
                 why_copy = cam_why;
             } else {
-                // The check slot of interpolation is the scatter's only.
-                const int rl = extrapolate ? late : -1;
-                why_copy = interpolate_reproject(f, cb, warp, extrapolate, depth_source(f, snap ? &sv : nullptr), rl, pv);
-                if (!why_copy) {
-                    made = game_fg::kEngineCamera;
-                    late_used = rl >= 0;
-                }
+                why_copy = interpolate_reproject(f, cb, warp, depth_source(f, snap ? &sv : nullptr), pv);
+                if (!why_copy) made = game_fg::kEngineCamera;
             }
         }
     }
-    if (late >= 0) {
-        if (!late_used) {
-            fg_late::cancel(late);
-        } else if (extrapolate) {
-            fg_late::arm(late, f, f->world_to_view, f->view_to_clip, now);
-        }  // a recorded check slot is free again once the GPU has set its `done`
-    }
     // Interpolation reads this frame's colour as the previous one at the next encode (fg_hist).
-    if (!extrapolate && (made == game_fg::kEngineVectors || made == game_fg::kEngineCamera)) {
+    if (made == game_fg::kEngineVectors || made == game_fg::kEngineCamera) {
         (pv.own ? game_fg::g_prev_own : game_fg::g_prev_game).fetch_add(1, std::memory_order_relaxed);
     }
     auto remember = [&] {
-        if (!extrapolate && !lsfg) fg_hist::remember(f, cb, n);
+        if (!lsfg) fg_hist::remember(f, cb, n);
     };
     if (made) {
         game_fg::g_made[made].fetch_add(1, std::memory_order_relaxed);
         game_fg::g_last_made.store(made, std::memory_order_relaxed);
-        game_fg::g_last_extrapolated.store(extrapolate, std::memory_order_relaxed);
-        if (extrapolate && look < 0.999) game_fg::g_look_cuts.fetch_add(1, std::memory_order_relaxed);
         game_fg::trace_camera(game_fg::current_frame(), cam_why ? 0.0 : warp.move_m, cam_why ? 0.0 : warp.angle_deg,
-                              extrapolate ? ahead * look : -ahead);
+                              back);
         g_stat_mtlfx_interp_warped.fetch_add(1, std::memory_order_relaxed);
         if (n < 6 || (n & 511) == 0) {
             static const char* const kBy[game_fg::kEngines] = {"copy", "camera reprojection", "motion vectors", "LSFG"};
@@ -2462,16 +2116,14 @@ void interpolate_encode(CypMTLFXFrameInterpolator* f, CypMTLCommandBuffer* cb) {
                 std::snprintf(sd, sizeof(sd), "%s (scaler encode %llu)", sv.tagged ? "of its own frame" : "newest",
                               static_cast<unsigned long long>(sv.index));
             }
-            CYP_LOGI(kTag, "MTLFX frame interpolation #%llu: made by %s, %s (%.2f of the step, turn continued %.2f; "
-                     "turn %.2f deg, move %.3f m between the frames; present step %.1f ms) | depth/motion snapshot: %s | "
-                     "previous colour: %s",
-                     static_cast<unsigned long long>(n), kBy[made],
-                     extrapolate ? "ahead of the real frame" : "between the frames, back from the real one", ahead, look,
-                     cam_why ? 0.0 : warp.angle_deg, cam_why ? 0.0 : warp.move_m,
-                     static_cast<double>(game_fg::present_step_ns()) / 1e6, sd,
-                     extrapolate || made == game_fg::kEngineLsfg ? "not read"
-                     : pv.own                                    ? "our copy of the last frame"
-                                                                 : "the game's texture");
+            CYP_LOGI(kTag, "MTLFX frame interpolation #%llu: made by %s, between the frames, back from the real one "
+                     "(%.2f of the step; turn %.2f deg, move %.3f m between the frames; present step %.1f ms) | "
+                     "depth/motion snapshot: %s | previous colour: %s",
+                     static_cast<unsigned long long>(n), kBy[made], back, cam_why ? 0.0 : warp.angle_deg,
+                     cam_why ? 0.0 : warp.move_m, static_cast<double>(game_fg::present_step_ns()) / 1e6, sd,
+                     made == game_fg::kEngineLsfg ? "not read"
+                     : pv.own                     ? "our copy of the last frame"
+                                                  : "the game's texture");
         }
         remember();
         return;
@@ -2540,6 +2192,8 @@ namespace {  // the same unnamed namespace as their declarations in metal_runtim
 bool fg_snap_on() { return mtlfx::fg_snap::active(); }
 bool fg_snap_watched(VkImage img) { return mtlfx::fg_snap::watched(img); }
 void fg_snap_tag(CypMTLCommandBuffer* cb, VkImage color) { mtlfx::fg_snap::tag_color(cb, color); }
+void fg_snap_note_velocity(CypMTLTexture* depth, CypMTLTexture* motion) { mtlfx::fg_snap::note_velocity(depth, motion); }
+void fg_snap_note_velocity_viewport(uint32_t cw, uint32_t ch) { mtlfx::fg_snap::note_velocity_viewport(cw, ch); }
 }  // namespace
 
 std::string game_fg_status_text() {
@@ -2550,7 +2204,7 @@ std::string game_fg_status_text() {
         total += made[i];
     }
     if (total == 0) return "";
-    // The fourth generator is the frame generation engine chosen by the player (LSFG, WFG, Win-FG; 0.1.209).
+    // The fourth generator is LSFG (WFG and Win-FG could take its place 0.1.209-0.1.234).
     static const char* const kNow[game_fg::kEngines] = {"frame copy (nothing to generate)", "from the camera",
                                                         "from the game's motion vectors", nullptr};
     const uint32_t last = game_fg::g_last_made.load(std::memory_order_relaxed);
@@ -2558,9 +2212,7 @@ std::string game_fg_status_text() {
     char buf[320];
     int len = std::snprintf(buf, sizeof(buf), "Now: %s%s. Total: camera %llu, vectors %llu, %s %llu, copies %llu",
                             last == game_fg::kEngineLsfg ? fg_name : kNow[last < game_fg::kEngines ? last : 0],
-                            last == 0 ? ""
-                            : game_fg::g_last_extrapolated.load(std::memory_order_relaxed) ? ", extrapolated"
-                                                                                           : ", in between",
+                            last == 0 ? "" : ", in between",
                             static_cast<unsigned long long>(made[1]), static_cast<unsigned long long>(made[2]), fg_name,
                             static_cast<unsigned long long>(made[3]), static_cast<unsigned long long>(made[0]));
     if (game_fg::g_engine.load(std::memory_order_relaxed) == game_fg::kEngineLsfg && last != game_fg::kEngineLsfg) {

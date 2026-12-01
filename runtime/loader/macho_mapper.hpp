@@ -18,6 +18,15 @@ struct MappedSegment {
     uint32_t initprot = 0;
 };
 
+// What mapping an image kept out of anonymous memory (DyldRuntime::load_image logs the sum).
+struct ImageMemoryStats {
+    size_t file_size = 0;              // the whole file (every slice of a fat file)
+    bool file_mapped = false;          // read through a read-only file mapping; false: read into the heap
+    bool file_released = false;        // let go once the segments were mapped; false: kept with the image
+    size_t linkedit_size = 0;          // __LINKEDIT bytes in the file
+    size_t linkedit_file_backed = 0;   // of them mapped from the file; the rest was copied into anonymous memory
+};
+
 struct LoadedImage {
     uint64_t id = 0;
     ParsedImage parsed;
@@ -27,8 +36,12 @@ struct LoadedImage {
     uint64_t min_vm = 0;
     intptr_t slide = 0;
     bool initialized = false;
+    // The resolver holds views of export names inside this image's __LINKEDIT while it is being bound: if the
+    // load fails then, the span stays mapped (leaked) instead of leaving the resolver's keys dangling.
+    bool keep_span_mapped = false;
     std::vector<MappedSegment> mapped_segments;
     TlsTemplate tls_template{};
+    ImageMemoryStats memory{};
 
     ~LoadedImage();
     LoadedImage() = default;

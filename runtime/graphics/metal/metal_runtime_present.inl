@@ -324,7 +324,7 @@ void draw_pass(VkCommandBuffer cmd, const PassObjs& po, VkFramebuffer fb, VkExte
 // is rotated_extent(rot, ext)). `upscale`: the picture is enlarged and the launcher's upscaler may run. With a
 // rotation and no upscaler the picture is drawn with the plain bilinear copy shader (a blit cannot turn it).
 bool record(CypMTLCommandBuffer* cb, CypMTLTexture* src, VkImageView swap_view, VkExtent2D ext, int32_t ox, int32_t oy,
-            uint32_t dw, uint32_t dh, uint32_t rot, bool upscale) {
+            uint32_t dw, uint32_t dh, uint32_t rot, bool upscale) CYP_REQUIRES(g_vk_cmd_mtx) {
     uint32_t mode = upscale ? g_present_mode.load(std::memory_order_relaxed) : 0;
     if (mode != 1 && mode != 2) mode = rot != 0 ? 3 : 0;
     if (mode == 0 || src->array_view == VK_NULL_HANDLE || !ensure_base()) return false;
@@ -460,7 +460,7 @@ bool record(CypMTLCommandBuffer* cb, CypMTLTexture* src, VkImageView swap_view, 
 // `src` is the drawable's offscreen texture, or (frame generation) a generated frame of the same size on its way
 // into a swapchain image of its own.
 void record_composite_into(CypMTLCommandBuffer* cb, CypMTLTexture* src, uint32_t image_index, VkImage swap_image,
-                           VkExtent2D ext, uint64_t drawable_id) {
+                           VkExtent2D ext, uint64_t drawable_id) CYP_REQUIRES(g_vk_cmd_mtx) {
     if (!cb || cb->cmd == VK_NULL_HANDLE || !src || src->vk_img.image == VK_NULL_HANDLE ||
         swap_image == VK_NULL_HANDLE) {
         return;
@@ -608,7 +608,7 @@ void record_composite_into(CypMTLCommandBuffer* cb, CypMTLTexture* src, uint32_t
     src->vk_img.current_layout = src_home;
 }
 
-void record_drawable_composite(CypMTLCommandBuffer* cb, CypCAMetalDrawable* d) {
+void record_drawable_composite(CypMTLCommandBuffer* cb, CypCAMetalDrawable* d) CYP_REQUIRES(g_vk_cmd_mtx) {
     record_composite_into(cb, d->texture, d->image_index, d->swap_image, d->swap_extent, d->drawable_id);
 }
 
@@ -620,12 +620,9 @@ void record_drawable_composite(CypMTLCommandBuffer* cb, CypCAMetalDrawable* d) {
 // first and frame N itself a fraction of the frame period later (fg_pacer): interpolation costs one output interval
 // of latency by construction.
 //
-// vkAcquireNextImageKHR and vkQueuePresentKHR must not run at once on one swapchain. Presents come from the
-// presenting thread and, with frame generation (LSFG or the game's own), from the pacer thread on its own schedule, so
-// g_swapchain_op_mtx serialises the two, and the drawable's acquire always polls with a short timeout instead of
-// blocking inside the lock: a present waiting for the lock (which is what frees an image) runs between the attempts.
-std::mutex g_swapchain_op_mtx;
-
+// The drawable's swapchain image, under g_swapchain_op_mtx (defined with the surface state in metal_runtime.cpp: it
+// also covers swapchain changes), in short attempts: a present waiting for the lock (which is what frees an image)
+// runs between them.
 bool acquire_drawable_image(uint32_t& idx, VkSemaphore sem, VkResult& res) {
     for (;;) {
         {
@@ -715,6 +712,8 @@ bool ensure_targets(uint32_t w, uint32_t h) {
 void plan(CypMTLCommandBuffer* cb, Frame& out) {
     CypCAMetalDrawable* d = cb->pending_present;
     if (!d || !d->composite || !framegen::armed()) return;
+    // Back from the background: the engine's last frame is from before it (apply_surface_changes).
+    if (g_fg_stale_present.exchange(false, std::memory_order_relaxed)) framegen::reset_history();
     {
         // The game's own frame generation is running: its presents already alternate generated and real frames, and
         // generating more from them would make frames out of generated frames. LSFG stays out until it stops, then
@@ -750,9 +749,8 @@ void plan(CypMTLCommandBuffer* cb, Frame& out) {
     VkDevice dev = g_vk->device();
     const int64_t budget_ns = framegen::display_period_ns() + 1'000'000;
     for (uint32_t got = 0; got < planned; ++got) {
-        VkSemaphoreCreateInfo smci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        VkSemaphore sem = VK_NULL_HANDLE;
-        if (vkCreateSemaphore(dev, &smci, nullptr, &sem) != VK_SUCCESS) break;
+        const VkSemaphore sem = acquire_semaphore(dev);  // reused or new (R6)
+        if (sem == VK_NULL_HANDLE) break;
         uint32_t idx = 0;
         VkResult res = VK_SUCCESS;
         bool acquired = false;
@@ -783,7 +781,7 @@ void plan(CypMTLCommandBuffer* cb, Frame& out) {
 
 // Under the recording lock (cb_commit_locked): the engine's passes for drawable `d` (about to be composited by the
 // caller) and, for every swapchain image plan() acquired, the generated frame composited into it.
-void record(CypMTLCommandBuffer* cb, CypCAMetalDrawable* d, Frame& out) {
+void record(CypMTLCommandBuffer* cb, CypCAMetalDrawable* d, Frame& out) CYP_REQUIRES(g_vk_cmd_mtx) {
     if (!out.engine_fed) return;
     CypMTLTexture* src = d->texture;
     const uint32_t got = out.count;
@@ -819,11 +817,10 @@ void record(CypMTLCommandBuffer* cb, CypCAMetalDrawable* d, Frame& out) {
         tb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         tb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         tb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-        // LSFG and Win-FG write the target from a compute shader, WFG with a blit.
-        tb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        // LSFG writes the target from a compute shader.
+        tb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                             nullptr, 1, &tb);
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &tb);
         framegen::generate(cb->cmd, g, g, t.img.image, t.img.view, w, h);
         t.tex->vk_img.current_layout = VK_IMAGE_LAYOUT_GENERAL;
         // Its writes are waited for by the composite's own first barrier (GENERAL -> read, all stages, shader and

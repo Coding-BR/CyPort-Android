@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include "../loader/symbol_resolver.hpp"
 
@@ -49,6 +51,34 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st);
 // The state last set (any thread): what the player holds now, whether or not the game has read it yet. Used by the
 // game frame generation (metal_runtime_mtlfx.inl), which must not continue a camera turn the player has let go of.
 VirtualGamepadState current_virtual_gamepad_state();
+
+// --- CoreFoundation object helpers (also used by frameworks_ext.cpp) ---------------------------------------------
+// String objects are host NSStrings (UTF-8 inside) and constant CFStrings in Apple's layout (8-bit or UTF-16, the
+// game's __cfstring literals and the runtime's own constants). CFString counts lengths and ranges in UTF-16 units.
+std::u16string utf8_to_utf16(std::string_view utf8);       // invalid bytes become U+FFFD
+std::string utf16_to_utf8(const char16_t* units, size_t n);  // unpaired surrogates become U+FFFD
+bool cf_is_string(const void* obj);
+// Contents of a string object; "" for nil and for any other object (logged once per class).
+std::string cf_string_utf8(const void* s);
+std::u16string cf_string_utf16(const void* s);
+void* cf_make_string(const std::string& utf8);  // new host NSString, +1
+// What the NSDictionary / CFDictionary shims store `key` under: a string's contents, any other object by identity
+// (Foundation would use -isEqual: / -hash; the game's keys are strings, others are logged once per class).
+std::string cf_dictionary_key(const void* key);  // numbers by value
+// Kind of a host Foundation / CF object (CFGetTypeID).
+enum class CfKind { kNull, kString, kData, kArray, kDictionary, kNumber, kBoolean, kOther };
+CfKind cf_kind_of(const void* obj);
+// Value of a number object: NSNumber, kCFBooleanTrue / False, the game's NSConstantIntegerNumber literals.
+struct CfNumberValue {
+    int64_t i = 0;
+    double f = 0.0;
+    bool is_float = false;
+    bool is_unsigned = false;  // `i` holds a uint64_t
+};
+bool cf_number_value(const void* obj, CfNumberValue* out);  // false: not a number object
+// "<what>: object %p of class X, called from game vm 0x..., thread ..." once per (what, class): for a CF / Foundation
+// shim handed an object it does not handle. `what` must be a string literal (it is part of the key).
+void cf_log_once_per_class(const char* what, const void* obj, const void* caller);
 
 // Registers CoreFoundation, Foundation, AppKit, CoreGraphics, IOKit,
 // QuartzCore, GameController, CoreHaptics, Audio stubs/shims strictly

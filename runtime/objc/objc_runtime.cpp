@@ -1,5 +1,8 @@
 #include "objc_runtime.hpp"
 
+#include <pthread.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -12,6 +15,13 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+
+// Fallback IMP for unimplemented selectors (assembly below): logs, then returns nil / 0 in x0, x1 and d0-d3.
+extern "C" void cyp_objc_unimplemented_sel();
+// Host libc++abi (the game's C++ frames already use it as ___gxx_personality_v0).
+extern "C" int __gxx_personality_v0(int, int, uint64_t, void*, void*);
+extern "C" void* __cxa_begin_catch(void* exception_object);
+extern "C" void __cxa_end_catch();
 
 // --- objc_msgSend method cache ------------------------------------------------------------------------------------
 // Until 0.1.78 every objc_msgSend (metal-cpp sends ~15-25k per frame from the game's render threads) took the global
@@ -81,13 +91,302 @@ std::vector<ImpCache*> g_imp_cache_retired;  // replaced tables (kept alive: rea
 std::atomic<uint64_t> g_imp_slow_lookups{0};
 std::atomic<uint64_t> g_imp_invalidations{0};
 std::atomic<uint64_t> g_imp_epoch{0};  // bumped by every invalidation (under g_imp_cache_mtx)
+// objc_msgSendSuper2 lookups (runtime audit O4): same table layout and rules as cyp_objc_imp_cache, keyed by
+// (ObjcSuper::super_class as the game passes it, SEL). Dropped together with the objc_msgSend cache, and filled only
+// on the new paths (see set_legacy_paths). Small first table: every invalidation retires the current one.
+std::atomic<ImpCache*> g_super_cache{nullptr};
+constexpr uint64_t kSuperCacheMinCapacity = 64;
+
+// --- A/B switch (set_legacy_paths, runtime audit O4 / O10) ---
+// Read on every hot path, so it sits alone on its cache line: the counters written next to it in .bss would
+// otherwise keep invalidating the line that every thread reads.
+struct alignas(64) LegacyPathsFlag {
+    std::atomic<bool> on{false};
+};
+LegacyPathsFlag g_legacy_paths;
+std::atomic<bool> g_legacy_paths_set{false};  // set_legacy_paths was called (register_objc_runtime stays quiet)
+inline bool legacy() { return g_legacy_paths.on.load(std::memory_order_relaxed); }
+
+// The main executable's mapping (register_macho_objc_metadata): host address - slide = game vm address.
+std::atomic<uintptr_t> g_main_span_start{0}, g_main_span_end{0};
+std::atomic<intptr_t> g_main_slide{0};
+
+// Game vm address of a host address inside the main executable, 0 outside it.
+uint64_t game_vm_of(const void* p) {
+    const auto u = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t lo = g_main_span_start.load(std::memory_order_relaxed);
+    const uintptr_t hi = g_main_span_end.load(std::memory_order_relaxed);
+    if (!lo || u < lo || u >= hi) return 0;
+    return static_cast<uint64_t>(static_cast<intptr_t>(u) - g_main_slide.load(std::memory_order_relaxed));
+}
+
+// "tid 'name'" of the calling thread, for log lines.
+struct ThreadLabel {
+    char text[48];
+    ThreadLabel() {
+        char name[32] = "?";
+        pthread_getname_np(pthread_self(), name, sizeof(name));
+        std::snprintf(text, sizeof(text), "%d '%s'", static_cast<int>(gettid()), name);
+    }
+};
+
+// Autorelease checkpoint statistics (log_object_stats).
+std::atomic<uint64_t> g_ckpt_hits{0}, g_ckpt_drained{0}, g_ckpt_with_pool{0};
+
+// --- Raw guest class -> host class without a lock (runtime audit O4) ---
+// normalize_class runs on every alloc, -class, isKindOfClass and slow lookup. Under g_raw_mtx each call did two atomic
+// read-modify-writes on the shared_mutex's one cache line, which every game thread shares (about 6000
+// NSAutoreleasePool alloc + release pairs per frame alone, each normalizing twice). The map only changes while an
+// image's ObjC metadata is registered, so it is mirrored into an open-addressing table that readers probe without a
+// lock, like the objc_msgSend cache: a slot is filled once (value first, then the key with a release store; a key that
+// is set again only gets a new value), a grown table is a fresh copy published with a release store, and replaced
+// tables are never freed (a reader may still be probing one; with doubling growth they add up to less than the live
+// table). Writers hold g_raw_mtx exclusively and update g_raw_class_map in the same critical section, so the legacy
+// path (which keeps reading the std::unordered_map) and this table always agree.
+constexpr uint64_t kRawMapMinCapacity = 1024;
+struct RawMapEntry {
+    std::atomic<uintptr_t> key;  // raw class / metaclass pointer, 0 = empty slot
+    std::atomic<ObjcClass*> value;
+};
+struct RawMap {
+    uint64_t mask;   // capacity - 1 (a power of two)
+    uint64_t shift;  // 64 - log2(capacity)
+    uint64_t count;  // filled slots (written under g_raw_mtx only)
+    RawMapEntry entries[1];
+};
+std::atomic<RawMap*> g_raw_map{nullptr};
+std::vector<RawMap*> g_raw_map_retired;  // replaced tables, kept alive for readers (written under g_raw_mtx)
+
+uint64_t raw_map_slot(const RawMap* m, uintptr_t key) { return ((key >> 3) * kImpHashMul) >> m->shift; }
+
+void raw_map_put(RawMap* m, uintptr_t key, ObjcClass* value) {
+    for (uint64_t i = raw_map_slot(m, key);; i = (i + 1) & m->mask) {
+        RawMapEntry& e = m->entries[i];
+        const uintptr_t k = e.key.load(std::memory_order_relaxed);
+        if (k == key) {
+            e.value.store(value, std::memory_order_release);
+            return;
+        }
+        if (k == 0) {
+            e.value.store(value, std::memory_order_relaxed);
+            e.key.store(key, std::memory_order_release);
+            ++m->count;
+            return;
+        }
+    }
+}
+
+// Caller holds g_raw_mtx exclusively (and writes g_raw_class_map in the same critical section).
+void raw_map_set_locked(const void* raw, ObjcClass* host) {
+    const auto key = reinterpret_cast<uintptr_t>(raw);
+    if (key == 0) return;
+    RawMap* m = g_raw_map.load(std::memory_order_relaxed);
+    if (!m || (m->count + 1) * 2 > m->mask + 1) {
+        // Grow (or create) at load factor 1/2, so a probe always meets an empty slot quickly.
+        const uint64_t cap = m ? (m->mask + 1) * 2 : kRawMapMinCapacity;
+        uint32_t bits = 0;
+        while ((1ULL << bits) < cap) ++bits;
+        auto* n = static_cast<RawMap*>(
+            std::calloc(1, offsetof(RawMap, entries) + sizeof(RawMapEntry) * (1ULL << bits)));
+        if (!n) {
+            // A missing entry would silently turn a guest class into a bogus host class: stop here, as alloc_object does.
+            CYP_LOGE(kTag, "calloc failed for the raw class map (%llu slots)", static_cast<unsigned long long>(cap));
+            std::abort();
+        }
+        n->mask = (1ULL << bits) - 1;
+        n->shift = 64 - bits;
+        if (m) {
+            for (uint64_t i = 0; i <= m->mask; ++i) {
+                const uintptr_t k = m->entries[i].key.load(std::memory_order_relaxed);
+                if (k) raw_map_put(n, k, m->entries[i].value.load(std::memory_order_relaxed));
+            }
+            g_raw_map_retired.push_back(m);
+        }
+        g_raw_map.store(n, std::memory_order_release);
+        m = n;
+    }
+    raw_map_put(m, key, host);
+}
+
+// Host class of a raw guest class / metaclass pointer; nullptr when `p` is none (a host class, an object, nil).
+ObjcClass* raw_map_find(const void* p) {
+    const RawMap* m = g_raw_map.load(std::memory_order_acquire);
+    if (!m || !p) return nullptr;
+    const auto key = reinterpret_cast<uintptr_t>(p);
+    for (uint64_t i = raw_map_slot(m, key);; i = (i + 1) & m->mask) {
+        const RawMapEntry& e = m->entries[i];
+        const uintptr_t k = e.key.load(std::memory_order_acquire);
+        if (k == key) return e.value.load(std::memory_order_acquire);
+        if (k == 0) return nullptr;
+    }
+}
 
 ObjcClass* normalize_class(void* ptr) {
     if (!ptr) return nullptr;
+    if (!legacy()) {
+        ObjcClass* host = raw_map_find(ptr);
+        return host ? host : static_cast<ObjcClass*>(ptr);
+    }
     std::shared_lock lock(g_raw_mtx);
     auto it = g_raw_class_map.find(ptr);
     if (it != g_raw_class_map.end()) return it->second;
     return static_cast<ObjcClass*>(ptr);
+}
+
+// Superclass link read without g_objc_mtx (isKindOfClass on the new paths). The links are written only while an
+// image's metadata is registered (register_macho_objc_metadata stores them with release), never torn on AArch64.
+ObjcClass* superclass_of(const ObjcClass* c) { return __atomic_load_n(&c->superclass, __ATOMIC_ACQUIRE); }
+
+// --- Per-thread statistics (runtime audit O4) ---
+// The object and autorelease counters were shared atomics: every alloc and release did two read-modify-writes on its
+// class's cache line (ObjcClass::live / created: the same line for every NSAutoreleasePool of every thread), every
+// pool push, autorelease and pool release one more on a g_ar_* counter. On the new paths each thread adds to its own
+// block instead (still an atomic add, but on a line no other thread writes, so it costs a few cycles and no cache-line
+// transfer) and log_object_stats sums the blocks. Blocks are never freed: they stay on g_stats_all, which the logger
+// walks without a lock, and the block of an exited thread goes to the next new thread, which keeps adding to the same
+// totals. An update that arrives after the owner gave its block back (a later thread-exit destructor releasing an
+// object) is still an atomic add, so two writers on one block lose nothing.
+enum StatId : unsigned {
+    kStArAdded,       // autoreleases that went into a pool (g_ar_added on the legacy paths)
+    kStArReleased,    // objects released by pool pops / checkpoint (g_ar_released)
+    kStArNoPool,      // autoreleases on a thread with no pool open (g_ar_no_pool)
+    kStArPushes,      // pools pushed (g_ar_pushes)
+    kStArIgnored,     // autoreleases ignored, class not pool-managed (g_ar_ignored)
+    kStPoolReused,    // NSAutoreleasePool objects taken from the thread's free list
+    kStPoolFresh,     // NSAutoreleasePool objects calloc'ed (free list empty)
+    kStSuperHits,     // objc_msgSendSuper2 lookups answered by g_super_cache
+    kStSuperMisses,   // objc_msgSendSuper2 lookups under g_objc_mtx
+    kStKindOf,        // -isKindOfClass: / objc_opt_isKindOfClass on the lock-free path
+    kStRvElided,      // objc_retainAutoreleasedReturnValue / claim took the callee's reference: no pool, no retain
+    kStRvNotManaged,  // objc_autoreleaseReturnValue of a class that is not pool-managed (no hand-off, see below)
+    kStRvOutside,     // objc_autoreleaseReturnValue returning outside the game image (our C++ called the method)
+    kStRvNoMarker,    // objc_autoreleaseReturnValue whose caller has no `mov x29, x29` after the call
+    kStRvStale,       // a hand-off that the next call did not claim (given to the pool instead)
+    kStCount
+};
+struct ClassStats {
+    std::atomic<int64_t> live{0};
+    std::atomic<uint64_t> created{0};
+    std::atomic<uint64_t> ignored{0};
+};
+constexpr uint32_t kClassStatsChunk = 128;   // classes per chunk (3 KiB, allocated when the thread first counts one)
+constexpr uint32_t kClassStatsChunks = 128;  // index limit 16384; a class past it keeps its shared atomics
+// Cache-line aligned, like the blocks: two threads' allocations never share a line.
+struct alignas(64) ClassStatsChunk {
+    ClassStats c[kClassStatsChunk];
+};
+struct alignas(64) ThreadStats {
+    std::atomic<uint64_t> n[kStCount]{};
+    std::atomic<ClassStatsChunk*> chunks[kClassStatsChunks]{};
+    ThreadStats* next_all = nullptr;   // registry link, set before the block is published on g_stats_all
+    ThreadStats* next_free = nullptr;  // free-list link (g_stats_mtx)
+};
+std::atomic<ThreadStats*> g_stats_all{nullptr};
+std::mutex g_stats_mtx;               // the free list below
+ThreadStats* g_stats_free = nullptr;  // blocks of exited threads
+std::atomic<uint32_t> g_next_stats_index{1};  // next ObjcClass::stats_index (0 = none)
+thread_local ThreadStats* t_stats = nullptr;  // trivially destructible: still valid during thread-exit destructors
+
+void note_thread_stats_attached();  // defined with PoolTls: its destructor gives the block back at thread exit
+
+ThreadStats* attach_thread_stats() {
+    ThreadStats* s = nullptr;
+    {
+        std::lock_guard lock(g_stats_mtx);
+        s = g_stats_free;
+        if (s) {
+            g_stats_free = s->next_free;
+            s->next_free = nullptr;
+        }
+    }
+    if (!s) {
+        s = new ThreadStats();
+        ThreadStats* head = g_stats_all.load(std::memory_order_relaxed);
+        do {
+            s->next_all = head;
+        } while (!g_stats_all.compare_exchange_weak(head, s, std::memory_order_release, std::memory_order_relaxed));
+    }
+    t_stats = s;
+    note_thread_stats_attached();
+    return s;
+}
+
+// Thread exit: the block goes to the free list. t_stats keeps pointing at it (see above: late adds stay exact).
+void detach_thread_stats() {
+    ThreadStats* s = t_stats;
+    if (!s) return;
+    std::lock_guard lock(g_stats_mtx);
+    s->next_free = g_stats_free;
+    g_stats_free = s;
+}
+
+inline ThreadStats* thread_stats() {
+    ThreadStats* s = t_stats;
+    return s ? s : attach_thread_stats();
+}
+inline void stat_add(StatId id, uint64_t v = 1) { thread_stats()->n[id].fetch_add(v, std::memory_order_relaxed); }
+// The shared counter on the legacy paths, the thread's block otherwise.
+inline void count_event(StatId id, std::atomic<uint64_t>& shared, uint64_t v = 1) {
+    if (legacy()) {
+        shared.fetch_add(v, std::memory_order_relaxed);
+    } else {
+        stat_add(id, v);
+    }
+}
+uint64_t stat_total(StatId id) {
+    uint64_t sum = 0;
+    for (const ThreadStats* s = g_stats_all.load(std::memory_order_acquire); s; s = s->next_all) {
+        sum += s->n[id].load(std::memory_order_relaxed);
+    }
+    return sum;
+}
+
+// The calling thread's counters of `cls`, nullptr when the class has no index (it then uses its shared atomics).
+ClassStats* class_stats(const ObjcClass* cls) {
+    const uint32_t idx = cls->stats_index;
+    if (idx == 0 || idx >= kClassStatsChunk * kClassStatsChunks) return nullptr;
+    std::atomic<ClassStatsChunk*>& slot = thread_stats()->chunks[idx / kClassStatsChunk];
+    ClassStatsChunk* chunk = slot.load(std::memory_order_acquire);
+    if (!chunk) {
+        // Normally only the owner writes here; the CAS covers a late writer on a block handed to a new thread.
+        auto* fresh = new ClassStatsChunk();
+        if (slot.compare_exchange_strong(chunk, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            chunk = fresh;
+        } else {
+            delete fresh;
+        }
+    }
+    return &chunk->c[idx % kClassStatsChunk];
+}
+
+void count_object_created(ObjcClass* cls) {
+    if (!legacy()) {
+        if (ClassStats* cs = class_stats(cls)) {
+            cs->live.fetch_add(1, std::memory_order_relaxed);
+            cs->created.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    cls->live.fetch_add(1, std::memory_order_relaxed);
+    cls->created.fetch_add(1, std::memory_order_relaxed);
+}
+void count_object_freed(ObjcClass* cls) {
+    if (!legacy()) {
+        if (ClassStats* cs = class_stats(cls)) {
+            cs->live.fetch_sub(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    cls->live.fetch_sub(1, std::memory_order_relaxed);
+}
+void count_autorelease_ignored(ObjcClass* cls) {
+    if (!legacy()) {
+        if (ClassStats* cs = class_stats(cls)) {
+            cs->ignored.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    cls->autorelease_ignored.fetch_add(1, std::memory_order_relaxed);
 }
 
 uint64_t imp_slot(const ImpCache* c, uintptr_t isa, uintptr_t sel) {
@@ -124,15 +423,17 @@ void imp_cache_put_locked(ImpCache* c, uintptr_t isa, uintptr_t sel, uintptr_t i
 }
 
 // `epoch` is g_imp_epoch read before the lookup that produced `imp`: a method registered (or classes linked) while
-// that lookup ran bumps the epoch, and the possibly stale result is then not cached.
-void imp_cache_insert(uintptr_t isa, uintptr_t sel, uintptr_t imp, uint64_t epoch) {
+// that lookup ran bumps the epoch, and the possibly stale result is then not cached. `table` is cyp_objc_imp_cache or
+// g_super_cache.
+void imp_cache_insert_into(std::atomic<ImpCache*>& table, uint64_t min_capacity, uintptr_t isa, uintptr_t sel,
+                           uintptr_t imp, uint64_t epoch) {
     if (isa == 0 || sel == 0 || imp == 0) return;
     std::lock_guard lock(g_imp_cache_mtx);
     if (g_imp_epoch.load(std::memory_order_relaxed) != epoch) return;
-    ImpCache* c = cyp_objc_imp_cache.load(std::memory_order_relaxed);
+    ImpCache* c = table.load(std::memory_order_relaxed);
     if (!c || (c->count + 1) * 2 > c->mask + 1) {
         // Grow (or create): keep the load factor <= 1/2, so a probe always meets an empty slot quickly.
-        const uint64_t cap = c ? (c->mask + 1) * 2 : kImpCacheMinCapacity;
+        const uint64_t cap = c ? (c->mask + 1) * 2 : min_capacity;
         ImpCache* n = new_imp_cache(cap);
         if (!n) return;
         if (c) {
@@ -145,13 +446,28 @@ void imp_cache_insert(uintptr_t isa, uintptr_t sel, uintptr_t imp, uint64_t epoc
             }
             g_imp_cache_retired.push_back(c);
         }
-        cyp_objc_imp_cache.store(n, std::memory_order_release);
+        table.store(n, std::memory_order_release);
         c = n;
     }
     imp_cache_put_locked(c, isa, sel, imp);
 }
 
-// Method tables or class links changed: every cached lookup may be stale.
+void imp_cache_insert(uintptr_t isa, uintptr_t sel, uintptr_t imp, uint64_t epoch) {
+    imp_cache_insert_into(cyp_objc_imp_cache, kImpCacheMinCapacity, isa, sel, imp, epoch);
+}
+
+// The C++ twin of the probe in cyp_objc_msgSend: the cached IMP of (key, sel), 0 on a miss. Lock-free; entries are
+// published before their key (release), which is read with acquire.
+uintptr_t imp_cache_probe(const ImpCache* c, uintptr_t key, uintptr_t sel) {
+    for (uint64_t i = imp_slot(c, key, sel);; i = (i + 1) & c->mask) {
+        const ImpCacheEntry& e = c->entries[i];
+        const uintptr_t k = e.isa.load(std::memory_order_acquire);
+        if (k == 0) return 0;
+        if (k == key && e.sel.load(std::memory_order_relaxed) == sel) return e.imp.load(std::memory_order_relaxed);
+    }
+}
+
+// Method tables or class links changed: every cached lookup may be stale (objc_msgSend and objc_msgSendSuper2 alike).
 void imp_cache_invalidate() {
     std::lock_guard lock(g_imp_cache_mtx);
     g_imp_epoch.fetch_add(1, std::memory_order_relaxed);
@@ -160,30 +476,11 @@ void imp_cache_invalidate() {
         g_imp_cache_retired.push_back(c);
         g_imp_invalidations.fetch_add(1, std::memory_order_relaxed);
     }
+    if (ImpCache* s = g_super_cache.exchange(nullptr, std::memory_order_acq_rel)) g_imp_cache_retired.push_back(s);
 }
 
-// Fallback IMP for unimplemented selectors: logs once per (class, sel) and returns 0. Cached like any IMP, so it
-// runs on every such message: the "already logged" check must stay cheap (pointer pair, no string building).
-uintptr_t unimplemented_sel_fallback(void* self, SEL op) {
-    struct PairHash {
-        size_t operator()(const std::pair<const void*, const void*>& p) const noexcept {
-            return std::hash<const void*>{}(p.first) * 31 ^ std::hash<const void*>{}(p.second);
-        }
-    };
-    static std::mutex s_warn_mtx;
-    static std::unordered_set<std::pair<const void*, const void*>, PairHash> s_warned;
-    const ObjcClass* cls = self ? static_cast<ObjcObject*>(self)->isa : nullptr;
-    bool first = false;
-    {
-        std::lock_guard lock(s_warn_mtx);
-        first = s_warned.size() < 4096 && s_warned.insert({cls, op}).second;
-    }
-    if (first) {
-        const char* cls_name = (cls && cls->name) ? cls->name : "<nil>";
-        CYP_LOGW(kTag, "Unimplemented ObjC selector: [%s %s]", cls_name, op ? op : "<null>");
-    }
-    return 0;
-}
+// The IMP that unimplemented selectors resolve to (cyp_objc_unimplemented_sel, cached like any IMP).
+IMP unimplemented_imp() { return reinterpret_cast<IMP>(&cyp_objc_unimplemented_sel); }
 
 }  // namespace
 
@@ -220,12 +517,14 @@ ObjcClass* register_class(const char* name, ObjcClass* superclass, size_t instan
     meta->superclass = superclass ? superclass->isa : g_ns_object_meta;
     meta->isa = g_ns_object_meta ? g_ns_object_meta : meta;
     meta->instance_size = sizeof(ObjcClass);
+    meta->stats_index = g_next_stats_index.fetch_add(1, std::memory_order_relaxed);
 
     auto* cls = new ObjcClass();
     cls->name = meta->name;
     cls->isa = meta;
     cls->superclass = superclass;
     cls->instance_size = instance_size;
+    cls->stats_index = g_next_stats_index.fetch_add(1, std::memory_order_relaxed);
 
     g_classes.emplace(cls->name, cls);
     return cls;
@@ -279,7 +578,7 @@ ObjcClass* rt_lookup_class_logged(const char* name) {
 }
 
 ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes) {
-    cls = normalize_class(cls);  // shared lock on the raw-class map only
+    cls = normalize_class(cls);  // raw guest class -> host class (lock-free on the new paths)
     size_t cls_sz = cls ? cls->instance_size : sizeof(ObjcObject);
     if (cls_sz > 64ULL * 1024 * 1024) {
         CYP_LOGE(kTag, "Suspicious instance_size=%zu for class %p (%s), clamping",
@@ -297,10 +596,7 @@ ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes) {
     hdr->refcount.store(1, std::memory_order_relaxed);
     hdr->dtor = nullptr;
     hdr->cls = cls;
-    if (cls) {
-        cls->live.fetch_add(1, std::memory_order_relaxed);
-        cls->created.fetch_add(1, std::memory_order_relaxed);
-    }
+    if (cls) count_object_created(cls);
     auto* obj = reinterpret_cast<ObjcObject*>(raw + sizeof(HostObjHeader));
     obj->isa = cls;
     return obj;
@@ -311,7 +607,53 @@ bool is_valid_heap_objc_ptr(const void* p) {
     uintptr_t u = reinterpret_cast<uintptr_t>(p) & 0x00FFFFFFFFFFFFFFULL;
     return u >= 0x10000ULL && (u & 0x7ULL) == 0;
 }
+HostObjHeader* header_of(ObjcObject* obj) {
+    return reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
+}
 }  // namespace
+
+// Logging half of cyp_objc_unimplemented_sel: once per (class, selector), with the guest call site (objc_msgSend
+// branches to the IMP, so the stub's LR is the instruction after the caller's bl) and the thread. Runs on every such
+// message, so the "already logged" check stays cheap (pointer pair, no string building). The receiver is checked
+// before its isa is read: the slow path also hands this IMP to receivers that are no heap object at all.
+extern "C" void cyp_objc_log_unimplemented(void* self, SEL op, void* caller) {
+    struct PairHash {
+        size_t operator()(const std::pair<const void*, const void*>& p) const noexcept {
+            return std::hash<const void*>{}(p.first) * 31 ^ std::hash<const void*>{}(p.second);
+        }
+    };
+    static std::mutex s_warn_mtx;
+    static std::unordered_set<std::pair<const void*, const void*>, PairHash> s_warned;
+    const bool valid = is_valid_heap_objc_ptr(self);
+    const ObjcObject* obj = static_cast<const ObjcObject*>(self);
+    const ObjcClass* cls = (valid && obj->isa) ? normalize_class(obj->isa) : nullptr;
+    // Invalid receivers share one key per selector (their "class" would be whatever the pointer points at).
+    const void* key_cls = valid ? static_cast<const void*>(cls) : reinterpret_cast<const void*>(1);
+    bool first = false;
+    {
+        std::lock_guard lock(s_warn_mtx);
+        first = s_warned.size() < 4096 && s_warned.insert({key_cls, op}).second;
+    }
+    if (!first) return;
+    const char* cls_name = !valid ? "<invalid receiver>" : (cls && cls->name) ? cls->name : "<no class>";
+    const char kind = (cls && cls->is_metaclass) ? '+' : '-';
+    const ThreadLabel thread;
+    if (const uint64_t vm = game_vm_of(caller)) {
+        CYP_LOGW(kTag, "Unimplemented ObjC selector: %c[%s %s] (receiver %p), called from game vm 0x%llx, thread %s",
+                 kind, cls_name, op ? op : "<null>", self, static_cast<unsigned long long>(vm), thread.text);
+    } else {
+        CYP_LOGW(kTag, "Unimplemented ObjC selector: %c[%s %s] (receiver %p), called from %p (outside the game "
+                 "image), thread %s", kind, cls_name, op ? op : "<null>", self, caller, thread.text);
+    }
+}
+
+uint64_t game_vm_address(const void* host_addr) { return game_vm_of(host_addr); }
+
+const ObjcClass* object_class(const void* obj) {
+    if (!is_valid_heap_objc_ptr(obj)) return nullptr;
+    void* isa = static_cast<const ObjcObject*>(obj)->isa;
+    return isa ? normalize_class(isa) : nullptr;
+}
 
 void retain_object(ObjcObject* obj) {
     if (!is_valid_heap_objc_ptr(obj)) return;
@@ -327,7 +669,7 @@ void release_object(ObjcObject* obj) {
     if (hdr->magic == kHostObjMagic) {
         if (hdr->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             if (hdr->dtor) hdr->dtor(obj);
-            if (hdr->cls) hdr->cls->live.fetch_sub(1, std::memory_order_relaxed);
+            if (hdr->cls) count_object_freed(hdr->cls);
             hdr->magic = 0;  // a stale extra release of freed memory must not run the dtor twice
             std::free(hdr);
         }
@@ -349,23 +691,97 @@ std::atomic<bool> g_autorelease_enabled{true};
 std::atomic<uint64_t> g_ar_added{0}, g_ar_released{0}, g_ar_no_pool{0}, g_ar_pushes{0}, g_ar_ignored{0};
 
 struct PoolTls {
+    static constexpr size_t kNoMark = ~size_t{0};
+    static constexpr uint32_t kFreePoolObjs = 16;  // deeper than the game's pool nesting on any one thread
     std::vector<ObjcObject*> objs;  // autoreleased objects, oldest first
     uint32_t depth = 0;             // pools open on this thread
     bool warned = false;
+    bool owns_stats = false;  // this thread attached a ThreadStats block: hand it back at thread exit
+    size_t checkpoint_mark = kNoMark;  // objs.size() at the previous autorelease checkpoint hit (kNoMark = none yet)
+    // Runtime audit O10: the object objc_autoreleaseReturnValue handed to the caller at +1 instead of autoreleasing
+    // it; the caller's objc_retainAutoreleasedReturnValue (right after the `mov x29, x29` marker) takes it.
+    ObjcObject* rv_handoff = nullptr;
+    // Runtime audit O4: NSAutoreleasePool objects of drained pools (header magic cleared), reused by the next +alloc
+    // on this thread instead of a free() + calloc() pair per pool.
+    uint32_t n_free_pool_objs = 0;
+    ObjcObject* free_pool_objs[kFreePoolObjs] = {};
+
     void drain_to(size_t mark) {
         // Releasing may autorelease more objects or open and close pools: always take the newest entry.
+        const bool shared_counter = legacy();
+        uint64_t released = 0;
         while (objs.size() > mark) {
             ObjcObject* o = objs.back();
             objs.pop_back();
-            g_ar_released.fetch_add(1, std::memory_order_relaxed);
+            if (shared_counter) {
+                g_ar_released.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                ++released;
+            }
             release_object(o);
         }
+        if (released) stat_add(kStArReleased, released);
     }
-    ~PoolTls() { drain_to(0); }  // thread exit: objc4 also releases what is left
+    // A hand-off that the next runtime call did not claim (the protocol says it must): the object goes to the pool,
+    // which is what objc_autoreleaseReturnValue would have done with it.
+    void flush_handoff() {
+        ObjcObject* h = rv_handoff;
+        rv_handoff = nullptr;
+        stat_add(kStRvStale);
+        autorelease_object(h);
+    }
+    ~PoolTls() {  // thread exit: objc4 also releases what is left
+        if (rv_handoff) flush_handoff();
+        drain_to(0);
+        for (uint32_t i = 0; i < n_free_pool_objs; ++i) std::free(header_of(free_pool_objs[i]));
+        n_free_pool_objs = 0;
+        if (owns_stats) detach_thread_stats();
+    }
 };
 PoolTls& pool_tls() {
     thread_local PoolTls t;
     return t;
+}
+
+void note_thread_stats_attached() { pool_tls().owns_stats = true; }
+
+ObjcClass* g_pool_class = nullptr;  // NSAutoreleasePool (register_objc_runtime)
+
+// +alloc / objc_alloc of NSAutoreleasePool on the new paths: an object from the thread's free list, reset to what
+// alloc_object returns (zeroed body, one reference, counted as created), or a fresh one when the list is empty.
+ObjcObject* pool_object_alloc(ObjcClass* cls) {
+    PoolTls& t = pool_tls();
+    if (t.n_free_pool_objs == 0) {
+        stat_add(kStPoolFresh);
+        return alloc_object(cls, cls->instance_size);
+    }
+    ObjcObject* obj = t.free_pool_objs[--t.n_free_pool_objs];
+    HostObjHeader* hdr = header_of(obj);
+    std::memset(static_cast<void*>(obj), 0, cls->instance_size);  // the body alloc_object made for this class
+    hdr->refcount.store(1, std::memory_order_relaxed);
+    hdr->dtor = nullptr;
+    hdr->cls = cls;
+    hdr->magic = kHostObjMagic;
+    obj->isa = cls;
+    count_object_created(cls);
+    stat_add(kStPoolReused);
+    return obj;
+}
+
+// -drain / -release of an NSAutoreleasePool on the new paths, after its pool was popped: keeps the object for the next
+// +alloc when this is its last reference. false = not recyclable here (another reference, a dtor, a subclass, or the
+// list is full): the caller releases it as before.
+bool pool_object_recycle(ObjcObject* obj) {
+    HostObjHeader* hdr = header_of(obj);
+    if (hdr->magic != kHostObjMagic || hdr->cls != g_pool_class || hdr->cls == nullptr || hdr->dtor) return false;
+    PoolTls& t = pool_tls();
+    if (t.n_free_pool_objs >= PoolTls::kFreePoolObjs) return false;
+    int32_t expected = 1;
+    if (!hdr->refcount.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) return false;
+    hdr->magic = 0;  // as for freed memory: a stale retain / release of it is ignored, and no dtor runs
+    count_object_freed(hdr->cls);
+    t.free_pool_objs[t.n_free_pool_objs++] = obj;
+    return true;
 }
 }  // namespace
 
@@ -394,7 +810,7 @@ size_t set_pool_managed_by_prefix(std::initializer_list<const char*> prefixes) {
 void* autorelease_pool_push() {
     PoolTls& t = pool_tls();
     ++t.depth;
-    g_ar_pushes.fetch_add(1, std::memory_order_relaxed);
+    count_event(kStArPushes, g_ar_pushes);
     // Token = number of objects below this pool + 1 (never null). Popping an outer pool also pops the inner ones.
     return reinterpret_cast<void*>(static_cast<uintptr_t>(t.objs.size()) + 1);
 }
@@ -402,9 +818,45 @@ void* autorelease_pool_push() {
 void autorelease_pool_pop(void* token) {
     if (!token) return;
     PoolTls& t = pool_tls();
+    if (t.rv_handoff) t.flush_handoff();  // never on a correct handshake; the pool then still releases the object
     const size_t mark = static_cast<size_t>(reinterpret_cast<uintptr_t>(token) - 1);
     if (t.depth) --t.depth;
     if (mark <= t.objs.size()) t.drain_to(mark);
+}
+
+std::atomic<uintptr_t> g_autorelease_checkpoint_ra{0};
+
+// One iteration of the checkpointed loop has ended (see objc_runtime.hpp). The first hit only records the mark:
+// whatever the thread autoreleased before it (the loop's setup and its first iteration, a handful of objects) stays,
+// as it would under objc4. Every later hit releases what was autoreleased since the previous one. A thread that does
+// have a pool open is left alone: its pool pops will release the objects.
+void autorelease_checkpoint_hit() {
+    PoolTls& t = pool_tls();
+    if (t.rv_handoff) t.flush_handoff();
+    g_ckpt_hits.fetch_add(1, std::memory_order_relaxed);
+    if (t.depth != 0) {
+        if (g_ckpt_with_pool.fetch_add(1, std::memory_order_relaxed) == 0) {
+            const ThreadLabel thread;
+            CYP_LOGW(kTag, "Autorelease checkpoint: hit on thread %s with %u pool(s) open; nothing released there",
+                     thread.text, t.depth);
+        }
+        return;
+    }
+    if (t.checkpoint_mark == PoolTls::kNoMark || t.objs.size() < t.checkpoint_mark) {
+        if (t.checkpoint_mark == PoolTls::kNoMark) {
+            const ThreadLabel thread;
+            CYP_LOGI(kTag, "Autorelease checkpoint: first hit on thread %s (no pool open, %zu objects autoreleased "
+                     "before it stay); from now on each hit releases what the thread autoreleased since the last",
+                     thread.text, t.objs.size());
+        }
+        t.checkpoint_mark = t.objs.size();
+        return;
+    }
+    const size_t n = t.objs.size() - t.checkpoint_mark;
+    if (n) {
+        t.drain_to(t.checkpoint_mark);
+        g_ckpt_drained.fetch_add(n, std::memory_order_relaxed);
+    }
 }
 
 ObjcObject* autorelease_object(ObjcObject* obj) {
@@ -413,17 +865,17 @@ ObjcObject* autorelease_object(ObjcObject* obj) {
     if (hdr->magic != kHostObjMagic) return obj;  // constant / static object: nothing to release
     ObjcClass* cls = hdr->cls;
     if (!cls || !cls->pool_managed.load(std::memory_order_relaxed) || !autorelease_enabled()) {
-        if (cls) cls->autorelease_ignored.fetch_add(1, std::memory_order_relaxed);
-        g_ar_ignored.fetch_add(1, std::memory_order_relaxed);
+        if (cls) count_autorelease_ignored(cls);
+        count_event(kStArIgnored, g_ar_ignored);
         return obj;
     }
     PoolTls& t = pool_tls();
     t.objs.push_back(obj);
-    g_ar_added.fetch_add(1, std::memory_order_relaxed);
+    count_event(kStArAdded, g_ar_added);
     if (t.depth == 0) {
         // No pool on this thread: the object lives until the thread exits, as with objc4 (which logs "autoreleased
         // with no pool in place - just leaking"). Named once per thread so that a busy pool-less thread shows up.
-        g_ar_no_pool.fetch_add(1, std::memory_order_relaxed);
+        count_event(kStArNoPool, g_ar_no_pool);
         if (!t.warned && t.objs.size() >= 4096) {
             t.warned = true;
             CYP_LOGW(kTag, "Autorelease: this thread has released no pool for %zu autoreleased objects (latest "
@@ -433,6 +885,72 @@ ObjcObject* autorelease_object(ObjcObject* obj) {
     return obj;
 }
 
+// --- Return-value handshake (runtime audit O10) ---
+// ARC code that keeps a returned object emits `bl <call>; mov x29, x29; bl objc_retainAutoreleasedReturnValue`, and a
+// method returning an object at +0 ends with `b objc_autoreleaseReturnValue`. objc4 elides the pair: when the
+// instruction at objc_autoreleaseReturnValue's return address (the caller's return point, since the callee
+// tail-called it) is that marker, the object is not autoreleased but handed over in TLS at +1, and
+// objc_retainAutoreleasedReturnValue takes it instead of retaining. The marker means the very next thing the caller
+// does is that call with the same object in x0, so the hand-off cannot leak; still, it is claimed only for the same
+// object, and an unclaimed one goes to the pool at the next claim, pool pop, checkpoint or thread exit.
+// It is applied only where it is valid and changes nothing but the pool round trip:
+//  - the return address must lie in the game image (and is read only then). A game method called from our C++
+//    (cyp_objc_msgSend from a framework shim) returns into our code, which never claims.
+//  - only for instances of pool-managed classes. For the others autorelease_object is a counted no-op, so the
+//    retain in objc_retainAutoreleasedReturnValue left one reference for ever; a hand-off would let the game's
+//    release free an object that host code may still hold without a retain (ObjcClass::pool_managed).
+// Our own framework methods never call objc_autoreleaseReturnValue (they autorelease in C++), so this only touches
+// methods implemented in the game binary.
+// Measured in the 2.5 macOS binary (work/cp2077_bin, scan of __text): 66 `mov x29, x29` markers, every one followed by
+// `bl objc_retainAutoreleasedReturnValue`; one `b objc_autoreleaseReturnValue` (vm 0x100499f34, a Wwise
+// AVAudioEngine sink function returning an AVAudioFormat, 4 of the marker call sites call it). AVAudioFormat is not
+// pool-managed, so in this build the hand-off is not expected to fire; the "ObjC paths" log line counts every case.
+namespace {
+constexpr uint32_t kArcReturnMarker = 0xAA1D03FD;  // mov x29, x29
+
+ObjcObject* autorelease_return_value(ObjcObject* obj, const void* ra) {
+    if (!is_valid_heap_objc_ptr(obj)) return obj;
+    HostObjHeader* hdr = header_of(obj);
+    if (hdr->magic != kHostObjMagic) return obj;  // constant / static object: autorelease_object ignores it too
+    ObjcClass* cls = hdr->cls;
+    if (!cls || !cls->pool_managed.load(std::memory_order_relaxed) || !autorelease_enabled()) {
+        stat_add(kStRvNotManaged);
+        return autorelease_object(obj);
+    }
+    const auto ra_u = reinterpret_cast<uintptr_t>(ra);
+    if (game_vm_of(ra) == 0 || (ra_u & 3) != 0) {
+        stat_add(kStRvOutside);
+        return autorelease_object(obj);
+    }
+    uint32_t insn = 0;
+    std::memcpy(&insn, ra, sizeof(insn));  // __TEXT of the game image is mapped r-x
+    if (insn != kArcReturnMarker) {
+        stat_add(kStRvNoMarker);
+        return autorelease_object(obj);
+    }
+    PoolTls& t = pool_tls();
+    if (t.rv_handoff) t.flush_handoff();
+    t.rv_handoff = obj;
+    return obj;
+}
+
+// objc_retainAutoreleasedReturnValue / objc_claimAutoreleasedReturnValue / objc_unsafeClaimAutoreleasedReturnValue:
+// true when `obj` is the object handed over at +1 (that reference is now the caller's). A different pending object
+// was not claimed by its caller: it goes to the pool as objc_autoreleaseReturnValue would have put it.
+bool take_return_value(ObjcObject* obj) {
+    PoolTls& t = pool_tls();
+    ObjcObject* h = t.rv_handoff;
+    if (!h) return false;
+    if (h == obj) {
+        t.rv_handoff = nullptr;
+        stat_add(kStRvElided);
+        return true;
+    }
+    t.flush_handoff();
+    return false;
+}
+}  // namespace
+
 void log_object_stats(double secs, uint64_t frames) {
     struct Row {
         const char* name;
@@ -441,14 +959,36 @@ void log_object_stats(double secs, uint64_t frames) {
     };
     static std::unordered_map<const ObjcClass*, std::pair<uint64_t, uint64_t>> s_prev;  // created, ignored
     static uint64_t s_added = 0, s_released = 0, s_no_pool = 0, s_pushes = 0;
+    // Per-thread class counters (new paths) summed by stats_index; the shared atomics of the class (legacy paths, or
+    // a class without an index) are added below, so a switch of the paths at any time keeps the totals right.
+    struct ClassSum {
+        int64_t live = 0;
+        uint64_t created = 0, ignored = 0;
+    };
+    const uint32_t n_indices = std::min(g_next_stats_index.load(std::memory_order_relaxed),
+                                        kClassStatsChunk * kClassStatsChunks);
+    std::vector<ClassSum> sums(n_indices);
+    for (const ThreadStats* s = g_stats_all.load(std::memory_order_acquire); s; s = s->next_all) {
+        for (uint32_t c = 0; c < kClassStatsChunks && c * kClassStatsChunk < n_indices; ++c) {
+            const ClassStatsChunk* chunk = s->chunks[c].load(std::memory_order_acquire);
+            if (!chunk) continue;
+            for (uint32_t j = 0; j < kClassStatsChunk && c * kClassStatsChunk + j < n_indices; ++j) {
+                ClassSum& sum = sums[c * kClassStatsChunk + j];
+                sum.live += chunk->c[j].live.load(std::memory_order_relaxed);
+                sum.created += chunk->c[j].created.load(std::memory_order_relaxed);
+                sum.ignored += chunk->c[j].ignored.load(std::memory_order_relaxed);
+            }
+        }
+    }
     std::vector<Row> rows;
     int64_t total_live = 0;
     {
         std::lock_guard lock(g_objc_mtx);
         for (const auto& [name, cls] : g_classes) {
-            const int64_t live = cls->live.load(std::memory_order_relaxed);
-            const uint64_t created = cls->created.load(std::memory_order_relaxed);
-            const uint64_t ignored = cls->autorelease_ignored.load(std::memory_order_relaxed);
+            const ClassSum per_thread = cls->stats_index < n_indices ? sums[cls->stats_index] : ClassSum{};
+            const int64_t live = cls->live.load(std::memory_order_relaxed) + per_thread.live;
+            const uint64_t created = cls->created.load(std::memory_order_relaxed) + per_thread.created;
+            const uint64_t ignored = cls->autorelease_ignored.load(std::memory_order_relaxed) + per_thread.ignored;
             auto& prev = s_prev[cls];
             Row r{cls->name, live, created - prev.first, ignored - prev.second};
             prev = {created, ignored};
@@ -471,30 +1011,75 @@ void log_object_stats(double secs, uint64_t frames) {
                       static_cast<double>(rows[i].ignored) / f);
         by_ignored += buf;
     }
-    const uint64_t added = g_ar_added.load(std::memory_order_relaxed);
-    const uint64_t released = g_ar_released.load(std::memory_order_relaxed);
-    const uint64_t no_pool = g_ar_no_pool.load(std::memory_order_relaxed);
-    const uint64_t pushes = g_ar_pushes.load(std::memory_order_relaxed);
+    const uint64_t added = g_ar_added.load(std::memory_order_relaxed) + stat_total(kStArAdded);
+    const uint64_t released = g_ar_released.load(std::memory_order_relaxed) + stat_total(kStArReleased);
+    const uint64_t no_pool = g_ar_no_pool.load(std::memory_order_relaxed) + stat_total(kStArNoPool);
+    const uint64_t pushes = g_ar_pushes.load(std::memory_order_relaxed) + stat_total(kStArPushes);
+    // Autorelease checkpoint of the frame-generation present thread: hits, objects it released (they are part of
+    // "released by pools" too), hits on a thread that had a pool open.
+    static uint64_t s_ckpt_hits = 0, s_ckpt_drained = 0;
+    const uint64_t ckpt_hits = g_ckpt_hits.load(std::memory_order_relaxed);
+    const uint64_t ckpt_drained = g_ckpt_drained.load(std::memory_order_relaxed);
+    std::string ckpt;
+    if (g_autorelease_checkpoint_ra.load(std::memory_order_relaxed) == 0) {
+        ckpt = "not armed";
+    } else {
+        std::snprintf(buf, sizeof(buf), "%llu hits, %.1f/frame released, %llu hits with a pool open",
+                      static_cast<unsigned long long>(ckpt_hits - s_ckpt_hits),
+                      static_cast<double>(ckpt_drained - s_ckpt_drained) / f,
+                      static_cast<unsigned long long>(g_ckpt_with_pool.load(std::memory_order_relaxed)));
+        ckpt = buf;
+    }
     CYP_LOGI(kTag, "ObjC objects %.1fs: %lld live | most live (created per frame):%s | autorelease%s: %.1f/frame "
              "added, %.1f/frame released by pools, %.1f pools/frame, %.1f/frame on threads without a pool, %llu "
-             "waiting | not pool-managed (autorelease ignored):%s",
+             "waiting | frame-generation present checkpoint: %s | not pool-managed (autorelease ignored):%s",
              secs, static_cast<long long>(total_live), by_live.c_str(), autorelease_enabled() ? "" : " (OFF)",
              static_cast<double>(added - s_added) / f, static_cast<double>(released - s_released) / f,
              static_cast<double>(pushes - s_pushes) / f, static_cast<double>(no_pool - s_no_pool) / f,
-             static_cast<unsigned long long>(added - released), by_ignored.empty() ? " none" : by_ignored.c_str());
+             static_cast<unsigned long long>(added - released), ckpt.c_str(),
+             by_ignored.empty() ? " none" : by_ignored.c_str());
     s_added = added;
     s_released = released;
     s_no_pool = no_pool;
     s_pushes = pushes;
+    s_ckpt_hits = ckpt_hits;
+    s_ckpt_drained = ckpt_drained;
+
+    // Runtime audit O4 / O10 fast paths (counted on the new paths only; the legacy paths have no such counters).
+    if (legacy()) {
+        CYP_LOGI(kTag, "ObjC paths %.1fs: LEGACY (set_legacy_paths(true): shared_mutex normalize_class, shared "
+                 "counters, calloc'ed NSAutoreleasePool objects, isKindOfClass and super sends under the runtime "
+                 "mutex, no return-value handshake)", secs);
+        return;
+    }
+    static uint64_t s_st[kStCount] = {};
+    uint64_t d[kStCount];
+    for (unsigned i = 0; i < kStCount; ++i) {
+        const uint64_t now = stat_total(static_cast<StatId>(i));
+        d[i] = now - s_st[i];
+        s_st[i] = now;
+    }
+    auto pf = [&](StatId id) { return static_cast<double>(d[id]) / f; };
+    CYP_LOGI(kTag, "ObjC paths %.1fs: new | NSAutoreleasePool objects %.1f/frame reused from the thread's free list, "
+             "%.1f/frame allocated | super sends %.1f/frame from the cache, %.1f/frame looked up under the mutex | "
+             "isKindOfClass %.1f/frame without the mutex | return-value handshake: %.1f/frame elided, pooled "
+             "because: %.1f/frame class not pool-managed, %.1f/frame caller outside the game image, %.1f/frame no "
+             "mov x29,x29 marker; %llu unclaimed hand-offs",
+             secs, pf(kStPoolReused), pf(kStPoolFresh), pf(kStSuperHits), pf(kStSuperMisses), pf(kStKindOf),
+             pf(kStRvElided), pf(kStRvNotManaged), pf(kStRvOutside), pf(kStRvNoMarker),
+             static_cast<unsigned long long>(d[kStRvStale]));
 }
 
 // Slow path of cyp_objc_msgSend (cache miss, or a receiver the assembly probe does not handle).
 extern "C" IMP cyp_objc_lookup_imp(ObjcObject* self, SEL op) {
-    if (!is_valid_heap_objc_ptr(self) || !op) return reinterpret_cast<IMP>(&unimplemented_sel_fallback);
+    if (!is_valid_heap_objc_ptr(self) || !op) return unimplemented_imp();
     g_imp_slow_lookups.fetch_add(1, std::memory_order_relaxed);
     const uint64_t epoch = g_imp_epoch.load(std::memory_order_acquire);
     ObjcClass* cls = nullptr;
-    {
+    if (!legacy()) {
+        // A raw guest class object as receiver: class method of its host class.
+        if (ObjcClass* host = raw_map_find(self)) cls = host->isa;
+    } else {
         std::shared_lock lock(g_raw_mtx);
         if (auto it = g_raw_class_map.find(self); it != g_raw_class_map.end()) {
             cls = it->second->isa;  // a raw guest class object as receiver: class method of its host class
@@ -505,7 +1090,7 @@ extern "C" IMP cyp_objc_lookup_imp(ObjcObject* self, SEL op) {
     const ObjcClass* isa_cls = self->isa ? normalize_class(self->isa) : nullptr;
     const bool cacheable = self->isa != nullptr && (!cls || cls == isa_cls);
     if (!cls) cls = const_cast<ObjcClass*>(isa_cls);
-    IMP found = reinterpret_cast<IMP>(&unimplemented_sel_fallback);
+    IMP found = unimplemented_imp();
     {
         std::lock_guard lock(g_objc_mtx);
         int depth = 0;
@@ -523,10 +1108,8 @@ extern "C" IMP cyp_objc_lookup_imp(ObjcObject* self, SEL op) {
     return found;
 }
 
-extern "C" IMP cyp_objc_lookup_super_imp(ObjcSuper* sup, SEL op) {
-    if (!sup || !sup->receiver || !sup->super_class || !op) {
-        return reinterpret_cast<IMP>(&unimplemented_sel_fallback);
-    }
+namespace {
+IMP super_lookup_locked(ObjcSuper* sup, SEL op) {
     ObjcClass* current = normalize_class(sup->super_class);
     // objc_msgSendSuper2 passes the CURRENT class (whose method invokes [super ...])
     // in sup->super_class, so lookup MUST start at current->superclass.
@@ -539,7 +1122,33 @@ extern "C" IMP cyp_objc_lookup_super_imp(ObjcSuper* sup, SEL op) {
             return it->second;
         }
     }
-    return reinterpret_cast<IMP>(&unimplemented_sel_fallback);
+    return unimplemented_imp();
+}
+}  // namespace
+
+// Lookup half of cyp_objc_msgSendSuper2. On the new paths (runtime audit O4) answered from g_super_cache without a
+// lock: the result depends only on (super_class as passed, SEL), i.e. on the raw-class map, the superclass links and
+// the method tables, and every change to those runs imp_cache_invalidate (which drops this table too). A miss looks
+// up under g_objc_mtx as before and caches the result, the unimplemented-selector IMP included (as objc_msgSend's
+// cache does), unless an invalidation ran meanwhile (epoch check in imp_cache_insert_into).
+extern "C" IMP cyp_objc_lookup_super_imp(ObjcSuper* sup, SEL op) {
+    if (!sup || !sup->receiver || !sup->super_class || !op) {
+        return unimplemented_imp();
+    }
+    if (legacy()) return super_lookup_locked(sup, op);
+    const auto key = reinterpret_cast<uintptr_t>(sup->super_class);
+    const auto sel = reinterpret_cast<uintptr_t>(op);
+    if (const ImpCache* c = g_super_cache.load(std::memory_order_acquire)) {
+        if (const uintptr_t imp = imp_cache_probe(c, key, sel)) {
+            stat_add(kStSuperHits);
+            return reinterpret_cast<IMP>(imp);
+        }
+    }
+    stat_add(kStSuperMisses);
+    const uint64_t epoch = g_imp_epoch.load(std::memory_order_acquire);
+    const IMP found = super_lookup_locked(sup, op);
+    imp_cache_insert_into(g_super_cache, kSuperCacheMinCapacity, key, sel, reinterpret_cast<uintptr_t>(found), epoch);
+    return found;
 }
 
 #if defined(__aarch64__)
@@ -609,11 +1218,15 @@ __asm__(
     "  ldp x0, x1, [sp, #16]\n"
     "  ldp x29, x30, [sp], #224\n"
     "  br  x16\n"
+    /* nil receiver: objc4 returns 0 in x0 / x1 and d0-d3 (integer pairs, double and HFA struct returns such as an
+       NSRect of four doubles). Memory behind x8 (larger struct returns) is left as it is, as in objc4. */
     "1:\n"
     "  mov x0, #0\n"
     "  mov x1, #0\n"
     "  fmov d0, xzr\n"
     "  fmov d1, xzr\n"
+    "  fmov d2, xzr\n"
+    "  fmov d3, xzr\n"
     "  ret\n"
 
     ".align 4\n"
@@ -653,8 +1266,33 @@ __asm__(
     "  mov x1, #0\n"
     "  fmov d0, xzr\n"
     "  fmov d1, xzr\n"
+    "  fmov d2, xzr\n"
+    "  fmov d3, xzr\n"
+    "  ret\n"
+
+    /* IMP of unimplemented selectors. Reached by br from objc_msgSend / objc_msgSendSuper2, so x30 is the guest call
+       site. Logs (cyp_objc_log_unimplemented, once per class + selector), then returns like a message to nil: 0 in
+       x0 / x1 and d0-d3 whatever the method's return type. */
+    ".align 4\n"
+    ".global cyp_objc_unimplemented_sel\n"
+    ".type cyp_objc_unimplemented_sel, %function\n"
+    "cyp_objc_unimplemented_sel:\n"
+    "  stp x29, x30, [sp, #-16]!\n"
+    "  mov x29, sp\n"
+    "  mov x2, x30\n"
+    "  bl  cyp_objc_log_unimplemented\n"
+    "  ldp x29, x30, [sp], #16\n"
+    "  mov x0, #0\n"
+    "  mov x1, #0\n"
+    "  fmov d0, xzr\n"
+    "  fmov d1, xzr\n"
+    "  fmov d2, xzr\n"
+    "  fmov d3, xzr\n"
     "  ret\n"
 );
+#else
+// No objc_msgSend outside AArch64; the symbol only keeps the lookup functions above linkable.
+extern "C" void cyp_objc_unimplemented_sel() {}
 #endif
 
 namespace {
@@ -705,26 +1343,61 @@ void ns_release(ObjcObject* self, SEL) { release_object(self); }
 ObjcObject* ns_autorelease(ObjcObject* self, SEL) { return autorelease_object(self); }
 
 // NSAutoreleasePool: -init opens a pool on the calling thread, -release / -drain pop it (and free the object).
+// The game's Metal backend creates and drains thousands of them per frame (metal-cpp NS::AutoreleasePool: +alloc,
+// -init, -release through objc_msgSend). On the new paths (runtime audit O4) +alloc takes a drained object from the
+// thread's free list (pool_object_alloc / pool_object_recycle) instead of calloc + free.
 struct NSAutoreleasePoolObj : ObjcObject {
     void* token;
 };
+ObjcObject* nspool_alloc(ObjcClass* cls, SEL s) {
+    if (!legacy() && g_pool_class && normalize_class(cls) == g_pool_class) return pool_object_alloc(g_pool_class);
+    return ns_alloc(cls, s);  // legacy paths, or a subclass (its instance size may differ)
+}
 ObjcObject* nspool_init(NSAutoreleasePoolObj* self, SEL) {
     if (self) self->token = autorelease_pool_push();
     return self;
 }
 ObjcObject* nspool_new(ObjcClass* cls, SEL s) {
-    return nspool_init(static_cast<NSAutoreleasePoolObj*>(ns_alloc(cls, s)), s);
+    return nspool_init(static_cast<NSAutoreleasePoolObj*>(nspool_alloc(cls, s)), s);
 }
 void nspool_drain(NSAutoreleasePoolObj* self, SEL) {
     if (!self) return;
     void* token = self->token;
     self->token = nullptr;
     autorelease_pool_pop(token);
+    if (!legacy() && is_valid_heap_objc_ptr(self) && pool_object_recycle(self)) return;
     release_object(self);
 }
 void nspool_add_object(NSAutoreleasePoolObj*, SEL, ObjcObject* obj) { autorelease_object(obj); }
-ObjcClass* ns_class(ObjcObject* self, SEL) { return self ? self->isa : nullptr; }
+// -class and objc_opt_class: a class (or metaclass) object answers itself, like +[NSObject class] and objc4's
+// objc_opt_class ("cls->isMetaClass() ? obj : cls"); an instance answers its isa. Before the runtime audit of
+// 2026-11-30 both returned the isa for class receivers too, so [SomeClass class] gave the metaclass. A raw guest class pointer answers the host
+// class it was registered as, which is what the rewritten __objc_classrefs hold.
+ObjcClass* class_of(ObjcObject* self) {
+    if (!self || !is_valid_heap_objc_ptr(self) || !self->isa) return nullptr;
+    const ObjcClass* isa = normalize_class(self->isa);
+    if (isa && isa->is_metaclass) return normalize_class(self);
+    return self->isa;
+}
+ObjcClass* ns_class(ObjcObject* self, SEL) { return class_of(self); }
+// -isKindOfClass: / objc_opt_isKindOfClass. The walk reads only the raw-class map and the superclass links, never a
+// method table, so on the new paths (runtime audit O4) it takes no lock: normalize_class is lock-free and the links
+// are read atomically (superclass_of). The legacy path took the exclusive g_objc_mtx, which every thread doing a type
+// check contended for (and which never guarded the links anyway: register_macho_objc_metadata writes them without
+// it). The depth limit matches the method lookups; a receiver that cannot be an object answers NO, as a message to it
+// through objc_msgSend would.
 bool ns_is_kind_of(ObjcObject* self, SEL, ObjcClass* cls) {
+    if (!legacy()) {
+        stat_add(kStKindOf);
+        if (!self || !is_valid_heap_objc_ptr(self)) return false;
+        const ObjcClass* target = normalize_class(cls);
+        int depth = 0;
+        for (const ObjcClass* c = normalize_class(self->isa); c != nullptr && depth < 64;
+             c = normalize_class(superclass_of(c)), ++depth) {
+            if (c == target) return true;
+        }
+        return false;
+    }
     std::lock_guard lock(g_objc_mtx);
     ObjcClass* target = normalize_class(cls);
     for (ObjcClass* c = self ? normalize_class(self->isa) : nullptr; c; c = normalize_class(c->superclass)) {
@@ -766,6 +1439,8 @@ void* ns_method_signature(ObjcObject* self, SEL, SEL target) {
 // Runtime C API
 void* rt_objc_alloc(ObjcClass* cls) {
     ObjcClass* norm = normalize_class(cls);
+    // objc4's objc_alloc sends +alloc when the class overrides it, as NSAutoreleasePool does here (nspool_alloc).
+    if (norm && norm == g_pool_class && !legacy()) return pool_object_alloc(norm);
     return alloc_object(norm, norm ? norm->instance_size : sizeof(ObjcObject));
 }
 void* rt_objc_alloc_init(ObjcClass* cls) {
@@ -778,12 +1453,30 @@ void* rt_objc_retain(void* obj) {
     return obj;
 }
 void rt_objc_release(void* obj) { release_object(static_cast<ObjcObject*>(obj)); }
-// The return-value pair is not elided (objc4 skips both when the caller carries the `mov x29, x29` marker): the
-// callee's reference goes to the pool, the caller takes its own. Same net result, a pool pop later. For classes that
-// are not pool-managed autorelease_object does nothing and the pair leaves one reference for ever, as before 0.1.96.
+// The return-value pair: on the legacy paths it is not elided (the callee's reference goes to the pool, the caller
+// takes its own; same net result, a pool pop later). On the new paths (runtime audit O10) objc4's handshake: when the
+// caller carries the `mov x29, x29` marker, the callee's reference is handed over and both halves are skipped (see
+// autorelease_return_value for where that applies). For classes that are not pool-managed autorelease_object does
+// nothing and the pair leaves one reference for ever, as before 0.1.96, on both paths.
 void* rt_objc_autorelease(void* obj) { return autorelease_object(static_cast<ObjcObject*>(obj)); }
-void* rt_objc_autoreleaseReturnValue(void* obj) { return autorelease_object(static_cast<ObjcObject*>(obj)); }
-void* rt_objc_retainAutoreleasedReturnValue(void* obj) { return rt_objc_retain(obj); }
+// The game reaches this through its __stubs (adrp / ldr / br x16), which keep x30: our return address is the one the
+// game's method would have returned to, i.e. the caller's return point when the method tail-called us.
+void* rt_objc_autoreleaseReturnValue(void* obj) {
+    if (legacy()) return autorelease_object(static_cast<ObjcObject*>(obj));
+    return autorelease_return_value(static_cast<ObjcObject*>(obj), __builtin_return_address(0));
+}
+void* rt_objc_retainAutoreleasedReturnValue(void* obj) {
+    if (!legacy() && take_return_value(static_cast<ObjcObject*>(obj))) return obj;
+    return rt_objc_retain(obj);
+}
+// Not imported by the 2.5 game binary (only objc_retainAutoreleasedReturnValue is); provided with objc4's semantics so
+// that the handshake is complete. claim = retain-or-take (no marker needed in objc4 since macOS 13); unsafeClaim =
+// the caller keeps nothing: a handed-over reference is released at once, otherwise the object stays in its pool.
+void* rt_objc_claimAutoreleasedReturnValue(void* obj) { return rt_objc_retainAutoreleasedReturnValue(obj); }
+void* rt_objc_unsafeClaimAutoreleasedReturnValue(void* obj) {
+    if (!legacy() && take_return_value(static_cast<ObjcObject*>(obj))) release_object(static_cast<ObjcObject*>(obj));
+    return obj;
+}
 void* rt_objc_retainAutorelease(void* obj) {
     rt_objc_retain(obj);
     return autorelease_object(static_cast<ObjcObject*>(obj));
@@ -798,9 +1491,7 @@ void rt_objc_storeStrong(void** location, void* obj) {
         rt_objc_release(prev);
     }
 }
-ObjcClass* rt_objc_opt_class(void* obj) {
-    return obj ? static_cast<ObjcObject*>(obj)->isa : nullptr;
-}
+ObjcClass* rt_objc_opt_class(void* obj) { return class_of(static_cast<ObjcObject*>(obj)); }
 bool rt_objc_opt_isKindOfClass(void* obj, ObjcClass* cls) {
     return ns_is_kind_of(static_cast<ObjcObject*>(obj), nullptr, cls);
 }
@@ -859,9 +1550,24 @@ void rt_objc_setProperty_nonatomic(void* self, SEL /*cmd*/, void* new_value, ptr
     set_property_impl(self, offset, new_value, false);
 }
 void* rt_objc_getProtocol(const char* /*name*/) { return nullptr; }
-void rt_objc_enumerationMutation(void* /*obj*/) { std::abort(); }
-void* rt_objc_begin_catch(void* exc) { return exc; }
-void rt_objc_end_catch() {}
+// Called by fast enumeration when the collection's mutation counter changed under it. Foundation raises
+// NSGenericException ("Collection was mutated while being enumerated"); nothing here can catch that, so this logs the
+// collection and the guest call site, then aborts.
+void rt_objc_enumerationMutation(void* obj) {
+    const bool valid = is_valid_heap_objc_ptr(obj) && static_cast<ObjcObject*>(obj)->isa;
+    const ObjcClass* cls = valid ? normalize_class(static_cast<ObjcObject*>(obj)->isa) : nullptr;
+    void* caller = __builtin_return_address(0);
+    const ThreadLabel thread;
+    CYP_LOGE(kTag, "objc_enumerationMutation: collection %p (%s) was mutated while being enumerated; called from %p "
+             "(game vm 0x%llx), thread %s. Aborting (Foundation raises NSGenericException here).", obj,
+             (cls && cls->name) ? cls->name : "?", caller, static_cast<unsigned long long>(game_vm_of(caller)),
+             thread.text);
+    std::abort();
+}
+// objc4 forwards both to libc++abi: with ___objc_personality_v0 = __gxx_personality_v0 (register_objc_runtime) the
+// exception that reaches an @catch / @finally landing pad is a C++ exception and must be begun and ended as one.
+void* rt_objc_begin_catch(void* exc) { return __cxa_begin_catch(exc); }
+void rt_objc_end_catch() { __cxa_end_catch(); }
 
 }  // namespace
 
@@ -892,7 +1598,55 @@ void load_raw_method_list(ObjcClass* target, uint64_t base_methods_addr) {
     }
 }
 
+namespace {
+// Arms the autorelease checkpoint (objc_runtime.hpp) in the game's frame-generation present thread, vm 0x103a96518.
+// Its loop (0x103a965d8..0x103a969dc) runs twice per queued frame: -nextDrawable, -commandBuffer, encodeWaitForEvent,
+// -blitCommandEncoder + copy + endEncoding, encodeSignalEvent, presentDrawable[:afterMinimumDuration:], commit. All of
+// it is plain objc_msgSend (metal-cpp style, no ARC) and no pool is ever pushed, so each presented frame left a
+// drawable, a command buffer and a blit encoder in the thread's pool-less autorelease list for good (~5000 of each
+// after a few minutes of frame generation, audit 2026-11-30). At 0x103a969bc the iteration has committed both
+// command buffers and calls std::mutex::lock (the frames-in-flight counter): the checkpoint fires there. The words
+// around the call are compared first; a different game build leaves it disarmed.
+void arm_fg_present_checkpoint(const loader::LoadedImage& img) {
+    constexpr uint64_t kWindowVm = 0x103a969a8;
+    constexpr uint64_t kReturnVm = 0x103a969c0;  // after `bl std::mutex::lock` at 0x103a969bc
+    static constexpr uint32_t kExpected[] = {
+        0xf9401be0,  // ldr  x0, [sp, #0x30]
+        0xb4000400,  // cbz  x0, 0x103a96a2c
+        0x3940e3e8,  // ldrb w8, [sp, #0x38]
+        0x7100051f,  // cmp  w8, #0x1
+        0x540002a0,  // b.eq 0x103a96a0c
+        0x94604762,  // bl   0x1052a8744 (stub: std::__1::mutex::lock)
+        0x3900e3f9,  // strb w25, [sp, #0x38]
+        0xb9411668,  // ldr  w8, [x19, #0x114]
+        0x71000508,  // subs w8, w8, #0x1
+        0xb9011668,  // str  w8, [x19, #0x114]
+    };
+    const auto* first = static_cast<const uint8_t*>(img.vm_to_host(kWindowVm));
+    const auto* last = static_cast<const uint8_t*>(img.vm_to_host(kWindowVm + sizeof(kExpected) - 1));
+    if (!first || !last || std::memcmp(first, kExpected, sizeof(kExpected)) != 0) {
+        CYP_LOGW(kTag, "Autorelease checkpoint NOT armed: the code at vm 0x%llx is not the frame-generation present "
+                 "loop this runtime knows (different game build?). Its drawables / command buffers / blit encoders "
+                 "will stay alive (the pool-less autorelease warning names that thread).",
+                 static_cast<unsigned long long>(kWindowVm));
+        return;
+    }
+    const auto ra = reinterpret_cast<uintptr_t>(img.vm_to_host(kReturnVm));
+    g_autorelease_checkpoint_ra.store(ra, std::memory_order_release);
+    CYP_LOGI(kTag, "Autorelease checkpoint armed: frame-generation present thread, std::mutex::lock returning to vm "
+             "0x%llx (host %p); its pool-less autoreleases are released once per loop iteration",
+             static_cast<unsigned long long>(kReturnVm), reinterpret_cast<void*>(ra));
+}
+}  // namespace
+
 void register_macho_objc_metadata(const loader::LoadedImage& img) {
+    if (img.parsed.header.filetype == macho::kMhExecute) {
+        g_main_slide.store(img.slide, std::memory_order_relaxed);
+        g_main_span_end.store(img.span_start + img.span_size, std::memory_order_relaxed);
+        g_main_span_start.store(img.span_start, std::memory_order_relaxed);
+        arm_fg_present_checkpoint(img);
+    }
+
     // Intern all __objc_selrefs pointers so selector comparisons work
     for (const char* seg_name : {"__DATA", "__DATA_CONST"}) {
         if (const auto* sec = img.parsed.find_section(seg_name, "__objc_selrefs")) {
@@ -925,10 +1679,14 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
                 ObjcClass* registered = register_class(cname, g_ns_object_class,
                                                        std::max<size_t>(ro->instance_size, sizeof(ObjcObject)));
                 {
+                    // Both views of the map change together (normalize_class reads the lock-free one on the new
+                    // paths, g_raw_class_map on the legacy paths).
                     std::unique_lock lock(g_raw_mtx);
                     g_raw_class_map[rc] = registered;
+                    raw_map_set_locked(rc, registered);
                     if (rc->isa && registered->isa) {
                         g_raw_class_map[reinterpret_cast<const void*>(rc->isa)] = registered->isa;
+                        raw_map_set_locked(reinterpret_cast<const void*>(rc->isa), registered->isa);
                     }
                 }
                 pending.push_back({rc, ro, registered});
@@ -942,9 +1700,10 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
         if (pc.raw->superclass) {
             super_cls = normalize_class(reinterpret_cast<void*>(pc.raw->superclass));
         }
-        pc.host->superclass = super_cls;
+        // Atomic stores: isKindOfClass reads the links without a lock on the new paths (superclass_of).
+        __atomic_store_n(&pc.host->superclass, super_cls, __ATOMIC_RELEASE);
         if (pc.host->isa && super_cls && super_cls->isa) {
-            pc.host->isa->superclass = super_cls->isa;
+            __atomic_store_n(&pc.host->isa->superclass, super_cls->isa, __ATOMIC_RELEASE);
         }
         load_raw_method_list(pc.host, pc.ro->base_methods);
         if (pc.raw->isa && pc.host->isa) {
@@ -975,6 +1734,28 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
     }
 }
 
+namespace {
+void log_paths_mode(const char* source) {
+    if (legacy()) {
+        CYP_LOGI(kTag, "ObjC runtime paths: LEGACY (%s): shared_mutex normalize_class, shared object / autorelease "
+                 "counters, calloc'ed NSAutoreleasePool objects, isKindOfClass and objc_msgSendSuper2 under the runtime "
+                 "mutex, no return-value handshake", source);
+    } else {
+        CYP_LOGI(kTag, "ObjC runtime paths: new (%s): lock-free normalize_class, per-thread object / autorelease "
+                 "counters, NSAutoreleasePool free list, isKindOfClass without the mutex, objc_msgSendSuper2 cache, "
+                 "return-value handshake (mov x29,x29)", source);
+    }
+}
+}  // namespace
+
+void set_legacy_paths(bool legacy_on) {
+    g_legacy_paths.on.store(legacy_on, std::memory_order_relaxed);
+    g_legacy_paths_set.store(true, std::memory_order_relaxed);
+    log_paths_mode("set_legacy_paths");
+}
+
+bool legacy_paths() { return legacy(); }
+
 void register_objc_runtime(loader::SymbolResolver& resolver) {
     if (!g_ns_object_class) {
         g_ns_object_meta = new ObjcClass();
@@ -986,6 +1767,8 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
         g_ns_object_class->name = "NSObject";
         g_ns_object_class->isa = g_ns_object_meta;
         g_ns_object_meta->superclass = g_ns_object_class;
+        g_ns_object_meta->stats_index = g_next_stats_index.fetch_add(1, std::memory_order_relaxed);
+        g_ns_object_class->stats_index = g_next_stats_index.fetch_add(1, std::memory_order_relaxed);
 
         {
             std::lock_guard lock(g_objc_mtx);
@@ -1005,6 +1788,10 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
 
         // The game's Metal backend brackets its work with NSAutoreleasePool objects (metal-cpp NS::AutoreleasePool).
         ObjcClass* pool_cls = register_class("NSAutoreleasePool", g_ns_object_class, sizeof(NSAutoreleasePoolObj));
+        g_pool_class = pool_cls;
+        // Own +alloc (it was NSObject's) for the per-thread free list of pool objects; on the legacy paths it
+        // forwards to ns_alloc.
+        register_class_method(pool_cls, "alloc", reinterpret_cast<IMP>(&nspool_alloc));
         register_class_method(pool_cls, "new", reinterpret_cast<IMP>(&nspool_new));
         register_method(pool_cls, "init", reinterpret_cast<IMP>(&nspool_init));
         register_method(pool_cls, "drain", reinterpret_cast<IMP>(&nspool_drain));
@@ -1028,6 +1815,8 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_objc_autorelease", &rt_objc_autorelease);
     reg("_objc_autoreleaseReturnValue", &rt_objc_autoreleaseReturnValue);
     reg("_objc_retainAutoreleasedReturnValue", &rt_objc_retainAutoreleasedReturnValue);
+    reg("_objc_claimAutoreleasedReturnValue", &rt_objc_claimAutoreleasedReturnValue);
+    reg("_objc_unsafeClaimAutoreleasedReturnValue", &rt_objc_unsafeClaimAutoreleasedReturnValue);
     reg("_objc_retainAutorelease", &rt_objc_retainAutorelease);
     reg("_objc_autoreleasePoolPush", &rt_objc_autoreleasePoolPush);
     reg("_objc_autoreleasePoolPop", &rt_objc_autoreleasePoolPop);
@@ -1049,7 +1838,16 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_objc_enumerationMutation", &rt_objc_enumerationMutation);
     reg("_objc_begin_catch", &rt_objc_begin_catch);
     reg("_objc_end_catch", &rt_objc_end_catch);
-    reg("___objc_personality_v0", +[]() -> int { return 0; });
+    // objc4's __objc_personality_v0 is a forwarder to __gxx_personality_v0 (ObjC exceptions are C++ exceptions whose
+    // @catch type is an objc_ehtype_t). In this game only the Wwise AVAudioEngine sink (20 functions at vm
+    // 0x100498240..0x10049adcc) uses it: ARC cleanups and four @catch sites. Before the runtime audit of
+    // 2026-11-30 it returned 0 (_URC_NO_REASON), which libunwind's search phase turns into _URC_FATAL_PHASE1_ERROR:
+    // any exception unwinding through one of those frames ended in std::terminate. OBJC_EHTYPE_$_NSException carries a
+    // real host type_info vtable (frameworks_ext.cpp), so its can_catch() answers "no" to every C++ exception, as
+    // objc4's does.
+    reg("___objc_personality_v0", &__gxx_personality_v0);
+
+    if (!g_legacy_paths_set.load(std::memory_order_relaxed)) log_paths_mode("default; set_legacy_paths not called");
 }
 
 }  // namespace cyport::objc

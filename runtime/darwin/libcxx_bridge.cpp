@@ -1,5 +1,6 @@
 #include "libcxx_bridge.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -22,8 +23,10 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 
 #include "../core/logger.hpp"
+#include "../objc/objc_runtime.hpp"
 #include "darwin_abi.hpp"
 
 // Direct declarations of NDK libc++abi / libc++ symbols that have identical C++ ABI
@@ -55,25 +58,48 @@ using DeleteFn = void (*)(void*);
 
 loader::SymbolResolver* g_resolver = nullptr;
 
-void* guest_alloc(size_t sz) {
-    if (g_resolver) {
-        if (void* fn = g_resolver->resolve("<WEAK_LOOKUP>", "__Znwm", true)) {
-            return reinterpret_cast<NewFn>(fn)(sz);
-        }
+// The guest's operator new / delete (whatever "__Znwm" / "__ZdlPv" bind to, the host's unless an image overrides
+// them), so that strings the bridge grows can be freed by the game and vice versa. Resolved once, on first use: by
+// then every image is mapped and bound (only guest code calls the bridge). Until the runtime audit of 2026-11-30
+// every allocation looked the symbols up again (two std::string temporaries and the resolver's maps per call).
+std::atomic<NewFn> g_guest_new{nullptr};
+std::atomic<DeleteFn> g_guest_delete{nullptr};
+std::mutex g_guest_alloc_mtx;  // first resolution only
+
+NewFn guest_new_fn() {
+    if (NewFn fn = g_guest_new.load(std::memory_order_acquire)) return fn;
+    if (!g_resolver) return static_cast<NewFn>(&::operator new);  // before register_libcxx_symbols: not cached
+    std::lock_guard lock(g_guest_alloc_mtx);
+    NewFn fn = g_guest_new.load(std::memory_order_relaxed);
+    if (!fn) {
+        void* p = g_resolver->resolve("<WEAK_LOOKUP>", "__Znwm", true);
+        fn = p ? reinterpret_cast<NewFn>(p) : static_cast<NewFn>(&::operator new);
+        g_guest_new.store(fn, std::memory_order_release);
     }
-    return ::operator new(sz);
+    return fn;
 }
 
-void guest_free(void* p) {
-    if (!p) return;
-    if (g_resolver) {
-        if (void* fn = g_resolver->resolve("<WEAK_LOOKUP>", "__ZdlPv", true)) {
-            reinterpret_cast<DeleteFn>(fn)(p);
-            return;
-        }
+DeleteFn guest_delete_fn() {
+    if (DeleteFn fn = g_guest_delete.load(std::memory_order_acquire)) return fn;
+    if (!g_resolver) return static_cast<DeleteFn>(&::operator delete);
+    std::lock_guard lock(g_guest_alloc_mtx);
+    DeleteFn fn = g_guest_delete.load(std::memory_order_relaxed);
+    if (!fn) {
+        void* p = g_resolver->resolve("<WEAK_LOOKUP>", "__ZdlPv", true);
+        fn = p ? reinterpret_cast<DeleteFn>(p) : static_cast<DeleteFn>(&::operator delete);
+        g_guest_delete.store(fn, std::memory_order_release);
     }
-    ::operator delete(p);
+    return fn;
 }
+
+void* guest_alloc(size_t sz) { return guest_new_fn()(sz); }
+
+void guest_free(void* p) {
+    if (p) guest_delete_fn()(p);
+}
+
+// Log-line budget for messages that can come once per call: the first 16, then the 32nd, 64th, ... (n = 1-based).
+bool log_this_occurrence(uint64_t n) { return n <= 16 || (n & (n - 1)) == 0; }
 
 // Exact Apple ARM64 std::__1::basic_string<char> layout (_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT, 24 bytes)
 struct alignas(8) DarwinString {
@@ -376,7 +402,13 @@ DarwinFileStatus d_fs_status(const DarwinPath* p, DarwinErrorCode* ec) {
     std::error_code lec;
     std::filesystem::path fp(std::string_view(p->pn.data(), p->pn.size()));
     auto st = std::filesystem::status(fp, lec);
-    CYP_LOGI(kTag, "fs::status('%s') -> type=%d ec=%d", p->pn.data(), static_cast<int>(st.type()), lec.value());
+    // The game asks this per file it opens: rate-limited (it was one line per call).
+    static std::atomic<uint64_t> s_calls{0};
+    const uint64_t n = s_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (log_this_occurrence(n)) {
+        CYP_LOGI(kTag, "fs::status('%s') -> type=%d ec=%d (call %llu; logged: the first 16, then every power of two)",
+                 p->pn.data(), static_cast<int>(st.type()), lec.value(), static_cast<unsigned long long>(n));
+    }
     if (ec) {
         ec->val = lec.value();
         ec->cat = &lec.category();
@@ -489,7 +521,10 @@ using cyport::darwin::DarwinPthreadMutexAttr;
 using cyport::darwin::DarwinTimespec;
 
 // Apple std::__1::mutex is 64B wrapping Darwin pthread_mutex_t (sig = 0x32AAABA7).
+// The autorelease checkpoint (objc_runtime.hpp) is keyed on this call's return address: one compare when it does not
+// match. It runs before the lock is taken, so releasing objects never happens under the game's mutex.
 void d_mutex_lock(DarwinPthreadMutex* m) {
+    cyport::objc::autorelease_checkpoint(__builtin_return_address(0));
     if (!m) return;
     int rc = darwin_pthread_mutex_lock(m);
     if (rc != 0) std::__ndk1::__throw_system_error(rc, "mutex lock failed");
@@ -1213,8 +1248,25 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     // C++ ABI / Exceptions / Unwind
     reg("___cxa_allocate_exception", &__cxa_allocate_exception);
     reg("___cxa_free_exception", &__cxa_free_exception);
+    // One line per thrown type at its 1st, 2nd, 4th, 8th ... throw (it was one line per throw), with the type's name
+    // from the type_info (Apple arm64 marks non-unique RTTI names with bit 63 of the name pointer).
     reg("___cxa_throw", +[](void* thrown, void* tinfo, void (*dest)(void*)) {
-        CYP_LOGW("CYP_CXX", "__cxa_throw(obj=%p, tinfo=%p)", thrown, tinfo);
+        static std::mutex s_mtx;
+        static std::unordered_map<const void*, uint64_t> s_by_type;
+        uint64_t n = 0;
+        {
+            std::lock_guard lock(s_mtx);
+            n = ++s_by_type[tinfo];
+        }
+        if ((n & (n - 1)) == 0) {
+            const char* name = "?";
+            if (tinfo) {
+                const auto raw = reinterpret_cast<uintptr_t>(static_cast<const char* const*>(tinfo)[1]);
+                if (const auto masked = raw & ~(uintptr_t{1} << 63)) name = reinterpret_cast<const char*>(masked);
+            }
+            CYP_LOGW("CYP_CXX", "__cxa_throw(obj=%p, type %s, tinfo=%p): throw #%llu of this type", thrown, name, tinfo,
+                     static_cast<unsigned long long>(n));
+        }
         __cxa_throw(thrown, tinfo, dest);
     });
     reg("___cxa_begin_catch", &__cxa_begin_catch);

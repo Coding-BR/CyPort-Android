@@ -1,4 +1,7 @@
+#include <unistd.h>
+
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -21,10 +24,68 @@ extern "C" int shim_host_mul(int a, int b) {
     return a * b;
 }
 
+// The loader's lines go to logcat on Android; the test prints them as well.
+void print_log_line(cyport::LogLevel /*level*/, const char* tag, const char* msg) {
+    std::printf("[%s] %s\n", tag ? tag : "CYP", msg);
+}
+
+void print_rss(const char* when) {
+    if (FILE* f = std::fopen("/proc/self/status", "re")) {
+        char line[256];
+        long anon = -1, file = -1;
+        while (std::fgets(line, sizeof(line), f)) {
+            long v = 0;
+            if (std::sscanf(line, "RssAnon: %ld", &v) == 1) anon = v;
+            if (std::sscanf(line, "RssFile: %ld", &v) == 1) file = v;
+        }
+        std::fclose(f);
+        std::printf("[RSS] %s: RssAnon %ld KiB, RssFile %ld KiB\n", when, anon, file);
+    }
+}
+
+// The /proc/self/maps line of the mapping that holds `addr` ("" when none does).
+std::string maps_line_for(uintptr_t addr) {
+    std::string found;
+    if (FILE* f = std::fopen("/proc/self/maps", "re")) {
+        char line[512];
+        while (std::fgets(line, sizeof(line), f)) {
+            unsigned long lo = 0, hi = 0;
+            if (std::sscanf(line, "%lx-%lx", &lo, &hi) == 2 && addr >= lo && addr < hi) {
+                found = line;
+                if (!found.empty() && found.back() == '\n') found.pop_back();
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    return found;
+}
+
+// __LINKEDIT of the image is mapped from its file (the maps line names a path), not an anonymous copy, when it
+// holds at least one whole page (a smaller one is copied). True when that holds.
+bool check_linkedit_file_backed(const cyport::loader::LoadedImage& img) {
+    uint64_t filesize = 0;
+    for (const auto& s : img.parsed.segments) {
+        if (s.segname == "__LINKEDIT") filesize = s.filesize;
+    }
+    const bool expect_file = filesize >= static_cast<uint64_t>(getpagesize());
+    for (const auto& ms : img.mapped_segments) {
+        if (ms.segname != "__LINKEDIT") continue;
+        const std::string line = maps_line_for(ms.start);
+        const bool file_backed = line.find(" /") != std::string::npos;
+        std::printf("[LINKEDIT] %s (%llu bytes in the file, expected %s): %s\n", img.parsed.path.c_str(),
+                    static_cast<unsigned long long>(filesize), expect_file ? "file-backed" : "a copy", line.c_str());
+        return file_backed == expect_file;
+    }
+    std::printf("[LINKEDIT] %s: no __LINKEDIT segment\n", img.parsed.path.c_str());
+    return false;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     cyport::set_min_log_level(cyport::LogLevel::Info);
+    cyport::set_log_sink(&print_log_line);
 
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s [--map-only] <app_main.macho>\n", argv[0]);
@@ -65,6 +126,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    print_rss("after load_image");
+    const bool linkedit_file_backed = check_linkedit_file_backed(*main_img);
+
     if (map_only) {
         std::printf("MAP-ONLY SUCCESS! Loaded %u image(s), main base=0x%llx, entry=%p, unresolved=%zu\n",
                     dyld.image_count(),
@@ -75,6 +139,24 @@ int main(int argc, char** argv) {
             std::printf("  [%u] %s @ %p (slide=0x%llx)\n",
                         i, dyld.image_name(i), dyld.image_header(i),
                         static_cast<unsigned long long>(dyld.image_vmaddr_slide(i)));
+        }
+        // After loading, the exports trie is read from the mapped __LINKEDIT (dlsym path) and the flat tables keep
+        // the executable's names: every 500th trie export through both.
+        size_t checked = 0, trie_bad = 0, table_bad = 0;
+        uint64_t index = 0;
+        main_img->parsed.for_each_trie_export([&](const std::string& name, uint64_t vm_off, bool) {
+            if (index++ % 500 != 0) return;
+            ++checked;
+            void* expect = reinterpret_cast<void*>(main_img->base + vm_off);
+            if (dyld.lookup_symbol(main_img, name) != expect) ++trie_bad;
+            if (resolver.resolve("<WEAK_LOOKUP>", name, true) != expect) ++table_bad;
+        });
+        std::printf("[Exports] %zu sampled: %zu wrong through the trie (dlsym), %zu wrong through the flat tables\n",
+                    checked, trie_bad, table_bad);
+        std::printf("[LINKEDIT] mapped as expected: %s\n", linkedit_file_backed ? "yes" : "NO");
+        if (checked == 0 || trie_bad != 0 || table_bad != 0 || !linkedit_file_backed) {
+            std::fprintf(stderr, "FAIL export lookups after loading, or __LINKEDIT mapping\n");
+            return 1;
         }
         return 0;
     }
@@ -108,6 +190,16 @@ int main(int argc, char** argv) {
     auto* tls_fn = reinterpret_cast<int (*)(int)>(dyld.lookup_symbol(main_img, "test_tls_accumulate"));
     if (!tls_fn) {
         std::fprintf(stderr, "FAIL lookup_symbol test_tls_accumulate\n");
+        return 1;
+    }
+    // The executable's export names are views into its __LINKEDIT in the flat tables: a flat lookup finds the same
+    // address as the trie walk of dlsym, and so does a lookup by a name in a buffer of its own.
+    std::string flat_name = "_test_tls_accumulate";
+    void* flat = resolver.resolve("<FLAT_LOOKUP>", flat_name, false);
+    std::printf("[Test 3] flat lookup %s -> %p, dlsym -> %p; __LINKEDIT mapped as expected: %s\n", flat_name.c_str(),
+                flat, reinterpret_cast<void*>(tls_fn), linkedit_file_backed ? "yes" : "NO");
+    if (flat != reinterpret_cast<void*>(tls_fn) || !linkedit_file_backed) {
+        std::fprintf(stderr, "FAIL flat-table lookup or __LINKEDIT mapping\n");
         return 1;
     }
 

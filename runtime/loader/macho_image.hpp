@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -9,6 +10,39 @@
 #include "macho_types.hpp"
 
 namespace cyport::loader {
+
+// The bytes of a Mach-O file while it is parsed and mapped. Normally a private read-only mapping of the whole file:
+// the segments are copied out of the page cache and __LINKEDIT is mapped from the same descriptor, so the file never
+// sits in anonymous memory (until the runtime audit of 2026-11-30 it was read into a zero-filled 157 MiB vector).
+// When the file cannot be mapped it is read into a heap buffer that is not zero-filled first. Move-only; unmaps and
+// closes the descriptor on reset() and destruction.
+class FileBytes {
+public:
+    FileBytes() = default;
+    ~FileBytes() { reset(); }
+    FileBytes(FileBytes&& o) noexcept { *this = std::move(o); }
+    FileBytes& operator=(FileBytes&& o) noexcept;
+    FileBytes(const FileBytes&) = delete;
+    FileBytes& operator=(const FileBytes&) = delete;
+
+    // False with out_error set ("Cannot open Mach-O file: <path>" when it cannot be opened).
+    bool open(const std::string& path, std::string& out_error);
+    void adopt(std::vector<uint8_t> bytes);  // bytes already in memory (parse_macho_bytes): no descriptor
+    void reset();
+
+    const uint8_t* data() const { return data_; }
+    size_t size() const { return size_; }
+    int fd() const { return fd_; }  // the open file while it is held, -1 otherwise
+    bool file_mapped() const { return map_ != nullptr; }
+
+private:
+    const uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+    int fd_ = -1;
+    void* map_ = nullptr;                // mmap of the whole file
+    std::unique_ptr<uint8_t[]> heap_;    // read fallback when mmap fails
+    std::vector<uint8_t> vec_;           // adopt()
+};
 
 struct ParsedSection {
     std::string segname;
@@ -43,7 +77,7 @@ struct ParsedDylib {
 
 struct ParsedImage {
     std::string path;
-    std::vector<uint8_t> raw_bytes;
+    FileBytes file;
     uint64_t slice_offset = 0;
     uint64_t slice_size = 0;
 
@@ -68,15 +102,15 @@ struct ParsedImage {
     bool has_exports_trie = false;
     macho::LinkeditDataCommand exports_trie{};
 
-    // After the image is mapped the file copy is dropped (release_file_bytes): from then on only file offsets inside
-    // __LINKEDIT may be read through slice_data() (exports trie, symbol and string tables), and they come from the
-    // mapped segment. linkedit_bias = mapped __LINKEDIT start - its file offset.
+    // Once the segments are mapped the file is let go (release_file_bytes): from then on only file offsets inside
+    // __LINKEDIT may be read through slice_data() (fixup opcodes / chains, exports trie, symbol and string tables),
+    // and they come from the mapped segment, as in dyld. linkedit_bias = mapped __LINKEDIT start - its file offset.
     const uint8_t* linkedit_bias = nullptr;
 
-    const uint8_t* slice_data() const { return linkedit_bias ? linkedit_bias : raw_bytes.data() + slice_offset; }
+    const uint8_t* slice_data() const { return linkedit_bias ? linkedit_bias : file.data() + slice_offset; }
     bool file_bytes_released() const { return linkedit_bias != nullptr; }
-    // Frees raw_bytes. `mapped_linkedit` is the host address the __LINKEDIT segment was copied to. Returns false (and
-    // keeps the file copy) when the tables read after mapping are not all inside __LINKEDIT.
+    // Drops `file`. `mapped_linkedit` is the host address of the mapped __LINKEDIT segment. Returns false (and keeps
+    // the file) when a table read during or after mapping is not inside __LINKEDIT.
     bool release_file_bytes(const uint8_t* mapped_linkedit);
     const ParsedSection* find_section(const char* seg, const char* sect) const;
 

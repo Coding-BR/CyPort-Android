@@ -1,7 +1,7 @@
 #version 460
 // qgl_probe sgtest: how the driver lays a 64-thread compute workgroup out over subgroups, and what its subgroup
 // operations return. The translator models Metal's 32-lane SIMD-groups as the two halves of one 64-lane subgroup
-// (air_to_spirv.cpp, var_sg_lane); this shows whether a driver's subgroups look like that.
+// (air_lower_builtins.cpp, var_sg_lane); this shows whether a driver's subgroups look like that.
 // Compile: glslc --target-env=vulkan1.2 -O0 sgtest.comp -o sgtest.spv
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require

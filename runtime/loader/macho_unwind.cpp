@@ -135,7 +135,9 @@ void register_image_unwind(const LoadedImage& img) {
         return (vmaddr >= img.min_vm && a + size <= span_end) ? reinterpret_cast<const uint8_t*>(a) : nullptr;
     };
 
-    size_t compact_entries = 0, synthesized = 0, dwarf_mode = 0, native = 0, bytes = 0;
+    size_t compact_entries = 0, synthesized = 0, dwarf_mode = 0, native = 0, bytes = 0, lsda_dropped = 0;
+    uint32_t first_dropped_off = 0;
+    const char* first_dropped_why = "";
 
     const ParsedSection* us = img.parsed.find_section("__TEXT", "__unwind_info");
     const uint8_t* ui = us ? host(us->addr, us->size) : nullptr;
@@ -162,6 +164,20 @@ void register_image_unwind(const LoadedImage& img) {
             const bool lsda = (f.enc & kHasLsda) && f.lsda != 0 && p >= 1 && p <= pers.size() && pers[p - 1] != 0;
             return lsda ? p : 0u;
         };
+        // Functions whose encoding says "has an LSDA" but that get none: no LSDA in the index, no personality index,
+        // or an unbound personality slot. Exceptions then pass through them without running their cleanups or
+        // catch clauses (std::terminate at worst), so they are counted and the first one is named.
+        for (size_t i = 0; i < funcs.size(); ++i) {
+            const Func& f = funcs[i];
+            if (!(f.enc & kHasLsda) || group_of(i) != 0) continue;
+            if (lsda_dropped++ == 0) {
+                const uint32_t p = (f.enc >> kPersonalityShift) & kPersonalityMask;
+                first_dropped_off = f.off;
+                first_dropped_why = f.lsda == 0                    ? "no LSDA in the index"
+                                    : (p < 1 || p > pers.size())   ? "no personality"
+                                                                   : "personality slot not bound";
+            }
+        }
         auto* table = new std::vector<uint8_t>();
         Out out;
         out.b.reserve(funcs.size() * 48 + 256);
@@ -278,8 +294,13 @@ void register_image_unwind(const LoadedImage& img) {
         }
     }
     CYP_LOGI(kTag, "Unwind tables for %s: %zu compact entries -> %zu frame descriptions (%zu KiB), %zu left to "
-             "__eh_frame, %zu __eh_frame entries registered", name, compact_entries, synthesized, bytes / 1024,
-             dwarf_mode, native);
+             "__eh_frame, %zu __eh_frame entries registered, %zu language-data (LSDA) entries dropped", name,
+             compact_entries, synthesized, bytes / 1024, dwarf_mode, native, lsda_dropped);
+    if (lsda_dropped > 0) {
+        CYP_LOGW(kTag, "Unwind tables for %s: %zu functions lose their exception tables (first at image offset 0x%x: "
+                 "%s); a C++ exception passing through them skips their cleanups and catch clauses", name,
+                 lsda_dropped, first_dropped_off, first_dropped_why);
+    }
 }
 
 }  // namespace cyport::loader

@@ -31,9 +31,10 @@ struct MetalPerfStats {
 
 void get_perf_stats(MetalPerfStats& out);
 
-// Android surface lifecycle (any thread; JNI). surface_lost(): the SurfaceView went away (app in the
-// background): nextDrawable returns nil until surface_available() hands over the new window (acquired by
-// the caller, ownership passes to the Metal layer), which is then swapped in on the render thread.
+// Android surface lifecycle (JNI). surface_lost(): the SurfaceView went away (app in the background); called from
+// surfaceDestroyed, it releases the swapchain before it returns (GPU idle first). Until surface_available() hands over
+// the new window (acquired by the caller, ownership passes to the Metal layer; it is swapped in on the render thread),
+// nextDrawable waits up to 1 s for it and returns nil, as Metal does when no drawable comes.
 void surface_lost();
 void surface_available(ANativeWindow* window);
 // The same window now has buffers of another size (the launcher switched between "render size, the phone scales" and
@@ -78,13 +79,8 @@ struct MetalDebugOptions {
     bool gbuffer_null_vs = false;
     // The game's MetalFX frame generation (docs/metalfx_frame_interpolation.md). Up to 0.1.197 the words of the marker
     // file cyport_metalfx_framegen changed these values; since 0.1.198 nothing does (the runner leaves the
-    // defaults), the other paths stay for a later setting. Extrapolation on / off is not here since 0.1.202: it is the
-    // player's setting (set_game_fg), which the launcher sends before the game starts - the value here, applied at
-    // start, overwrote it (0.1.201: extrapolation switched off in the launcher came back on with every start).
-    // Extrapolation: each real frame is shown at the game's own clock (its time steps summed) plus a latency that
-    // covers the recent frames, so the picture advances on screen as it advanced in the game (0.1.165). false
-    // ("untimed") = shown as soon as the GPU finished it.
-    bool mtlfx_fg_timed = true;
+    // defaults), the other paths stay for a later setting. (mtlfx_fg_timed, the extrapolation mode's real frames at the
+    // game's clock, went with that mode in 0.1.235.)
     // Battery saver ("eco"): while the game's frame generation runs, game frames are limited to a whole number of
     // display refreshes per shown frame (on 120 Hz: 30 / 20 / 15 game fps = 60 / 40 / 30 shown), picked from the
     // measured GPU load so it stays below ~75%, and moved down / up as the phone heats up and cools down. Less GPU work
@@ -119,6 +115,29 @@ struct MetalDebugOptions {
     // Fog and lighting are wrong on Turnip and right on Qualcomm (2026-11-26); this tells whether Turnip's variant of
     // the translation is the cause. 0 = what the driver needs (Turnip: none of them).
     uint32_t force_shader_quirks = 0;
+    // A/B switch for the recording lock (docs/runtime-audit.md, R1 step 2.1, 2026-11-30): blit encoder copies, buffer ->
+    // texture uploads and mipmap generation record in recording mode (shared lock + their command buffer) and no
+    // longer stop every other recording thread. true = they take the lock exclusively again, exactly as up to 0.1.214
+    // (for comparing frame times, or if rendering breaks). The "Recording lock" log line names the mode.
+    bool legacy_recording_lock = false;
+    // A/B switch for the per-draw / per-dispatch recording paths (docs/runtime-audit.md, phase 2 item 4: R3 R4 R5 R6
+    // R10, 2026-11-30). false = the args ring hands each command buffer blocks it fills without a lock, only changed
+    // dynamic raster state is sent, pipeline / viewport / scissor go out with the next draw under its lock, a dispatch
+    // takes the recording lock once, command pools are reset and their command buffers reused, fences the completion
+    // thread passed are not polled again, present semaphores are recycled, and the per-encoder global mutexes (trace,
+    // cbsync, compute variants) are skipped on the common path. true = all of these as in 0.1.224. The "Record paths"
+    // log line names the mode.
+    bool legacy_record_paths = false;
+    // A/B switch for the implementation of the recording lock's shared mode (docs/runtime-audit.md, R1 step 5,
+    // 2026-12-01). false = a per-thread reader count (no cache line shared by the recording threads); true = the
+    // writer-preferring pthread rwlock as up to 0.1.225. Takes effect only before the lock's first use (set it before
+    // the game starts). The "Recording lock" log line names it.
+    bool legacy_rwlock = false;
+    // A/B switch for Private MTLBuffers (docs/runtime-audit.md M2, 2026-12-01). false = a Private buffer gets
+    // device-local memory without a host mapping, is zeroed on the GPU and -contents returns nil, as on a Mac; the rare
+    // CPU reader inside the runtime maps it on demand (VkContext::map_lazily). true = mapped host-visible memory, zeroed
+    // by memset below 1 MiB, -contents returns the mapping, as up to 0.1.226. Applies to buffers created afterwards.
+    bool legacy_private_mapped = false;
 };
 void set_debug_options(const MetalDebugOptions& opts);
 
@@ -165,12 +184,11 @@ void set_low_latency(bool on);
 //   0 = auto: by the game's motion vectors when the frame has them (MetalFX upscaler on), else by the camera;
 //   1 = camera reprojection (the camera matrices and depth; objects that move by themselves stay where they are);
 //   2 = the game's motion vectors (taken from the MetalFX upscaler; camera reprojection when there are none);
-//   3 = LSFG (the player's Lossless.dll) on the game's frame without the interface: always interpolation; frames it
-//       cannot make (no DLL, engine not ready) are made by motion vectors or the camera.
-// extrapolate: true = the generated frame continues the motion past the real frame and is shown after it (no added
-// latency); false = the frame halfway between the previous and the real frame, shown before it (half a game frame of
-// latency, no guessing). Ignored by LSFG.
-void set_game_fg(uint32_t engine, bool extrapolate);
+//   3 = LSFG (the player's Lossless.dll) on the game's frame without the interface; frames it cannot make (no DLL,
+//       engine not ready) are made by motion vectors or the camera.
+// Every generator interpolates: the frame between the previous and the real frame, shown before it (half a game frame
+// of latency, no guessing). The extrapolation mode (0.1.162-0.1.234) was removed in 0.1.235.
+void set_game_fg(uint32_t engine);
 // One line for the in-game panel: which generator made the recent generated frames, "" when the game's frame
 // generation has not run in this session.
 std::string game_fg_status_text();
@@ -191,6 +209,9 @@ void get_present_upscale_state(PresentUpscaleState& out);
 // The app went to the background (Android onPause): pipelines compiled since the last save are written to the
 // VkPipelineCache file on a worker thread, because the process may be killed while it is not visible.
 void on_app_background();
+// Android onTrimMemory(level) (docs/runtime-audit.md V1): the GPU allocator frees its empty blocks at once and the
+// dedicated memory queued for freeing; logged with the level and what was given back.
+void on_memory_trim(int level);
 // Orderly exit requested by the launcher (Back twice / the game returned): saves the pipeline cache if it has new
 // entries and flushes the log. Blocks until both are on disk (bounded by the cache write); the caller then ends
 // the process.

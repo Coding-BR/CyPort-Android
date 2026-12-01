@@ -8,6 +8,7 @@
 #include <cstring>
 #include <string>
 
+#include "core/device_info.hpp"
 #include "core/logger.hpp"
 #include "frameworks/frameworks_core.hpp"
 #include "game/cp2077_cvars.hpp"
@@ -17,7 +18,6 @@
 #include "graphics/vulkan/gpu_turbo.hpp"
 #include "graphics/vulkan/perf_hint.hpp"
 #include "graphics/vulkan/vk_context.hpp"
-#include "graphics/vulkan/vk_rt_selftest.hpp"
 
 namespace {
 
@@ -59,8 +59,8 @@ Java_com_cyport_android_CyPortJni_nativeRunGame(
     jint frame_gen,
     jint fg_flow_percent,
     jboolean fg_performance,
-    jint fg_engine,
-    jfloat display_hz) {
+    jfloat display_hz,
+    jint ab_flags) {
     ANativeWindow* window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
 
     cyport::game::RunnerConfig cfg;
@@ -89,64 +89,15 @@ Java_com_cyport_android_CyPortJni_nativeRunGame(
     cfg.frame_gen = (frame_gen == 2 || frame_gen == 3) ? static_cast<uint32_t>(frame_gen) : 0;
     cfg.fg_flow_percent = fg_flow_percent >= 25 && fg_flow_percent <= 100 ? static_cast<uint32_t>(fg_flow_percent) : 50;
     cfg.fg_performance = (fg_performance == JNI_TRUE);
-    cfg.fg_engine = fg_engine >= 0 && fg_engine <= 2 ? static_cast<uint32_t>(fg_engine) : 0;  // framegen::Engine
     cfg.display_hz = display_hz;
-
-    // Ray tracing self-test process: RtSelftestService.startTest(driverDir, driverLib, progressFile). The class is
-    // looked up here, on a thread that has the app's class loader.
-    JavaVM* vm = nullptr;
-    env->GetJavaVM(&vm);
-    jclass rt_cls = env->FindClass("com/cyport/android/RtSelftestService");
-    if (env->ExceptionCheck()) env->ExceptionClear();
-    jmethodID rt_start = rt_cls ? env->GetStaticMethodID(rt_cls, "startTest",
-                                                         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z")
-                                : nullptr;
-    if (env->ExceptionCheck()) env->ExceptionClear();
-    jclass rt_cls_ref = rt_cls && rt_start ? static_cast<jclass>(env->NewGlobalRef(rt_cls)) : nullptr;
-    if (rt_cls) env->DeleteLocalRef(rt_cls);
-    if (vm && rt_cls_ref) {
-        cfg.rt_selftest_spawn = [vm, rt_cls_ref, rt_start](const std::string& dir, const std::string& lib,
-                                                           const std::string& progress) -> bool {
-            JNIEnv* e = nullptr;
-            bool attached = false;
-            if (vm->GetEnv(reinterpret_cast<void**>(&e), JNI_VERSION_1_6) != JNI_OK) {
-                if (vm->AttachCurrentThread(&e, nullptr) != JNI_OK) return false;
-                attached = true;
-            }
-            jstring jd = e->NewStringUTF(dir.c_str());
-            jstring jl = e->NewStringUTF(lib.c_str());
-            jstring jp = e->NewStringUTF(progress.c_str());
-            jboolean ok = e->CallStaticBooleanMethod(rt_cls_ref, rt_start, jd, jl, jp);
-            if (e->ExceptionCheck()) {
-                e->ExceptionClear();
-                ok = JNI_FALSE;
-            }
-            e->DeleteLocalRef(jd);
-            e->DeleteLocalRef(jl);
-            e->DeleteLocalRef(jp);
-            if (attached) vm->DetachCurrentThread();
-            return ok == JNI_TRUE;
-        };
-    }
+    cfg.ab_flags = static_cast<uint32_t>(ab_flags) & cyport::game::RunnerConfig::kAbKnown;
 
     int ret = cyport::game::run_cp2077(cfg);
 
-    cfg.rt_selftest_spawn = nullptr;
-    if (rt_cls_ref) env->DeleteGlobalRef(rt_cls_ref);
     if (window) {
         ANativeWindow_release(window);
     }
     return static_cast<jint>(ret);
-}
-
-// Body of the ":rtselftest" process (RtSelftestService). Ends the process.
-extern "C" JNIEXPORT void JNICALL
-Java_com_cyport_android_CyPortJni_nativeRtSelftestChild(JNIEnv* env, jclass /*clazz*/, jstring driver_dir,
-                                                               jstring driver_lib, jstring progress_file) {
-    cyport::gfx::vk::VkDriverConfig d;
-    d.driver_dir = jstring_to_std(env, driver_dir);
-    d.driver_lib = jstring_to_std(env, driver_lib);
-    cyport::gfx::vk::run_rt_selftest_child(d, jstring_to_std(env, progress_file));
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -198,6 +149,12 @@ Java_com_cyport_android_CyPortJni_nativeSetAppFocused(JNIEnv* /*env*/, jclass /*
     cyport::frameworks::set_app_focused(focused == JNI_TRUE);
     // In the background the process may be killed at any time: write out what the pipeline cache gained.
     if (focused != JNI_TRUE) cyport::gfx::metal::on_app_background();
+}
+
+// Android onTrimMemory: the runtime gives back GPU memory it holds without using (docs/runtime-audit.md V1).
+extern "C" JNIEXPORT void JNICALL
+Java_com_cyport_android_CyPortJni_nativeTrimMemory(JNIEnv* /*env*/, jclass /*clazz*/, jint level) {
+    cyport::gfx::metal::on_memory_trim(static_cast<int>(level));
 }
 
 // Orderly exit (Back twice, or the game returned): pipeline cache and log reach the disk before the launcher kills
@@ -267,12 +224,11 @@ Java_com_cyport_android_CyPortJni_nativeSetLowLatency(JNIEnv* /*env*/, jclass /*
     cyport::gfx::metal::set_low_latency(on == JNI_TRUE);
 }
 
-// The game's own frame generation (gfx::metal::set_game_fg): generator 0 auto, 1 camera, 2 motion vectors, 3 LSFG;
-// extrapolation on / off. Before or while the game runs.
+// The game's own frame generation (gfx::metal::set_game_fg): generator 0 auto, 1 camera, 2 motion vectors, 3 LSFG.
+// Before or while the game runs.
 extern "C" JNIEXPORT void JNICALL
-Java_com_cyport_android_CyPortJni_nativeSetGameFg(JNIEnv* /*env*/, jclass /*clazz*/, jint engine,
-                                                         jboolean extrapolate) {
-    cyport::gfx::metal::set_game_fg(engine < 0 ? 0u : static_cast<uint32_t>(engine), extrapolate == JNI_TRUE);
+Java_com_cyport_android_CyPortJni_nativeSetGameFg(JNIEnv* /*env*/, jclass /*clazz*/, jint engine) {
+    cyport::gfx::metal::set_game_fg(engine < 0 ? 0u : static_cast<uint32_t>(engine));
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -346,10 +302,10 @@ Java_com_cyport_android_CyPortJni_nativeGameVarGet(JNIEnv* env, jclass /*clazz*/
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_cyport_android_CyPortJni_nativeSetFrameGen(JNIEnv* /*env*/, jclass /*clazz*/, jint multiplier,
-                                                           jint flow_percent, jboolean performance, jint engine) {
+                                                           jint flow_percent, jboolean performance) {
     cyport::gfx::framegen::set_live(multiplier > 0 ? static_cast<uint32_t>(multiplier) : 0,
                                        flow_percent > 0 ? static_cast<uint32_t>(flow_percent) : 50,
-                                       performance == JNI_TRUE, engine >= 0 ? static_cast<uint32_t>(engine) : 0);
+                                       performance == JNI_TRUE);
 }
 
 // The display's refresh rate changed while the game runs (the activity polls Display.refreshRate): frame pacing
@@ -410,6 +366,13 @@ Java_com_cyport_android_CyPortJni_nativeSetCpuAffinity(JNIEnv* /*env*/, jclass /
                  cores, threads);
     }
     return failed;
+}
+
+// The SoC's marketing name from the launcher's table (SocNames.kt): the log's device line and the CPU name the game
+// reads (sysctl machdep.cpu.brand_string). Called before nativeRunGame.
+extern "C" JNIEXPORT void JNICALL
+Java_com_cyport_android_CyPortJni_nativeSetSocName(JNIEnv* env, jclass /*clazz*/, jstring name) {
+    cyport::device::set_soc_brand(jstring_to_std(env, name).c_str());
 }
 
 extern "C" JNIEXPORT void JNICALL

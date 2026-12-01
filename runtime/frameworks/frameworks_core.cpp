@@ -1,8 +1,12 @@
 #include "frameworks_core.hpp"
 
+#include <pthread.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -12,10 +16,14 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "../audio/audio_shim.hpp"
+#include "../core/device_info.hpp"
 #include "../core/logger.hpp"
+#include "../darwin/thread_policy.hpp"
 #include "../objc/objc_runtime.hpp"
 
 extern "C" void* darwin_Block_copy(void* blk);
@@ -73,6 +81,8 @@ objc::ObjcClass* g_cls_nsmutable_array = nullptr;
 objc::ObjcClass* g_cls_nsdict = nullptr;
 objc::ObjcClass* g_cls_nsmutable_dict = nullptr;
 objc::ObjcClass* g_cls_nsnumber = nullptr;
+objc::ObjcClass* g_cls_cfboolean = nullptr;           // __NSCFBoolean (kCFBooleanTrue / False)
+objc::ObjcClass* g_cls_const_integer_number = nullptr;  // NSConstantIntegerNumber (the game's @123 literals)
 objc::ObjcClass* g_cls_nsurl = nullptr;
 objc::ObjcClass* g_cls_nserror = nullptr;
 objc::ObjcClass* g_cls_nsprocessinfo = nullptr;
@@ -87,7 +97,6 @@ objc::ObjcClass* g_cls_nsworkspace = nullptr;
 objc::ObjcClass* g_cls_cametallayer = nullptr;
 
 objc::ObjcObject* g_shared_app = nullptr;
-objc::ObjcObject* g_main_screen = nullptr;
 objc::ObjcObject* g_process_info = nullptr;
 objc::ObjcObject* g_file_manager = nullptr;
 objc::ObjcObject* g_notif_center = nullptr;
@@ -201,9 +210,18 @@ void wait_main_run_loop(int64_t cap_ms) {
 struct AppleCFConstantString {
     void* isa;
     uint64_t flags;
-    const char* str;
-    uint64_t length;
+    const char* str;  // 8-bit: chars; UTF-16: const char16_t*
+    uint64_t length;  // in chars / UTF-16 units
 };
+constexpr uint64_t kCFConst8Bit = 0x7c8;
+constexpr uint64_t kCFConstUtf16 = 0x7d0;
+
+// Pointer that can be an object at all: not a small integer or tagged value, 8-byte aligned (top byte ignored, as
+// objc_msgSend does). Checked before an isa is read from something the game passed in.
+bool plausible_object(const void* p) {
+    const uintptr_t u = reinterpret_cast<uintptr_t>(p) & 0x00FFFFFFFFFFFFFFULL;
+    return u >= 0x10000ULL && (u & 0x7ULL) == 0;
+}
 
 // Constant strings share the NSString isa with host CFStringObj: the game's __cfstring literals bind
 // ___CFConstantStringClassReference to g_cls_nsstring, and frameworks_ext's make_cf_const (AppKit/CF
@@ -213,21 +231,10 @@ struct AppleCFConstantString {
 bool is_host_nsstring(const objc::ObjcObject* obj) {
     if (obj->isa != g_cls_nsstring) return false;
     const uint64_t info = reinterpret_cast<const AppleCFConstantString*>(obj)->flags;
-    return info != 0x7c8 && info != 0x7d0;
+    return info != kCFConst8Bit && info != kCFConstUtf16;
 }
 
-std::string extract_cfstring(void* cfstr) {
-    if (!cfstr) return "";
-    auto* obj = static_cast<objc::ObjcObject*>(cfstr);
-    if (is_host_nsstring(obj)) {
-        return static_cast<CFStringObj*>(obj)->utf8;
-    }
-    auto* cstr = static_cast<AppleCFConstantString*>(cfstr);
-    if (cstr->str && cstr->length < (1u << 24)) {
-        return std::string(cstr->str, cstr->length);
-    }
-    return "";
-}
+std::string extract_cfstring(void* cfstr) { return cf_string_utf8(cfstr); }
 
 CFStringObj* make_nsstring(const std::string& s) {
     auto* o = static_cast<CFStringObj*>(objc::alloc_object(g_cls_nsstring, sizeof(CFStringObj)));
@@ -360,15 +367,32 @@ void* cf_string_create_bytes(void*, const uint8_t* bytes, long num_bytes, uint32
     if (!bytes || num_bytes <= 0) return make_nsstring("");
     return make_nsstring(std::string(reinterpret_cast<const char*>(bytes), static_cast<size_t>(num_bytes)));
 }
+// UTF-8 copies of UTF-16 constant strings for CFStringGetCStringPtr / -UTF8String: made once per constant (constants
+// are immortal), never freed.
+const char* utf16_constant_as_utf8(const AppleCFConstantString* c) {
+    static std::mutex s_mtx;
+    static std::unordered_map<const void*, std::string> s_copies;
+    std::lock_guard lock(s_mtx);
+    auto it = s_copies.find(c);
+    if (it == s_copies.end()) it = s_copies.emplace(c, cf_string_utf8(c)).first;
+    return it->second.c_str();
+}
 const char* cf_string_get_cstr_ptr(void* s) {
     if (!s) return "";
+    if (!cf_is_string(s)) {
+        cf_log_once_per_class("CFStringGetCStringPtr / -UTF8String on a non-string (returns \"\")", s,
+                              __builtin_return_address(0));
+        return "";
+    }
     auto* obj = static_cast<objc::ObjcObject*>(s);
     if (is_host_nsstring(obj)) return static_cast<CFStringObj*>(obj)->utf8.c_str();
     auto* cstr = static_cast<AppleCFConstantString*>(s);
+    if (cstr->flags == kCFConstUtf16) return utf16_constant_as_utf8(cstr);
     return cstr->str ? cstr->str : "";
 }
+// CFString lengths are UTF-16 units (Apple); this was the UTF-8 byte count, so any non-ASCII string looked longer.
 long cf_string_get_length(void* s) {
-    return static_cast<long>(extract_cfstring(s).size());
+    return static_cast<long>(cf_string_utf16(s).size());
 }
 bool cf_string_get_cstr(void* s, char* buf, long buf_sz, uint32_t) {
     std::string str = extract_cfstring(s);
@@ -410,12 +434,15 @@ const void* cf_array_get_value(void* arr_raw, long idx) {
     return arr->items[static_cast<size_t>(idx)];
 }
 
+// Dictionary keys: cf_dictionary_key (string contents; numbers by value; other objects by identity, logged). Until
+// the runtime audit of 2026-11-30 every key went through extract_cfstring, which read any non-string as a constant
+// string (its +16 / +24 words as a char pointer and a length).
 void* cf_dict_create(void*, const void** keys, const void** vals, long count, void*, void*) {
     auto* d = static_cast<CFDictObj*>(objc::alloc_object(g_cls_nsdict, sizeof(CFDictObj)));
     new (&d->kv) std::unordered_map<std::string, void*>();
     for (long i = 0; i < count; ++i) {
         if (keys && keys[i]) {
-            d->kv[extract_cfstring(const_cast<void*>(keys[i]))] = vals ? const_cast<void*>(vals[i]) : nullptr;
+            d->kv[cf_dictionary_key(keys[i])] = vals ? const_cast<void*>(vals[i]) : nullptr;
         }
     }
     return d;
@@ -423,7 +450,7 @@ void* cf_dict_create(void*, const void** keys, const void** vals, long count, vo
 bool cf_dict_get_value_if_present(void* dict_raw, const void* key, const void** out_val) {
     auto* d = static_cast<CFDictObj*>(dict_raw);
     if (!d || !key) return false;
-    auto it = d->kv.find(extract_cfstring(const_cast<void*>(key)));
+    auto it = d->kv.find(cf_dictionary_key(key));
     if (it == d->kv.end()) return false;
     if (out_val) *out_val = it->second;
     return true;
@@ -572,12 +599,12 @@ void* nsdict_init(CFDictObj* self, objc::SEL) {
 }
 void* nsdict_objectForKey(CFDictObj* self, objc::SEL, void* key) {
     if (!self || !key) return nullptr;
-    auto it = self->kv.find(extract_cfstring(key));
+    auto it = self->kv.find(cf_dictionary_key(key));
     return (it != self->kv.end()) ? it->second : nullptr;
 }
 void nsdict_setObjectForKey(CFDictObj* self, objc::SEL, void* val, void* key) {
     if (!self || !key) return;
-    std::string k = extract_cfstring(key);
+    std::string k = cf_dictionary_key(key);
     if (val) self->kv[k] = val;
     else self->kv.erase(k);
 }
@@ -629,12 +656,17 @@ void* nspi_processInfo(objc::ObjcClass*, objc::SEL) {
 extern "C" uint64_t darwin_reported_memory_override();  // darwin_sysctl_env.cpp: 0 = no override
 
 uint64_t nspi_physicalMemory(objc::ObjcObject*, objc::SEL) {
-    // The launcher's "memory the game sees" (same value as sysctl hw.memsize then); otherwise 10 GiB as before.
+    // The launcher's "memory the game sees" (same value as sysctl hw.memsize then). Otherwise 10 GiB as it has always
+    // been on 12 GB phones, but never more than the device has: a 6 or 8 GB phone was told 10 GiB here while hw.memsize
+    // said its real size.
     if (const uint64_t forced = darwin_reported_memory_override()) return forced;
-    return 10ULL * 1024 * 1024 * 1024;
+    constexpr uint64_t kCap = 10ULL * 1024 * 1024 * 1024;
+    const uint64_t ram = device::info().ram_bytes;
+    return ram ? std::min(kCap, ram) : kCap;
 }
+// The CPU count the game is told everywhere (docs/runtime-audit.md D4c: the system's, or the launcher's experiment).
 uint64_t nspi_processorCount(objc::ObjcObject*, objc::SEL) {
-    return 8;
+    return static_cast<uint64_t>(darwin_reported_cpu_count());
 }
 struct NSOperatingSystemVersion {
     int64_t majorVersion;
@@ -645,7 +677,11 @@ NSOperatingSystemVersion nspi_operatingSystemVersion(objc::ObjcObject*, objc::SE
     return {15, 5, 0};
 }
 void* nspi_operatingSystemVersionString(objc::ObjcObject*, objc::SEL) {
-    return make_nsstring("Version 15.5 (CyPort-Android Android 16)");
+    // The macOS version the game is told, with the phone's real Android release after it.
+    static const std::string s_text = "Version 15.5 (CyPort-Android Android " +
+                                      (device::info().android_release.empty() ? std::string("?")
+                                                                              : device::info().android_release) + ")";
+    return make_nsstring(s_text.c_str());
 }
 
 void* nsfm_defaultManager(objc::ObjcClass*, objc::SEL) {
@@ -727,13 +763,21 @@ void* nsapp_nextEventMatchingMask(objc::ObjcObject*, objc::SEL, uint64_t, void*,
     return nullptr;  // No pending AppKit event yet
 }
 
+// The one screen, its +[NSScreen screens] array and its -deviceDescription are made once and live for ever, as AppKit
+// keeps them while the screen set does not change. Until the runtime audit of 2026-11-30 -screens and
+// -deviceDescription built new objects on every call that nobody released (+0 results, never autoreleased), and the
+// main screen was created without a guard against two threads asking at once. Function-local statics: initialised
+// once even when threads race.
 void* nsscreen_mainScreen(objc::ObjcClass*, objc::SEL) {
-    if (!g_main_screen) g_main_screen = objc::alloc_object(g_cls_nsscreen, sizeof(objc::ObjcObject));
-    return g_main_screen;
+    static objc::ObjcObject* const s_screen = objc::alloc_object(g_cls_nsscreen, sizeof(objc::ObjcObject));
+    return s_screen;
 }
 void* nsscreen_screens(objc::ObjcClass*, objc::SEL) {
-    const void* arr[1] = {nsscreen_mainScreen(nullptr, nullptr)};
-    return cf_array_create(nullptr, arr, 1, nullptr);
+    static void* const s_screens = [] {
+        const void* arr[1] = {nsscreen_mainScreen(nullptr, nullptr)};
+        return cf_array_create(nullptr, arr, 1, nullptr);
+    }();
+    return s_screens;
 }
 NSRect nsscreen_frame(objc::ObjcObject*, objc::SEL) {
     return {0.0, 0.0, static_cast<double>(g_display.width), static_cast<double>(g_display.height)};
@@ -772,8 +816,10 @@ size_t cg_display_pixels_wide(uint32_t) { return g_display.width; }
 size_t cg_display_pixels_high(uint32_t) { return g_display.height; }
 bool cg_display_is_builtin(uint32_t) { return true; }
 bool cg_display_is_in_mirror_set(uint32_t) { return false; }
-uint32_t cg_display_vendor(uint32_t) { return 0x5143; }
-uint32_t cg_display_model(uint32_t) { return 0x0825; }
+// Built-in display vendor / model: the GPU's Vulkan vendor and model code (device_info.cpp), as these always were for
+// the Adreno 825 (0x5143 Qualcomm, 0x825). Vulkan is up before the game starts (pipeline warm-up), so 0 is not seen.
+uint32_t cg_display_vendor(uint32_t) { return device::gpu_vendor_id() & 0xFFFFu; }
+uint32_t cg_display_model(uint32_t) { return device::gpu_model_code(); }
 uint32_t cg_display_serial(uint32_t) { return 1; }
 void* cg_display_copy_mode(uint32_t) { return reinterpret_cast<void*>(1); }
 void* cg_display_copy_all_modes(uint32_t, void*) {
@@ -790,7 +836,15 @@ int cg_warp_mouse(NSPoint) { return 0; }
 // --- IOKit / NSLog / Globals ---
 uint32_t g_io_main_port = 0;
 void* g_cf_allocator_default = nullptr;
-uint8_t g_cf_boolean_true = 1;
+// kCFBooleanTrue / kCFBooleanFalse: real objects of class __NSCFBoolean (an NSNumber subclass, as on Apple: NSNumber
+// methods, CFGetTypeID, CFNumberGetValue work on them). Each sits kStaticObjPrefix bytes into zeroed storage, where
+// alloc_object's header would be: retain / release / autorelease find no header magic there and leave the object
+// alone, so the booleans are immortal like Apple's. Until the runtime audit of 2026-11-30 kCFBooleanTrue pointed to a
+// lone byte 1 (its "isa" was whatever followed it in memory) and kCFBooleanFalse was not exported.
+constexpr size_t kStaticObjPrefix = 64;  // >= the 32-byte host object header
+alignas(16) uint8_t g_cf_boolean_storage[2][kStaticObjPrefix + sizeof(CFNumberObj)] = {};
+void* g_cf_boolean_true_ptr = nullptr;   // the values of the _kCFBooleanTrue / _kCFBooleanFalse globals
+void* g_cf_boolean_false_ptr = nullptr;
 AppleCFConstantString g_ns_default_runloop_mode = {nullptr, 0x7c8, "kCFRunLoopDefaultMode", 21};
 AppleCFConstantString g_ns_common_modes = {nullptr, 0x7c8, "kCFRunLoopCommonModes", 21};
 AppleCFConstantString g_ns_event_tracking_mode = {nullptr, 0x7c8, "NSEventTrackingRunLoopMode", 26};
@@ -1161,7 +1215,214 @@ void register_virtual_game_controller() {
     CYP_LOGI(kTag, "GameController: virtual controller %p (extendedGamepad %p) registered", ctrl, gp);
 }
 
+// Whether `obj` (already checked by plausible_object) is an instance of `cls` or of a subclass. Superclass links sit
+// at +8 in both the host ObjcClass and a guest class_t, so guest subclasses of the host classes are found too.
+bool instance_of(const void* obj, const objc::ObjcClass* cls) {
+    if (!cls) return false;
+    const objc::ObjcClass* c = static_cast<const objc::ObjcObject*>(obj)->isa;
+    for (int depth = 0; c && depth < 16; ++depth) {
+        if (c == cls) return true;
+        if (!plausible_object(c)) return false;
+        c = c->superclass;
+    }
+    return false;
+}
+
+void append_utf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80) {
+        out += static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        out += static_cast<char>(0xF0 | (cp >> 18));
+        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+}
+
 }  // namespace
+
+// --- CoreFoundation object helpers (frameworks_core.hpp) ---------------------------------------------------------
+std::u16string utf8_to_utf16(std::string_view s) {
+    static constexpr uint32_t kMinOfLength[5] = {0, 0, 0x80, 0x800, 0x10000};  // overlong forms are invalid
+    std::u16string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        const auto lead = static_cast<uint8_t>(s[i]);
+        uint32_t cp = lead;
+        size_t n = 1;
+        if (lead >= 0x80) {
+            n = (lead & 0xE0) == 0xC0 ? 2 : (lead & 0xF0) == 0xE0 ? 3 : (lead & 0xF8) == 0xF0 ? 4 : 0;
+            bool ok = n != 0 && i + n <= s.size();
+            if (ok) {
+                cp = lead & (0x7F >> n);
+                for (size_t k = 1; k < n && ok; ++k) {
+                    const auto cont = static_cast<uint8_t>(s[i + k]);
+                    ok = (cont & 0xC0) == 0x80;
+                    cp = (cp << 6) | (cont & 0x3F);
+                }
+                ok = ok && cp >= kMinOfLength[n] && cp <= 0x10FFFF && (cp < 0xD800 || cp > 0xDFFF);
+            }
+            if (!ok) {  // one U+FFFD per bad byte, resynchronising on the next one
+                out.push_back(u'�');
+                ++i;
+                continue;
+            }
+        }
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            out.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+            out.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+        } else {
+            out.push_back(static_cast<char16_t>(cp));
+        }
+        i += n;
+    }
+    return out;
+}
+
+std::string utf16_to_utf8(const char16_t* u, size_t n) {
+    std::string out;
+    if (!u) return out;
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t cp = u[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n && u[i + 1] >= 0xDC00 && u[i + 1] <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (u[i + 1] - 0xDC00);
+            ++i;
+        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+            cp = 0xFFFD;
+        }
+        append_utf8(out, cp);
+    }
+    return out;
+}
+
+void cf_log_once_per_class(const char* what, const void* obj, const void* caller) {
+    struct PairHash {
+        size_t operator()(const std::pair<const void*, const void*>& p) const noexcept {
+            return std::hash<const void*>{}(p.first) * 31 ^ std::hash<const void*>{}(p.second);
+        }
+    };
+    static std::mutex s_mtx;
+    static std::unordered_set<std::pair<const void*, const void*>, PairHash> s_seen;
+    const bool is_obj = obj && plausible_object(obj);
+    const objc::ObjcClass* cls = is_obj ? objc::object_class(obj) : nullptr;
+    // nil and non-object pointers each share one key per message
+    const void* key = !obj ? nullptr : is_obj ? static_cast<const void*>(cls) : reinterpret_cast<const void*>(1);
+    {
+        std::lock_guard lock(s_mtx);
+        if (s_seen.size() >= 1024 || !s_seen.insert({what, key}).second) return;
+    }
+    const char* cls_name = !obj ? "<nil>" : !is_obj ? "<not an object>" : (cls && cls->name) ? cls->name : "<no class>";
+    char thread[32] = "?";
+    pthread_getname_np(pthread_self(), thread, sizeof(thread));
+    if (const uint64_t vm = objc::game_vm_address(caller)) {
+        CYP_LOGW(kTag, "%s: object %p of class %s, called from game vm 0x%llx, thread %d '%s' (logged once per class)",
+                 what, obj, cls_name, static_cast<unsigned long long>(vm), static_cast<int>(gettid()), thread);
+    } else {
+        CYP_LOGW(kTag, "%s: object %p of class %s, called from %p, thread %d '%s' (logged once per class)", what, obj,
+                 cls_name, caller, static_cast<int>(gettid()), thread);
+    }
+}
+
+bool cf_is_string(const void* obj) {
+    return obj && plausible_object(obj) && instance_of(obj, g_cls_nsstring);
+}
+
+std::string cf_string_utf8(const void* s) {
+    if (!s) return {};
+    if (!cf_is_string(s)) {
+        cf_log_once_per_class("CFString / NSString contents of a non-string (read as \"\")", s,
+                              __builtin_return_address(0));
+        return {};
+    }
+    const auto* obj = static_cast<const objc::ObjcObject*>(s);
+    if (is_host_nsstring(obj)) return static_cast<const CFStringObj*>(obj)->utf8;
+    const auto* c = static_cast<const AppleCFConstantString*>(s);
+    if (!c->str || c->length >= (1u << 24)) return {};
+    if (c->flags == kCFConstUtf16) return utf16_to_utf8(reinterpret_cast<const char16_t*>(c->str), c->length);
+    return std::string(c->str, c->length);
+}
+
+std::u16string cf_string_utf16(const void* s) {
+    if (s && cf_is_string(s) && !is_host_nsstring(static_cast<const objc::ObjcObject*>(s))) {
+        const auto* c = static_cast<const AppleCFConstantString*>(s);
+        if (c->flags == kCFConstUtf16 && c->str && c->length < (1u << 24)) {
+            return std::u16string(reinterpret_cast<const char16_t*>(c->str), c->length);
+        }
+    }
+    return utf8_to_utf16(cf_string_utf8(s));
+}
+
+void* cf_make_string(const std::string& utf8) { return make_nsstring(utf8); }
+
+std::string cf_dictionary_key(const void* key) {
+    if (cf_is_string(key)) return cf_string_utf8(key);
+    // NSNumber keys compare by value in Foundation (-isEqual:): @1 and @1.0 are the same key.
+    char buf[40];
+    CfNumberValue v;
+    if (cf_number_value(key, &v)) {
+        if (v.is_unsigned) {
+            std::snprintf(buf, sizeof(buf), "\x02%llu", static_cast<unsigned long long>(v.i));
+        } else if (!v.is_float) {
+            std::snprintf(buf, sizeof(buf), "\x02%lld", static_cast<long long>(v.i));
+        } else if (v.f == static_cast<double>(static_cast<long long>(v.f)) && std::abs(v.f) < 9.0e18) {
+            std::snprintf(buf, sizeof(buf), "\x02%lld", static_cast<long long>(v.f));
+        } else {
+            std::snprintf(buf, sizeof(buf), "\x02%.17g", v.f);
+        }
+        return buf;
+    }
+    cf_log_once_per_class("Dictionary key that is neither a string nor a number (keyed by identity)", key,
+                          __builtin_return_address(0));
+    std::snprintf(buf, sizeof(buf), "\x01%p", key);
+    return buf;
+}
+
+CfKind cf_kind_of(const void* obj) {
+    if (!obj) return CfKind::kNull;
+    if (!plausible_object(obj)) return CfKind::kOther;
+    if (instance_of(obj, g_cls_nsstring)) return CfKind::kString;
+    if (instance_of(obj, g_cls_cfboolean)) return CfKind::kBoolean;  // before NSNumber, its superclass
+    if (instance_of(obj, g_cls_nsnumber) || instance_of(obj, g_cls_const_integer_number)) return CfKind::kNumber;
+    if (instance_of(obj, g_cls_nsdata)) return CfKind::kData;
+    if (instance_of(obj, g_cls_nsarray)) return CfKind::kArray;
+    if (instance_of(obj, g_cls_nsdict)) return CfKind::kDictionary;
+    return CfKind::kOther;
+}
+
+bool cf_number_value(const void* obj, CfNumberValue* out) {
+    if (!obj || !out || !plausible_object(obj)) return false;
+    if (instance_of(obj, g_cls_nsnumber)) {  // NSNumber and __NSCFBoolean
+        const auto* n = static_cast<const CFNumberObj*>(obj);
+        *out = CfNumberValue{n->i64, n->f64, n->is_float, false};
+        return true;
+    }
+    if (instance_of(obj, g_cls_const_integer_number)) {
+        // Clang's layout for an @123 literal (objc constant literals): {isa, @encode of the type, long long value}.
+        struct ConstantIntegerNumber {
+            void* isa;
+            const char* encoding;
+            long long value;
+        };
+        const auto* c = static_cast<const ConstantIntegerNumber*>(obj);
+        const char e = c->encoding ? c->encoding[0] : 'q';
+        const bool is_unsigned = e == 'C' || e == 'S' || e == 'I' || e == 'L' || e == 'Q';
+        const double f = is_unsigned ? static_cast<double>(static_cast<uint64_t>(c->value))
+                                     : static_cast<double>(c->value);
+        *out = CfNumberValue{c->value, f, false, is_unsigned};
+        return true;
+    }
+    return false;
+}
 
 void set_app_focused(bool focused) {
     g_focus_change_pending.store(focused ? 1 : -1, std::memory_order_release);
@@ -1317,7 +1578,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* cls, objc::SEL, void* const* vals, void* const* keys, uint64_t count) -> void* {
             auto* d = static_cast<CFDictObj*>(nsdict_cls_dict(cls, nullptr));
             for (uint64_t i = 0; i < count; ++i) {
-                if (keys && vals && keys[i] && vals[i]) d->kv[extract_cfstring(keys[i])] = vals[i];
+                if (keys && vals && keys[i] && vals[i]) d->kv[cf_dictionary_key(keys[i])] = vals[i];
             }
             return d;
         }));
@@ -1350,6 +1611,17 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsnumber, "unsignedIntegerValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> uint64_t { return n ? static_cast<uint64_t>(n->i64) : 0; }));
     objc::register_method(g_cls_nsnumber, "doubleValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> double { return n ? n->f64 : 0.0; }));
     objc::register_method(g_cls_nsnumber, "floatValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> float { return n ? static_cast<float>(n->f64) : 0.0f; }));
+    objc::register_method(g_cls_nsnumber, "boolValue", reinterpret_cast<objc::IMP>(+[](CFNumberObj* n, objc::SEL) -> bool {
+        return n && (n->is_float ? n->f64 != 0.0 : n->i64 != 0);
+    }));
+    g_cls_cfboolean = objc::register_class("__NSCFBoolean", g_cls_nsnumber, sizeof(CFNumberObj));
+    for (int b = 0; b < 2; ++b) {
+        auto* obj = new (g_cf_boolean_storage[b] + kStaticObjPrefix) CFNumberObj{};
+        obj->isa = g_cls_cfboolean;
+        obj->i64 = b;
+        obj->f64 = b;
+        (b ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr) = obj;
+    }
     g_cls_nsurl = objc::register_class("NSURL", nsobj, sizeof(CFStringObj));
     objc::register_class_method(g_cls_nsurl, "fileURLWithPath:", reinterpret_cast<objc::IMP>(&nsurl_fileURLWithPath));
     objc::register_method(g_cls_nsurl, "path", reinterpret_cast<objc::IMP>(&nsurl_path));
@@ -1413,12 +1685,15 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> double { return 1.0 / g_display.refresh_hz; }));
     objc::register_method(g_cls_nsscreen, "deviceDescription",
         reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
-            auto* d = static_cast<CFDictObj*>(nsdict_cls_dict(g_cls_nsmutable_dict, nullptr));
-            auto* num = static_cast<CFNumberObj*>(objc::alloc_object(g_cls_nsnumber, sizeof(CFNumberObj)));
-            num->i64 = 1;
-            num->f64 = 1.0;
-            d->kv["NSScreenNumber"] = num;
-            return d;
+            static void* const s_desc = [] {
+                auto* d = static_cast<CFDictObj*>(nsdict_cls_dict(g_cls_nsdict, nullptr));
+                auto* num = static_cast<CFNumberObj*>(objc::alloc_object(g_cls_nsnumber, sizeof(CFNumberObj)));
+                num->i64 = 1;
+                num->f64 = 1.0;
+                d->kv["NSScreenNumber"] = num;
+                return d;
+            }();
+            return s_desc;
         }));
 
     struct AppKitState {
@@ -1669,6 +1944,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     for (const char* cname : extra_classes) {
         objc::register_class(cname, nsobj);
     }
+    g_cls_const_integer_number = objc::lookup_class("NSConstantIntegerNumber");
     // +[NSMenu setMenuBarVisible:] (fullscreen setup): there is no menu bar on Android.
     objc::register_class_method(objc::lookup_class("NSMenu"), "setMenuBarVisible:",
                                 reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, bool) {}));
@@ -1795,6 +2071,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
 
     if (auto* cls_av_eng = objc::lookup_class("AVAudioEngine")) {
         static auto engine_dtor = +[](objc::ObjcObject* o) { audio::av_engine_forget(o); };
+        // The output node reports the stereo AAudio device (outputFormatForBus: below). Whether the game's Wwise sink
+        // then renders stereo or its 36-channel spatial mix does not depend on this node or its class (the sink never
+        // checks either); audio::apply_output_mode decides that (runtime audit O2, audio_shim.hpp).
         objc::register_method(cls_av_eng, "outputNode", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
             static objc::ObjcObject* out_node = objc::alloc_object(objc::lookup_class("AVAudioEnvironmentNode"), sizeof(objc::ObjcObject));
             return out_node;
@@ -2197,14 +2476,13 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         auto** slot = new void*(make_nsstring(text));
         resolver.register_host_library_symbol(lib, sym, slot);
     };
-    static void* g_cf_boolean_true_ptr = &g_cf_boolean_true;
-
     auto reg_cf = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("CoreFoundation", name, reinterpret_cast<void*>(ptr));
     };
     reg_cf("___CFConstantStringClassReference", g_cls_nsstring);
     reg_cf("_kCFAllocatorDefault", &g_cf_allocator_default);
     reg_cf("_kCFBooleanTrue", &g_cf_boolean_true_ptr);
+    reg_cf("_kCFBooleanFalse", &g_cf_boolean_false_ptr);
     reg_cf("_CFAllocatorGetDefault", +[]() -> void* { return &g_cf_allocator_default; });
     reg_cf("_CFStringCreateWithCString", &cf_string_create_cstr);
     reg_cf("_CFStringCreateWithBytes", &cf_string_create_bytes);

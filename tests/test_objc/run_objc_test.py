@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Builds the Stage 4 Objective-C + libc++ + frameworks tests (and the CP2077 audit) and runs them on the device.
 
 The Android SDK / NDK is found by tools/toolchain.py (ANDROID_HOME, .deps/, Android Studio's default folder)."""
@@ -61,9 +61,12 @@ def main() -> int:
         ROOT / "runtime" / "darwin" / "darwin_dispatch.cpp",
         ROOT / "runtime" / "darwin" / "darwin_sysctl_env.cpp",
         ROOT / "runtime" / "darwin" / "darwin_crt.cpp",
+        ROOT / "runtime" / "darwin" / "darwin_signals.cpp",
+        ROOT / "runtime" / "darwin" / "darwin_sync.cpp",
         ROOT / "runtime" / "darwin" / "libcxx_bridge.cpp",
         ROOT / "runtime" / "objc" / "objc_runtime.cpp",
         ROOT / "runtime" / "frameworks" / "frameworks_core.cpp",
+        ROOT / "runtime" / "audio" / "audio_shim.cpp",
     ]
     run([
         CLANGXX,
@@ -74,6 +77,7 @@ def main() -> int:
         "-static-libstdc++",
         *[str(s) for s in sources],
         "-llog",
+        "-laaudio",
         "-o",
         test_exe,
     ])

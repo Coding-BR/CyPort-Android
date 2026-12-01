@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -31,19 +32,25 @@ struct VkDriverConfig {
     std::string driver_lib;  // file name of the custom driver HAL (e.g. vulkan.ad07XX.so)
 };
 
+class GpuAllocator;
+
 struct VkAllocatedBuffer {
     VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;  // a dedicated allocation of its own (null: placed or sub-allocated)
     VkDeviceSize size = 0;
     VkDeviceAddress device_address = 0;
     void* mapped = nullptr;
     VkDeviceSize alloc_bytes = 0;  // device memory behind it (VkContext's memory statistics)
+    uint64_t suballoc = 0;         // its range in a GpuAllocator block (0: not sub-allocated)
+    bool host_mappable = false;    // its memory type is host-visible: map_lazily() can give a host address
+    bool lazily_mapped = false;    // `mapped` came from map_lazily()
 };
 
 struct VkAllocatedImage {
     VkImage image = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;  // a dedicated allocation of its own (null: placed or sub-allocated)
+    uint64_t suballoc = 0;                   // its range in a GpuAllocator block (0: not sub-allocated)
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -82,7 +89,7 @@ struct MemoryPlacer {
 
 class VkContext {
 public:
-    VkContext() = default;
+    VkContext();  // out of line: allocator_ holds an incomplete GpuAllocator here
     ~VkContext();
 
     VkContext(const VkContext&) = delete;
@@ -95,8 +102,8 @@ public:
 
     bool create_swapchain(ANativeWindow* window, uint32_t width, uint32_t height);
     // out_result (optional) receives the raw VkResult (VK_ERROR_OUT_OF_DATE_KHR, VK_ERROR_SURFACE_LOST_KHR...).
-    // timeout_ns: how long to wait for a free image (default: forever); on a timeout the result is VK_TIMEOUT /
-    // VK_NOT_READY and false is returned.
+    // timeout_ns: how long to wait for a free image (default: forever, waited for in 1 s slices with a log line when
+    // it takes long); on a finite timeout the result is VK_TIMEOUT / VK_NOT_READY and false is returned.
     bool acquire_next_image(uint32_t& out_image_idx, VkSemaphore signal_sem, VkResult* out_result = nullptr,
                             uint64_t timeout_ns = UINT64_MAX);
     // Images to ask for beyond the surface's minimum (frame generation: several presents per game frame). Set
@@ -105,11 +112,7 @@ public:
     // Ray tracing (docs/raytracing.md): ask init() to create the device with VK_KHR_acceleration_structure and
     // VK_KHR_ray_query. Set before init(). What the driver offers is logged either way; supports_ray_query() says
     // whether the device really got them.
-    // `on_turnip`: also on Mesa Turnip, where only some builds can build large structures (see init()).
-    void set_ray_query_requested(bool on, bool on_turnip = false) {
-        ray_query_requested_ = on;
-        ray_query_on_turnip_ = on && on_turnip;
-    }
+    void set_ray_query_requested(bool on) { ray_query_requested_ = on; }
     bool supports_ray_query() const { return has_ray_query_; }
     // minAccelerationStructureScratchOffsetAlignment of the device (1 when ray queries are off).
     uint32_t accel_scratch_alignment() const { return accel_scratch_align_; }
@@ -164,6 +167,32 @@ public:
     void free_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped);
     VkDeviceSize buffer_image_granularity() const { return buffer_image_granularity_; }
 
+    // Device memory sub-allocation (GpuAllocator, docs/runtime-audit.md M1 + M3): buffers and images that no placer
+    // took get a range of a shared block instead of a vkAllocateMemory of their own, and dedicated memory is freed on
+    // the allocator's thread. Set before init(); off = one allocation per resource (the launcher's A/B switch).
+    void set_suballocation(bool on) { suballoc_requested_ = on; }
+    bool suballocation_enabled() const { return allocator_ != nullptr; }
+    GpuAllocator* allocator() { return allocator_.get(); }
+    // The block buffer over a sub-allocated resource's range (GPU fills of a new texture's memory).
+    bool suballoc_range(uint64_t handle, VkBuffer& whole, VkDeviceSize& offset, VkDeviceSize& size) const;
+    // Host address of a buffer created without a mapping (a Private MTLBuffer) when its memory type is host-visible:
+    // maps it (a sub-allocated one: its whole block) on first use. Thread-safe; nullptr when it cannot be mapped.
+    void* map_lazily(VkAllocatedBuffer& buf);
+    // Memory pressure (onTrimMemory): the allocator frees its empty blocks now.
+    void trim_memory();
+    VkMemoryPropertyFlags memory_type_flags(uint32_t type) const {
+        return type < mem_props_.memoryTypeCount ? mem_props_.memoryTypes[type].propertyFlags : 0;
+    }
+    // Images the driver wants in an allocation of their own (prefers / requiresDedicatedAllocation), since the last call.
+    uint64_t take_dedicated_preferred() { return img_dedicated_pref_.exchange(0, std::memory_order_relaxed); }
+    // For GpuAllocator: its blocks (counted as memory_stats().pool_blocks) and dedicated memory it frees.
+    bool allocate_pool_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out);
+    void free_pool_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped);
+    void free_device_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint8_t kind);
+    // The calling thread allocates in the background: its vkAllocateMemory / vkFreeMemory time is not game-thread time
+    // (AllocWindow::bg_*, alloc_busy_ns()).
+    static void mark_background_alloc_thread();
+
     VkCommandBuffer begin_one_time_commands();
     void end_one_time_commands(VkCommandBuffer cmd);
 
@@ -173,22 +202,27 @@ public:
     // RAM, and the vendor's memory manager counts it against the app (ColorOS killed the game at about 5.2 GB in
     // log 223943), but only the mapped part of the buffers shows up in the process's RSS.
     struct MemoryStats {
-        uint64_t buffers = 0;         // all buffers
+        uint64_t buffers = 0;         // all buffers (sub-allocated ones included)
         uint64_t buffers_mapped = 0;  // of them host-visible (mapped: part of RSS once touched)
-        uint64_t images = 0;
+        uint64_t images = 0;          // all images (sub-allocated ones included)
         uint64_t heaps = 0;         // blocks of placed resources (allocate_block)
         uint64_t heaps_mapped = 0;  // of them mapped
+        uint64_t pool_blocks = 0;   // GpuAllocator blocks
+        uint64_t pool_used = 0;     // of them handed out (inside `buffers` / `images`)
+        // What the device holds for the process (-[MTLDevice currentAllocatedSize]).
+        uint64_t device_total() const { return buffers + images + heaps + (pool_blocks > pool_used ? pool_blocks - pool_used : 0); }
     };
     MemoryStats memory_stats() const {
         return {mem_buffers_.load(std::memory_order_relaxed), mem_buffers_mapped_.load(std::memory_order_relaxed),
                 mem_images_.load(std::memory_order_relaxed), mem_heaps_.load(std::memory_order_relaxed),
-                mem_heaps_mapped_.load(std::memory_order_relaxed)};
+                mem_heaps_mapped_.load(std::memory_order_relaxed), mem_pool_blocks_.load(std::memory_order_relaxed),
+                mem_pool_used_.load(std::memory_order_relaxed)};
     }
 
     // What vkAllocateMemory / vkFreeMemory cost, by what the memory is for (docs/optimization-audit-5.md, M9: the
     // "Memory allocations" line). Log 220507 had single allocations of 45-97 ms while the world streamed in; this
     // says which allocations they are (kind, size, memory type) before any sub-allocator is written for them.
-    enum AllocKind : uint8_t { kAllocBuffer = 0, kAllocImage = 1, kAllocBlock = 2, kAllocKinds = 3 };
+    enum AllocKind : uint8_t { kAllocBuffer = 0, kAllocImage = 1, kAllocBlock = 2, kAllocPool = 3, kAllocKinds = 4 };
     static constexpr int kAllocTimeBuckets = 6;  // < 0.1, < 0.5, < 2, < 8, < 32, >= 32 ms
     static constexpr int kAllocSizeBuckets = 6;  // < 64 KiB, < 1, < 4, < 16, < 64, >= 64 MiB
     struct AllocSlow {                           // one call of >= 2 ms
@@ -206,6 +240,7 @@ public:
         uint64_t size_hist[kAllocSizeBuckets] = {};  // allocations only
         uint64_t size_ns[kAllocSizeBuckets] = {};    // their time by size bucket
         uint64_t max_ns = 0, free_max_ns = 0;
+        uint64_t bg_n = 0, bg_ns = 0;  // of all calls: on a background thread (GpuAllocator's), not a game thread
         std::vector<AllocSlow> slow;  // the longest calls of the window (at most kAllocSlowKept), any order
     };
     static constexpr size_t kAllocSlowKept = 12;
@@ -261,6 +296,8 @@ public:
     // dualSrcBlend: Metal [[color(0), index(1)]] outputs and MTLBlendFactorSource1* blend factors.
     bool dual_src_blend_enabled() const { return has_dual_src_blend_; }
     bool depth_clamp_dynamic_enabled() const { return has_dyn_depth_clamp_; }
+    // depthClamp feature (enabled whenever offered): depthClampEnable in a pipeline's rasterization state.
+    bool depth_clamp_enabled() const { return has_depth_clamp_; }
     // MTLSamplerDescriptor.maxAnisotropy > 1 / MTLSamplerAddressModeMirrorClampToEdge.
     bool sampler_anisotropy_enabled() const { return has_sampler_aniso_; }
     float max_sampler_anisotropy() const { return max_sampler_aniso_; }
@@ -294,6 +331,16 @@ public:
 private:
     void destroy_swapchain();
     static int64_t steady_ns();  // CLOCK_MONOTONIC, the clock of VK_GOOGLE_display_timing on Android
+    // Log lines of acquire_next_image / present: a long run without an image, OUT_OF_DATE, SURFACE_LOST.
+    void note_acquire_result(VkResult r);
+    void log_swapchain_error(const char* op, VkResult r);
+    static constexpr uint64_t kAcquireForeverSliceNs = 1'000'000'000ULL;  // one wait of an acquire "forever"
+    static constexpr int64_t kAcquireStallLogNs = 1'000'000'000LL;        // first log of a run without an image
+    static constexpr int64_t kAcquireStallGapNs = 250'000'000LL;          // a longer pause between tries ends a run
+    std::atomic<int64_t> acquire_wait_since_ns_{0};  // start of the current run of VK_TIMEOUT / VK_NOT_READY, 0 = none
+    std::atomic<int64_t> acquire_wait_next_log_ns_{kAcquireStallLogNs};
+    std::atomic<int64_t> acquire_last_try_ns_{0};
+    std::atomic<uint64_t> swapchain_out_of_date_{0}, swapchain_surface_lost_{0};
     // vkAllocateMemory / vkFreeMemory through these: they feed take_alloc_window().
     VkResult alloc_memory(const VkMemoryAllocateInfo& mai, VkDeviceMemory& out, AllocKind kind);
     void free_memory(VkDeviceMemory mem, VkDeviceSize bytes, AllocKind kind);
@@ -338,6 +385,7 @@ private:
     bool has_bda_ = false;
     bool has_depth_clip_control_ = false;
     bool has_depth_bias_clamp_ = false;
+    bool has_depth_clamp_ = false;
     bool has_dual_src_blend_ = false;
     bool has_dyn_depth_clamp_ = false;
     bool has_sampler_aniso_ = false;
@@ -347,12 +395,15 @@ private:
     bool has_device_fault_ = false;
     bool has_exec_props_ = false;
     bool ray_query_requested_ = false;
-    bool ray_query_on_turnip_ = false;
     bool has_ray_query_ = false;
     uint32_t accel_scratch_align_ = 1;
     bool driver_is_turnip_ = false;
     std::atomic<bool> exec_legend_logged_{false};
     std::atomic<uint64_t> mem_buffers_{0}, mem_buffers_mapped_{0}, mem_images_{0}, mem_heaps_{0}, mem_heaps_mapped_{0};
+    std::atomic<uint64_t> mem_pool_blocks_{0}, mem_pool_used_{0}, img_dedicated_pref_{0};
+    std::unique_ptr<GpuAllocator> allocator_;
+    bool suballoc_requested_ = false;
+    std::mutex lazy_map_mtx_;  // map_lazily
     VkDeviceSize buffer_image_granularity_ = 1;
     std::atomic<size_t> last_saved_cache_size_{0};
 

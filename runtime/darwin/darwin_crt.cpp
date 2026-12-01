@@ -1,5 +1,6 @@
 #include "darwin_crt.hpp"
 #include "darwin_abi.hpp"
+#include "thread_policy.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -136,6 +137,7 @@ void darwin_chkstk_darwin();
 
 extern void* darwin_NSConcreteGlobalBlock[32];
 extern void* darwin_NSConcreteStackBlock[32];
+extern void* darwin_NSConcreteMallocBlock[32];
 extern uint8_t darwin_dispatch_main_q[256];
 void darwin_Block_object_assign(void*, const void*, int);
 void darwin_Block_object_dispose(const void*, int);
@@ -438,6 +440,174 @@ void darwin_assert_rtn(const char* func, const char* file, int line, const char*
     std::abort();
 }
 
+// --- errno of the libc calls bound straight to bionic -------------------------------------------------------------
+// Those calls set bionic's errno, but the game reads errno through ___error(), which is the separate Darwin errno
+// (darwin_errno_fs.cpp). Until phase 1 a failing socket(), strtol(), fseek(), ... left the game reading a stale
+// value. ErrnoSync<fn, mode>::call clears bionic's errno, calls fn and, when the call failed by `mode` and set
+// errno, stores the translated value as the Darwin errno. Success leaves the Darwin errno alone, as Apple's libc does.
+enum class Fails {
+    kMinusOne,  // -1 / EOF (int, long, ssize_t, off_t, time_t)
+    kNull,      // nullptr
+    kNonZero,   // setvbuf
+    kErrnoSet,  // errno is the only report (strto*: ERANGE / EINVAL)
+};
+
+template <Fails M, typename R>
+bool call_failed(R r) {
+    if constexpr (M == Fails::kMinusOne) {
+        return r == static_cast<R>(-1);
+    } else if constexpr (M == Fails::kNull) {
+        return r == nullptr;
+    } else if constexpr (M == Fails::kNonZero) {
+        return r != 0;
+    } else {
+        (void)r;
+        return true;
+    }
+}
+
+template <auto Fn, Fails M>
+struct ErrnoSync;
+
+template <typename R, typename... A, R (*Fn)(A...), Fails M>
+struct ErrnoSync<Fn, M> {
+    static R call(A... args) {
+        errno = 0;
+        R r = Fn(args...);
+        if (errno != 0 && call_failed<M>(r)) sync_darwin_errno_from_host();
+        return r;
+    }
+};
+
+template <typename R, typename... A, R (*Fn)(A...) noexcept, Fails M>
+struct ErrnoSync<Fn, M> {
+    static R call(A... args) {
+        errno = 0;
+        R r = Fn(args...);
+        if (errno != 0 && call_failed<M>(r)) sync_darwin_errno_from_host();
+        return r;
+    }
+};
+
+template <auto Fn, Fails M>
+constexpr auto errno_synced = &ErrnoSync<Fn, M>::call;
+
+// fread / fwrite report an error by a short count (errno set) and the end of file by a short count without errno.
+size_t darwin_fread(void* ptr, size_t size, size_t n, FILE* f) {
+    errno = 0;
+    size_t r = std::fread(ptr, size, n, f);
+    if (r < n && errno != 0) sync_darwin_errno_from_host();
+    return r;
+}
+
+size_t darwin_fwrite(const void* ptr, size_t size, size_t n, FILE* f) {
+    errno = 0;
+    size_t r = std::fwrite(ptr, size, n, f);
+    if (r < n && errno != 0) sync_darwin_errno_from_host();
+    return r;
+}
+
+// perror prints the errno the game sees (Darwin's), not bionic's.
+void darwin_perror(const char* s) {
+    const char* msg = darwin_strerror(*darwin_errno_ptr());
+    if (s && *s) {
+        std::fprintf(stderr, "%s: %s\n", s, msg);
+    } else {
+        std::fprintf(stderr, "%s\n", msg);
+    }
+}
+
+// pthread calls that return an error number: the number is translated (Linux EAGAIN 11 is Darwin EDEADLK).
+int darwin_pthread_join(pthread_t th, void** ret) {
+    CYP_LOGI("CYP_CRT", "pthread_join(th=%p)", reinterpret_cast<void*>(th));
+    return linux_errno_to_darwin(pthread_join(th, ret));
+}
+
+int darwin_pthread_detach(pthread_t th) {
+    return linux_errno_to_darwin(pthread_detach(th));
+}
+
+// Darwin's pthread_key_t is an unsigned long (8 bytes), bionic's an int: all 8 bytes of the game's key are written.
+int darwin_pthread_key_create(unsigned long* key, void (*destructor)(void*)) {
+    pthread_key_t k{};
+    int r = pthread_key_create(&k, destructor);
+    if (r == 0 && key) *key = static_cast<unsigned long>(static_cast<uint32_t>(k));
+    return linux_errno_to_darwin(r);
+}
+
+int darwin_pthread_key_delete(unsigned long key) {
+    return linux_errno_to_darwin(pthread_key_delete(static_cast<pthread_key_t>(key)));
+}
+
+int darwin_pthread_setspecific(unsigned long key, const void* value) {
+    return linux_errno_to_darwin(pthread_setspecific(static_cast<pthread_key_t>(key), value));
+}
+
+// --- thread scheduling requests (accepted, not applied yet; logged) ------------------------------------------------
+constexpr uint32_t kSchedLogLimit = 16;
+std::atomic<uint32_t> g_setschedparam_logs{0}, g_cancel_logs{0}, g_prio_range_logs{0};
+
+// Name of `th` for the log. Only the calling thread is looked up: bionic aborts on a pthread_t of a thread that is
+// gone, and a log line must not be able to kill the game.
+void describe_thread(pthread_t th, char* buf, size_t n) {
+    if (pthread_equal(th, pthread_self())) {
+        char name[32] = "?";
+        pthread_getname_np(th, name, sizeof(name));
+        std::snprintf(buf, n, "'%s' (self)", name);
+    } else {
+        std::snprintf(buf, n, "other thread %p", reinterpret_cast<void*>(th));
+    }
+}
+
+const char* darwin_policy_name(int policy) {
+    switch (policy) {  // Darwin: SCHED_OTHER 1, SCHED_RR 2, SCHED_FIFO 4
+        case 1: return "SCHED_OTHER";
+        case 2: return "SCHED_RR";
+        case 4: return "SCHED_FIFO";
+        default: return "unknown";
+    }
+}
+
+int darwin_pthread_setschedparam(pthread_t th, int policy, const sched_param* param) {
+    if (g_setschedparam_logs.fetch_add(1, std::memory_order_relaxed) < kSchedLogLimit) {
+        char who[64];
+        describe_thread(th, who, sizeof(who));
+        CYP_LOGI(kTag, "pthread_setschedparam(%s, policy=%d %s, priority=%d) caller=%p: not applied (first %u logged)",
+                 who, policy, darwin_policy_name(policy), param ? param->sched_priority : -1,
+                 __builtin_return_address(0), kSchedLogLimit);
+    }
+    return 0;
+}
+
+// Deferred cancellation is not implemented: the request is logged and reported as accepted (behaviour so far).
+int darwin_pthread_cancel(pthread_t th) {
+    if (g_cancel_logs.fetch_add(1, std::memory_order_relaxed) < kSchedLogLimit) {
+        char who[64];
+        describe_thread(th, who, sizeof(who));
+        CYP_LOGW(kTag, "pthread_cancel(%s) caller=%p: cancellation is not implemented, the thread runs on (first %u "
+                 "logged)", who, __builtin_return_address(0), kSchedLogLimit);
+    }
+    return 0;
+}
+
+// Darwin's libpthread returns default_priority -16 / +16 (15 / 47) for every policy. The Darwin policy numbers
+// (OTHER 1, RR 2, FIFO 4) mean other policies to bionic (1 = SCHED_FIFO -> 1..99), so they are not passed on.
+int darwin_sched_get_priority_min(int policy) {
+    if (g_prio_range_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+        CYP_LOGI(kTag, "sched_get_priority_min(%d %s) -> 15 caller=%p", policy, darwin_policy_name(policy),
+                 __builtin_return_address(0));
+    }
+    return 15;
+}
+
+int darwin_sched_get_priority_max(int policy) {
+    if (g_prio_range_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+        CYP_LOGI(kTag, "sched_get_priority_max(%d %s) -> 47 caller=%p", policy, darwin_policy_name(policy),
+                 __builtin_return_address(0));
+    }
+    return 47;
+}
+
 uintptr_t g_stack_chk_guard = 0x595A4D3244323037ULL;
 uint32_t g_mach_task_self = 0x103u;
 FILE* g_stdinp = nullptr;
@@ -489,6 +659,7 @@ void register_darwin_symbols(
     reg("_mach_task_self_", &g_mach_task_self);
     reg("__NSConcreteGlobalBlock", darwin_NSConcreteGlobalBlock);
     reg("__NSConcreteStackBlock", darwin_NSConcreteStackBlock);
+    reg("__NSConcreteMallocBlock", darwin_NSConcreteMallocBlock);
     reg("__Block_object_assign", &darwin_Block_object_assign);
     reg("__Block_object_dispose", &darwin_Block_object_dispose);
     reg("__dispatch_main_q", darwin_dispatch_main_q);
@@ -551,8 +722,8 @@ void register_darwin_symbols(
     reg("_statvfs", &darwin_statvfs);
     reg("_strerror", &darwin_strerror);
     reg("_strerror_r", &darwin_strerror_r);
-    reg("_getcwd", &getcwd);
-    reg("_chdir", &chdir);
+    reg("_getcwd", errno_synced<&getcwd, Fails::kNull>);
+    reg("_chdir", errno_synced<&chdir, Fails::kMinusOne>);
     reg("_getenv", +[](const char* name) -> char* {
         char* v = std::getenv(name);
         if (name) {
@@ -560,39 +731,39 @@ void register_darwin_symbols(
         }
         return v;
     });
-    reg("_readlink", &readlink);
-    reg("_symlink", &symlink);
-    reg("_link", &link);
+    reg("_readlink", errno_synced<&readlink, Fails::kMinusOne>);
+    reg("_symlink", errno_synced<&symlink, Fails::kMinusOne>);
+    reg("_link", errno_synced<&link, Fails::kMinusOne>);
     reg("_dirname", &dirname);
     reg("_basename", &basename);
-    reg("_pathconf", &pathconf);
-    reg("_pipe", &pipe);
-    reg("_dup2", &dup2);
+    reg("_pathconf", errno_synced<&pathconf, Fails::kMinusOne>);
+    reg("_pipe", errno_synced<&pipe, Fails::kMinusOne>);
+    reg("_dup2", errno_synced<&dup2, Fails::kMinusOne>);
 
     // Stdio
     reg("_fopen", &darwin_fopen);
-    reg("_freopen", &std::freopen);
-    reg("_fdopen", &fdopen);
-    reg("_fclose", &std::fclose);
-    reg("_fread", &std::fread);
-    reg("_fwrite", &std::fwrite);
-    reg("_fseek", &std::fseek);
-    reg("_fseeko", &fseeko);
-    reg("_ftell", &std::ftell);
-    reg("_ftello", &ftello);
-    reg("_fflush", &std::fflush);
+    reg("_freopen", errno_synced<&std::freopen, Fails::kNull>);
+    reg("_fdopen", errno_synced<&fdopen, Fails::kNull>);
+    reg("_fclose", errno_synced<&std::fclose, Fails::kMinusOne>);
+    reg("_fread", &darwin_fread);
+    reg("_fwrite", &darwin_fwrite);
+    reg("_fseek", errno_synced<&std::fseek, Fails::kMinusOne>);
+    reg("_fseeko", errno_synced<&fseeko, Fails::kMinusOne>);
+    reg("_ftell", errno_synced<&std::ftell, Fails::kMinusOne>);
+    reg("_ftello", errno_synced<&ftello, Fails::kMinusOne>);
+    reg("_fflush", errno_synced<&std::fflush, Fails::kMinusOne>);
     reg("_feof", &std::feof);
     reg("_ferror", &std::ferror);
     reg("_clearerr", &std::clearerr);
     reg("_rewind", &std::rewind);
-    reg("_fgetc", &std::fgetc);
-    reg("_getc", &std::getc);
-    reg("_ungetc", &std::ungetc);
-    reg("_fgets", &std::fgets);
-    reg("_fputc", &std::fputc);
-    reg("_fputs", &std::fputs);
-    reg("_fputws", &std::fputws);
-    reg("_puts", &std::puts);
+    reg("_fgetc", errno_synced<&std::fgetc, Fails::kMinusOne>);
+    reg("_getc", errno_synced<&std::getc, Fails::kMinusOne>);
+    reg("_ungetc", errno_synced<&std::ungetc, Fails::kMinusOne>);
+    reg("_fgets", errno_synced<&std::fgets, Fails::kNull>);
+    reg("_fputc", errno_synced<&std::fputc, Fails::kMinusOne>);
+    reg("_fputs", errno_synced<&std::fputs, Fails::kMinusOne>);
+    reg("_fputws", errno_synced<&std::fputws, Fails::kMinusOne>);
+    reg("_puts", errno_synced<&std::puts, Fails::kMinusOne>);
 #if defined(__aarch64__)
     reg("_printf", &cyp_darwin_printf);
     reg("_vprintf", &cyp_vprintf_stk);
@@ -605,11 +776,11 @@ void register_darwin_symbols(
     reg("_sscanf", &cyp_darwin_sscanf);
     reg("_vsscanf", &cyp_vsscanf_stk);
     reg("_vswprintf", &cyp_vswprintf_stk);
-    reg("_fileno", &fileno);
-    reg("_perror", &std::perror);
-    reg("_remove", static_cast<int (*)(const char*)>(&std::remove));
+    reg("_fileno", errno_synced<&fileno, Fails::kMinusOne>);
+    reg("_perror", &darwin_perror);
+    reg("_remove", errno_synced<static_cast<int (*)(const char*)>(&std::remove), Fails::kMinusOne>);
     reg("_setbuf", &std::setbuf);
-    reg("_setvbuf", &std::setvbuf);
+    reg("_setvbuf", errno_synced<&std::setvbuf, Fails::kNonZero>);
     reg("___sprintf_chk", &cyp_darwin_sprintf_chk);
     reg("___vsprintf_chk", &cyp_vsprintf_chk_stk);
     reg("___snprintf_chk", &cyp_darwin_snprintf_chk);
@@ -624,11 +795,11 @@ void register_darwin_symbols(
     reg("_sscanf", &std::sscanf);
     reg("_vsscanf", &std::vsscanf);
     reg("_vswprintf", &std::vswprintf);
-    reg("_fileno", &fileno);
-    reg("_perror", &std::perror);
-    reg("_remove", static_cast<int (*)(const char*)>(&std::remove));
+    reg("_fileno", errno_synced<&fileno, Fails::kMinusOne>);
+    reg("_perror", &darwin_perror);
+    reg("_remove", errno_synced<static_cast<int (*)(const char*)>(&std::remove), Fails::kMinusOne>);
     reg("_setbuf", &std::setbuf);
-    reg("_setvbuf", &std::setvbuf);
+    reg("_setvbuf", errno_synced<&std::setvbuf, Fails::kNonZero>);
     reg("___sprintf_chk", &darwin_sprintf_chk);
 #endif
 
@@ -649,7 +820,7 @@ void register_darwin_symbols(
     reg("_strncmp", &std::strncmp);
     reg("_strcpy", &std::strcpy);
     reg("_strncpy", &std::strncpy);
-    reg("_strdup", &strdup);
+    reg("_strdup", errno_synced<&strdup, Fails::kNull>);
     reg("_strlen", &std::strlen);
     reg("_strnlen", &strnlen);
     reg("_strcspn", &std::strcspn);
@@ -658,13 +829,13 @@ void register_darwin_symbols(
     reg("_strstr", static_cast<char* (*)(char*, const char*)>(&std::strstr));
     reg("_strtok", &std::strtok);
     reg("_strtok_r", &strtok_r);
-    reg("_strtod", &std::strtod);
-    reg("_strtod_l", &strtod_l);
-    reg("_strtof", &std::strtof);
-    reg("_strtol", &std::strtol);
-    reg("_strtoll", &std::strtoll);
-    reg("_strtoul", &std::strtoul);
-    reg("_strtoull", &std::strtoull);
+    reg("_strtod", errno_synced<&std::strtod, Fails::kErrnoSet>);
+    reg("_strtod_l", errno_synced<&strtod_l, Fails::kErrnoSet>);
+    reg("_strtof", errno_synced<&std::strtof, Fails::kErrnoSet>);
+    reg("_strtol", errno_synced<&std::strtol, Fails::kErrnoSet>);
+    reg("_strtoll", errno_synced<&std::strtoll, Fails::kErrnoSet>);
+    reg("_strtoul", errno_synced<&std::strtoul, Fails::kErrnoSet>);
+    reg("_strtoull", errno_synced<&std::strtoull, Fails::kErrnoSet>);
     reg("_atof", &std::atof);
     reg("_atoi", &std::atoi);
     reg("_atol", &std::atol);
@@ -675,8 +846,8 @@ void register_darwin_symbols(
     reg("_wcstombs", &std::wcstombs);
     reg("_wmemset", &std::wmemset);
     reg("_fnmatch", &fnmatch);
-    reg("_setlocale", &setlocale);
-    reg("_newlocale", &newlocale);
+    reg("_setlocale", errno_synced<&setlocale, Fails::kNull>);
+    reg("_newlocale", errno_synced<&newlocale, Fails::kNull>);
     reg("_freelocale", &freelocale);
     reg("_localeconv", &localeconv);
     reg("_abort", &std::abort);
@@ -706,16 +877,16 @@ void register_darwin_symbols(
     reg("_getpwuid_r", &darwin_getpwuid_r);
     reg("_getlogin", &darwin_getlogin);
     reg("_sleep", &sleep);
-    reg("_usleep", &usleep);
-    reg("_nanosleep", &nanosleep);
-    reg("_time", &std::time);
-    reg("_gettimeofday", &gettimeofday);
-    reg("_gmtime", &std::gmtime);
-    reg("_gmtime_r", &gmtime_r);
-    reg("_localtime", &std::localtime);
-    reg("_localtime_r", &localtime_r);
-    reg("_mktime", &std::mktime);
-    reg("_timegm", &timegm);
+    reg("_usleep", errno_synced<&usleep, Fails::kMinusOne>);
+    reg("_nanosleep", errno_synced<&nanosleep, Fails::kMinusOne>);
+    reg("_time", errno_synced<&std::time, Fails::kMinusOne>);
+    reg("_gettimeofday", errno_synced<&gettimeofday, Fails::kMinusOne>);
+    reg("_gmtime", errno_synced<&std::gmtime, Fails::kNull>);
+    reg("_gmtime_r", errno_synced<&gmtime_r, Fails::kNull>);
+    reg("_localtime", errno_synced<&std::localtime, Fails::kNull>);
+    reg("_localtime_r", errno_synced<&localtime_r, Fails::kNull>);
+    reg("_mktime", errno_synced<&std::mktime, Fails::kMinusOne>);
+    reg("_timegm", errno_synced<&timegm, Fails::kMinusOne>);
     reg("_strftime", &std::strftime);
     reg("_tzset", &tzset);
     reg("_tzname", tzname);
@@ -803,27 +974,25 @@ void register_darwin_symbols(
     reg("_pthread_attr_setschedpolicy", &darwin_pthread_attr_setschedpolicy);
     reg("_pthread_attr_setschedparam", &darwin_pthread_attr_setschedparam);
     reg("_pthread_attr_getschedparam", &darwin_pthread_attr_getschedparam);
-    reg("_pthread_setschedparam", +[](pthread_t, int, const sched_param*) -> int { return 0; });
+    reg("_pthread_setschedparam", &darwin_pthread_setschedparam);
     reg("_pthread_create", &darwin_pthread_create);
-    reg("_pthread_join", +[](pthread_t th, void** ret) -> int {
-        CYP_LOGI("CYP_CRT", "pthread_join(th=%p)", reinterpret_cast<void*>(th));
-        return pthread_join(th, ret);
-    });
-    reg("_pthread_cancel", +[](pthread_t) -> int { return 0; });
-    reg("_pthread_detach", &pthread_detach);
+    reg("_pthread_join", &darwin_pthread_join);
+    reg("_pthread_cancel", &darwin_pthread_cancel);
+    reg("_pthread_detach", &darwin_pthread_detach);
     reg("_pthread_exit", &pthread_exit);
     reg("_pthread_self", &pthread_self);
     reg("_pthread_equal", &pthread_equal);
-    reg("_pthread_key_create", &pthread_key_create);
-    reg("_pthread_key_delete", &pthread_key_delete);
+    reg("_pthread_key_create", &darwin_pthread_key_create);
+    reg("_pthread_key_delete", &darwin_pthread_key_delete);
     reg("_pthread_getspecific", &pthread_getspecific);
-    reg("_pthread_setspecific", &pthread_setspecific);
+    reg("_pthread_setspecific", &darwin_pthread_setspecific);
     reg("_pthread_setname_np", &darwin_pthread_setname_np);
     reg("_pthread_set_qos_class_self_np", &darwin_pthread_set_qos_class_self_np);
     reg("_pthread_mach_thread_np", &darwin_pthread_mach_thread_np);
-    reg("_sched_yield", &sched_yield);
-    reg("_sched_get_priority_max", &sched_get_priority_max);
-    reg("_sched_get_priority_min", &sched_get_priority_min);
+    // Counted, and staged under the D2 experiment (darwin_threads.cpp, thread_policy.hpp); plain sched_yield otherwise.
+    reg("_sched_yield", &darwin_sched_yield);
+    reg("_sched_get_priority_max", &darwin_sched_get_priority_max);
+    reg("_sched_get_priority_min", &darwin_sched_get_priority_min);
 
     reg("_os_unfair_lock_lock_with_flags", &darwin_os_unfair_lock_lock_with_flags);
     reg("_os_unfair_lock_trylock", &darwin_os_unfair_lock_trylock);
@@ -870,24 +1039,24 @@ void register_darwin_symbols(
     reg("_kqueue", &darwin_kqueue);
     reg("_kevent", &darwin_kevent);
     reg("_kevent64", &darwin_kevent64);
-    reg("_socket", &socket);
-    reg("_socketpair", &socketpair);
-    reg("_select", &select);
-    reg("_connect", &connect);
-    reg("_bind", &bind);
-    reg("_listen", &listen);
-    reg("_accept", &accept);
-    reg("_send", &send);
-    reg("_sendto", &sendto);
-    reg("_recv", &recv);
-    reg("_recvfrom", &recvfrom);
-    reg("_shutdown", &shutdown);
-    reg("_poll", &poll);
-    reg("_getaddrinfo", &getaddrinfo);
+    reg("_socket", errno_synced<&socket, Fails::kMinusOne>);
+    reg("_socketpair", errno_synced<&socketpair, Fails::kMinusOne>);
+    reg("_select", errno_synced<&select, Fails::kMinusOne>);
+    reg("_connect", errno_synced<&connect, Fails::kMinusOne>);
+    reg("_bind", errno_synced<&bind, Fails::kMinusOne>);
+    reg("_listen", errno_synced<&listen, Fails::kMinusOne>);
+    reg("_accept", errno_synced<&accept, Fails::kMinusOne>);
+    reg("_send", errno_synced<&send, Fails::kMinusOne>);
+    reg("_sendto", errno_synced<&sendto, Fails::kMinusOne>);
+    reg("_recv", errno_synced<&recv, Fails::kMinusOne>);
+    reg("_recvfrom", errno_synced<&recvfrom, Fails::kMinusOne>);
+    reg("_shutdown", errno_synced<&shutdown, Fails::kMinusOne>);
+    reg("_poll", errno_synced<&poll, Fails::kMinusOne>);
+    reg("_getaddrinfo", &getaddrinfo);  // EAI_* codes are returned (bionic uses the BSD numbers Darwin has)
     reg("_freeaddrinfo", &freeaddrinfo);
-    reg("_gethostname", &gethostname);
-    reg("_inet_pton", &inet_pton);
-    reg("_inet_ntop", &inet_ntop);
+    reg("_gethostname", errno_synced<&gethostname, Fails::kMinusOne>);
+    reg("_inet_pton", errno_synced<&inet_pton, Fails::kMinusOne>);
+    reg("_inet_ntop", errno_synced<&inet_ntop, Fails::kNull>);
     reg("_in6addr_any", const_cast<in6_addr*>(&in6addr_any));
 
     // Signals & setjmp/longjmp

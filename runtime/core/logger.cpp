@@ -11,6 +11,7 @@
 #include <ctime>
 #include <fcntl.h>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -174,13 +175,17 @@ void flush_log_from_crash() {
     // thread already took is given a moment to reach the file.
     for (int i = 0; i < 200 && g_writing.load(std::memory_order_acquire); ++i) ::usleep(1000);
     if (!g_write_mtx.try_lock()) return;
-    std::string file, logcat;
+    // The taken batch is never destroyed: free() is not async-signal-safe (the fault may be inside the allocator)
+    // and the process is ending. Logcat records stay queued (the crash path writes the file only).
+    alignas(std::string) static unsigned char batch_storage[sizeof(std::string)];
+    auto* file = new (batch_storage) std::string();
     if (g_q_mtx.try_lock()) {
-        file.swap(g_q_file);
-        logcat.swap(g_q_logcat);
+        file->swap(g_q_file);
         g_q_mtx.unlock();
     }
-    write_batch(file, std::string(), g_log_fd.load(std::memory_order_acquire));
+    if (const int fd = g_log_fd.load(std::memory_order_acquire); fd >= 0 && !file->empty()) {
+        write_all_fd(fd, file->data(), file->size());
+    }
     g_write_mtx.unlock();
 }
 

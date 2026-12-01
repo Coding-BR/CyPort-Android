@@ -20,8 +20,8 @@
 //     outermost loop they leave, as merge nodes, so code after a loop runs once, in convergence.
 //
 // Branches that must leave several constructs at once are resolved by the translator (break the innermost
-// construct with a target id in a variable, dispatch after its merge). Irreducible CFGs are rejected (the caller
-// keeps the flattened form for them).
+// construct with a target id in a variable, dispatch after its merge). Irreducible CFGs are rejected, and the caller
+// fails the translation (none in the game's shader caches; the flattened fallback was removed in 0.1.231).
 
 #include <cstdint>
 #include <string>
@@ -69,12 +69,16 @@ struct PlanItem {
     uint32_t b = 0;
     uint32_t fall = kNoBlock;
     bool to_loop = false;
-    // BlockBegin only: y is the plain join of the if/else that ends the construct, so the translator may make
-    // y that If's OpSelectionMerge instead of wrapping it in a single-iteration loop. Set when the construct's
-    // body is straight-line code followed by one IfBegin..IfEnd and every branch to y is taken from that If's
-    // own arms (not from a nested if / switch / block, and not a re-dispatched multi-level break); from inside
-    // a nested loop only as the loop's fall-off break. Branches inside the arms to other targets resolve
-    // against the constructs outside (a break from a selection to an enclosing loop's merge is legal).
+    // BlockBegin only: the translator may lower the construct without a single-iteration loop. Set when the
+    // construct's body is straight-line code followed by
+    //   * one IfBegin..IfEnd or SwitchBegin..SwitchEnd whose plain join is y: y becomes that selection's
+    //     OpSelectionMerge. Every branch to y is taken from the selection's own arms / cases (not from a nested
+    //     if / switch / block, and not a re-dispatched multi-level break); from inside a nested loop only as the
+    //     loop's fall-off break;
+    //   * or one LoopBegin..LoopEnd left to y (its fall is y): y follows the loop's merge. Every branch to y is
+    //     a fall-off break of that loop or of a loop inside it that is also left to y (not from a nested block).
+    // Branches inside to other targets resolve against the constructs outside (a break from a selection to an
+    // enclosing loop's merge is legal). Since cache v46 (runtime-audit S14) also the Switch and loop forms.
     bool sel = false;
     std::vector<uint32_t> targets;
 };

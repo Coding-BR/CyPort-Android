@@ -8,20 +8,29 @@
 #include <array>
 #include <cmath>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
+#include <dirent.h>
 #include <mutex>
 #include <pthread.h>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../darwin/thread_policy.hpp"
+#include "../loader/macho_mapper.hpp"
 #include "../objc/objc_runtime.hpp"
 
 namespace cyport::audio {
@@ -403,6 +412,38 @@ AVAudioState& av_audio_state() {
     return s;
 }
 
+// --- Output mode and the cost of the audio path (runtime audit O2, audio_shim.hpp) ---------------------------------
+std::atomic<bool> g_legacy_spatial{false};
+
+// What apply_output_mode did with the Wwise sink's spatial gate; shown in the engine-start and "Audio 10.0s" lines so
+// a log proves which path the game took.
+enum GateState : int { kGateNotApplied = 0, kGatePatched, kGateAlreadyPatched, kGateLegacy, kGateRefused };
+std::atomic<int> g_gate_state{kGateNotApplied};
+
+const char* output_mode_text() { return g_legacy_spatial.load(std::memory_order_relaxed) ? "spatial (legacy)" : "stereo"; }
+
+const char* gate_state_text() {
+    switch (g_gate_state.load(std::memory_order_relaxed)) {
+        case kGatePatched: return "Wwise spatial gate patched";
+        case kGateAlreadyPatched: return "Wwise spatial gate already patched";
+        case kGateLegacy: return "Wwise spatial gate left as it is";
+        case kGateRefused: return "Wwise spatial gate NOT patched: unexpected code, see the load-time warning";
+        default: return "Wwise spatial gate NOT patched: apply_output_mode was not called";
+    }
+}
+
+// Cost of the AAudio mixer callback (av_aaudio_callback), summed by the callback and taken by the stats thread.
+std::atomic<uint64_t> g_mix_ns{0};
+std::atomic<uint64_t> g_mix_max_ns{0};
+std::atomic<uint64_t> g_mix_calls{0};
+std::atomic<uint64_t> g_mix_pulls{0};  // render blocks invoked (live source nodes, per 2048-frame chunk)
+
+int64_t monotonic_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+}
+
 // --- AudioQueue (output) ------------------------------------------------------------------------------------
 // Used by libBink2MacArm64 for movie sound (its only audio import). Apple semantics implemented: buffers are
 // played in enqueue order once AudioQueueStart was called; every buffer that finished playing (or was discarded
@@ -528,6 +569,7 @@ aaudio_data_callback_result_t aq_aaudio_callback(AAudioStream*, void* user, void
 #endif
 
 void aq_worker(AudioQueueObj* q) {
+    cyport::darwin::apply_runtime_thread_policy("audio-queue");  // docs/runtime-audit.md D4
     std::unique_lock lock(q->mtx);
     while (true) {
         q->cv.wait(lock, [&] { return q->quit || !q->done.empty(); });
@@ -886,6 +928,9 @@ aaudio_data_callback_result_t av_aaudio_callback(
     auto& st = av_audio_state();
     float* out = static_cast<float*>(audio_data);
     if (num_frames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    // Timed from before the lock: a wait for st.mtx is part of what this callback costs the device's deadline.
+    const int64_t t0 = monotonic_ns();
+    uint64_t pulls = 0;
     std::memset(out, 0, static_cast<size_t>(num_frames) * kAvOutChannels * sizeof(float));
 
     std::lock_guard lock(st.mtx);
@@ -924,6 +969,7 @@ aaudio_data_callback_result_t av_aaudio_callback(
                 }
             }
             const int32_t rc = src.block->invoke(src.block, &is_silence, &ts, chunk, &abl);
+            ++pulls;
             if (rc != 0 || is_silence) continue;
             for (uint32_t c = 0; c < sch; ++c) {
                 const float gl = src.gain_l[c], gr = src.gain_r[c];
@@ -939,6 +985,15 @@ aaudio_data_callback_result_t av_aaudio_callback(
         }
         offset += chunk;
         remaining -= chunk;
+    }
+    // Two vDSO clock reads and four relaxed atomics per ~10 ms callback. The max is only raised here and reset by
+    // the stats thread, hence the compare-exchange.
+    const uint64_t dt = static_cast<uint64_t>(std::max<int64_t>(0, monotonic_ns() - t0));
+    g_mix_ns.fetch_add(dt, std::memory_order_relaxed);
+    g_mix_calls.fetch_add(1, std::memory_order_relaxed);
+    g_mix_pulls.fetch_add(pulls, std::memory_order_relaxed);
+    uint64_t prev_max = g_mix_max_ns.load(std::memory_order_relaxed);
+    while (dt > prev_max && !g_mix_max_ns.compare_exchange_weak(prev_max, dt, std::memory_order_relaxed)) {
     }
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
@@ -1011,6 +1066,152 @@ void open_av_stream_locked(AVAudioState& st) {
     AAudioStreamBuilder_delete(builder);
 }
 #endif
+
+// One source bus as the log shows it: "36 ch ambisonic order 5 ACN/SN3D (tag 0x00be0024)", "2 ch stereo (tag ...)".
+std::string bus_text(uint32_t tag, uint32_t channels) {
+    char b[96];
+    const uint32_t hi = tag & 0xFFFF0000u;
+    if (hi == kTagHoaAcnSn3d || hi == kTagHoaAcnN3d) {
+        const auto order = static_cast<int>(std::lround(std::sqrt(static_cast<double>(channels)))) - 1;
+        std::snprintf(b, sizeof(b), "%u ch ambisonic order %d %s (tag 0x%08x)", channels, order,
+                      hi == kTagHoaAcnSn3d ? "ACN/SN3D" : "ACN/N3D", tag);
+        return b;
+    }
+    const char* name = nullptr;
+    switch (tag >> 16) {
+        case 100: name = "mono"; break;
+        case 101: name = "stereo"; break;
+        case 102: name = "stereo headphones"; break;
+        case 106: name = "binaural"; break;
+        case 0: name = "channel descriptions"; break;
+        case 1: name = "channel bitmap"; break;
+        default: name = "layout"; break;
+    }
+    std::snprintf(b, sizeof(b), "%u ch %s (tag 0x%08x)", channels, name, tag);
+    return b;
+}
+
+// --- "Audio 10.0s (O2)" line --------------------------------------------------------------------------------------
+// The point of the stereo mode is CPU time on Wwise's own thread, AK::AudioMgr (it renders the busses and voices).
+// The metal runtime's per-thread lines only show the busiest threads, so AK::AudioMgr can drop out of them once it is
+// cheaper; this line always names it. It also shows the other Wwise threads (names starting "AK::") and what our
+// AAudio mixer costs, so both ends of the path are in one place. Runs on its own thread (cyp-aud-stats), started by
+// the first AVAudioEngine start; one /proc/self/task walk (~75 threads) every 10 s.
+
+// The CPU clock of one thread of this process (run time in ns, the first field of /proc/<tid>/schedstat):
+// MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED) of the kernel's include/linux/posix-timers.h, as in perf_hint.cpp. The
+// kernel lets a process read the clocks of its own threads; a thread that has ended answers EINVAL.
+bool thread_cpu_ns(int tid, int64_t* out) {
+    const auto clock = static_cast<clockid_t>((~static_cast<uint32_t>(tid) << 3) | 6u);
+    timespec ts{};
+    if (clock_gettime(clock, &ts) != 0) return false;
+    *out = static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+    return true;
+}
+
+std::string thread_comm(int tid) {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+    std::string name;
+    if (FILE* f = std::fopen(path, "re")) {
+        char b[64] = {};
+        if (std::fgets(b, sizeof(b), f)) name = b;
+        std::fclose(f);
+    }
+    while (!name.empty() && (name.back() == '\n' || name.back() == ' ')) name.pop_back();
+    return name;
+}
+
+struct WwiseThread {
+    int tid = 0;
+    bool audio_mgr = false;  // comm is exactly "AK::AudioMgr"
+    int64_t last_ns = 0;
+};
+
+// The process's threads named "AK::*", with their CPU clocks now. Threads seen in `prev` keep their old reading in
+// last_ns (the caller takes the delta); new ones start from now and are counted from the next window.
+std::vector<WwiseThread> scan_wwise_threads(const std::vector<WwiseThread>& prev, std::vector<int64_t>* now_ns) {
+    std::vector<WwiseThread> out;
+    now_ns->clear();
+    DIR* d = opendir("/proc/self/task");
+    if (!d) return out;
+    while (const dirent* e = readdir(d)) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        const int tid = std::atoi(e->d_name);
+        const std::string n = thread_comm(tid);
+        if (n.rfind("AK::", 0) != 0) continue;
+        int64_t cur = 0;
+        if (!thread_cpu_ns(tid, &cur)) continue;  // ended between readdir and now
+        WwiseThread t;
+        t.tid = tid;
+        t.audio_mgr = n == "AK::AudioMgr";
+        t.last_ns = cur;
+        for (const auto& p : prev) {
+            if (p.tid == tid) t.last_ns = p.last_ns;
+        }
+        out.push_back(t);
+        now_ns->push_back(cur);
+    }
+    closedir(d);
+    return out;
+}
+
+[[noreturn]] void audio_stats_loop() {
+    pthread_setname_np(pthread_self(), "cyp-aud-stats");
+    std::vector<WwiseThread> threads;
+    std::vector<int64_t> now_ns;
+    threads = scan_wwise_threads({}, &now_ns);  // baseline: the first window already has a value
+    int64_t t_prev = monotonic_ns();
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+        const int64_t t_now = monotonic_ns();
+        const double win_ns = static_cast<double>(std::max<int64_t>(1, t_now - t_prev));
+        t_prev = t_now;
+
+        threads = scan_wwise_threads(threads, &now_ns);
+        int64_t mgr_ns = 0, other_ns = 0;
+        int mgr_tid = 0;
+        size_t others = 0;
+        for (size_t i = 0; i < threads.size(); ++i) {
+            const int64_t delta = std::max<int64_t>(0, now_ns[i] - threads[i].last_ns);
+            if (threads[i].audio_mgr) {
+                mgr_ns += delta;
+                mgr_tid = threads[i].tid;
+            } else {
+                other_ns += delta;
+                ++others;
+            }
+            threads[i].last_ns = now_ns[i];
+        }
+
+        const uint64_t mix_ns = g_mix_ns.exchange(0, std::memory_order_relaxed);
+        const uint64_t mix_max = g_mix_max_ns.exchange(0, std::memory_order_relaxed);
+        const uint64_t calls = g_mix_calls.exchange(0, std::memory_order_relaxed);
+        const uint64_t pulls = g_mix_pulls.exchange(0, std::memory_order_relaxed);
+        if (calls == 0 && mgr_ns == 0 && other_ns == 0) continue;  // nothing played (paused / in the background)
+
+        char mgr[96];
+        if (mgr_tid != 0) {
+            std::snprintf(mgr, sizeof(mgr), "AK::AudioMgr %.1f %% of a core (tid %d)", 100.0 * mgr_ns / win_ns, mgr_tid);
+        } else {
+            std::snprintf(mgr, sizeof(mgr), "AK::AudioMgr not found among the process's threads");
+        }
+        CYP_LOGI(kTag,
+                 "Audio %.1fs (O2): output %s, %s; %s; other AK:: threads %.1f %% (%zu); mixer callback %.1f %% "
+                 "(%llu calls, avg %.0f us, max %.0f us, %.1f sources/call)",
+                 win_ns / 1e9, output_mode_text(), gate_state_text(), mgr, 100.0 * other_ns / win_ns, others,
+                 100.0 * static_cast<double>(mix_ns) / win_ns, static_cast<unsigned long long>(calls),
+                 calls ? static_cast<double>(mix_ns) / 1e3 / static_cast<double>(calls) : 0.0,
+                 static_cast<double>(mix_max) / 1e3,
+                 calls ? static_cast<double>(pulls) / static_cast<double>(calls) : 0.0);
+    }
+}
+
+void start_audio_stats_once() {
+    static std::atomic<bool> started{false};
+    if (started.exchange(true, std::memory_order_acq_rel)) return;
+    std::thread(audio_stats_loop).detach();
+}
 
 }  // namespace
 
@@ -1196,17 +1397,35 @@ void av_engine_set_connected(void* engine, void* node, bool connected) {
 }
 
 void av_engine_start(void* engine) {
+    start_audio_stats_once();  // outside st.mtx: it may create a thread
     auto& st = av_audio_state();
     std::lock_guard lock(st.mtx);
     AVEngineEntry& en = engine_entry(st, engine);
     if (!en.running) {
-        size_t attached = 0, connected = 0;
+        // What Wwise renders into this engine (runtime audit O2): its connected multichannel busses (the main mix and,
+        // in the spatial path, the stereo passthrough) and its mono object voices (spatial path only; they are
+        // connected one by one while they play). Stereo mode shows one "2 ch stereo" bus and no voices.
+        size_t attached = 0, connected = 0, mono = 0, mono_connected = 0;
+        std::string busses;
         for (const auto& s : st.sources) {
             if (s.engine != engine) continue;
             ++attached;
             if (s.connected) ++connected;
+            if (s.channels == 1) {
+                ++mono;
+                if (s.connected) ++mono_connected;
+                continue;
+            }
+            if (!s.connected) continue;
+            if (!busses.empty()) busses += " + ";
+            busses += bus_text(s.layout_tag, s.channels);
         }
-        CYP_LOGI(kTag, "AVAudioEngine %p start: %zu source nodes attached, %zu connected", engine, attached, connected);
+        if (busses.empty()) busses = "no multichannel bus connected";
+        CYP_LOGI(kTag,
+                 "AVAudioEngine %p start: %zu source nodes attached, %zu connected; Wwise renders %s, %zu mono object "
+                 "voices (%zu connected); audio output mode %s, %s",
+                 engine, attached, connected, busses.c_str(), mono, mono_connected, output_mode_text(),
+                 gate_state_text());
     }
     en.running = true;
 #ifdef __ANDROID__
@@ -1238,6 +1457,105 @@ bool av_engine_is_running(void* engine) {
     auto& st = av_audio_state();
     std::lock_guard lock(st.mtx);
     return engine_running(st, engine);
+}
+
+void set_legacy_spatial_output(bool legacy) {
+    g_legacy_spatial.store(legacy, std::memory_order_relaxed);
+    // Usually called before the log file is open: this line then only reaches logcat, apply_output_mode repeats it.
+    CYP_LOGI(kTag, "Audio output mode set: %s",
+             legacy ? "spatial (legacy: Wwise renders its 36-channel ambisonic bed + object voices, folded to stereo)"
+                    : "stereo (Wwise renders a 2-channel main mix)");
+}
+
+bool legacy_spatial_output() { return g_legacy_spatial.load(std::memory_order_relaxed); }
+
+void apply_output_mode(const loader::LoadedImage& main_img) {
+    // AkAVAudioEngineSink spatial gate (function vm 0x100498f5c, called from Init at 0x10049865c), after it has read
+    // [[engine outputNode] outputFormatForBus:0].channelCount into w23:
+    //   ldr w9,[x20,#4]  (requested AkChannelConfig) ; ldr x8,[x19,#0x10] ; ldrb w10,[x8,#8] (Allow3DAudio)
+    //   cmp w10,#1 ; ccmp w23,#2,#0,eq ; mov w10,#0x4101 (mono) ; ccmp w9,w10,#4,eq
+    //   b.ne 0x100499034        <- all true: go ask the context for its panning rule (vtable +0x98), spatial if 1
+    //   mov w9,#0 ; ...         <- spatial = 0: clears flag bits 1|2 at sink+0x93, then the non-spatial setup
+    // The b.ne becomes a nop, so the sink always takes the non-spatial path. The words around it, the panning-rule
+    // call included, are compared first; another build of the game is left as it is.
+    constexpr uint64_t kWindowVm = 0x100498ff4ULL;
+    constexpr uint64_t kBranchVm = 0x100499010ULL;
+    constexpr uint32_t kNop = 0xd503201fu;
+    static constexpr std::array<uint32_t, 20> kExpected = {
+        0xb9400689u, 0xf9400a68u, 0x3940210au, 0x7100055fu, 0x7a420ae0u, 0x5288202au, 0x7a4a0124u,
+        0x54000121u,  // vm 0x100499010: b.ne 0x100499034
+        0x52800009u, 0x39424e6au, 0x121d754au, 0x2a09054au, 0x2a09014au, 0x39024e6au, 0x35000209u, 0x1400001cu,
+        0xf9400660u, 0xf9400008u, 0xf9404d08u, 0xd63f0100u,
+    };
+    constexpr size_t kBranchIdx = (kBranchVm - kWindowVm) / 4;
+    static_assert(kBranchIdx < kExpected.size());
+
+    if (g_legacy_spatial.load(std::memory_order_relaxed)) {
+        g_gate_state.store(kGateLegacy, std::memory_order_relaxed);
+        CYP_LOGI(kTag, "Audio output mode: spatial (legacy) - the Wwise sink keeps its spatial gate (vm 0x%llx); with "
+                 "headphones panning it renders a 36-channel ambisonic bed + object voices, folded to stereo here",
+                 static_cast<unsigned long long>(kBranchVm));
+        return;
+    }
+
+    auto* first = static_cast<uint32_t*>(main_img.vm_to_host(kWindowVm));
+    const auto* last = static_cast<const uint8_t*>(main_img.vm_to_host(kWindowVm + kExpected.size() * 4 - 1));
+    if (!first || last != reinterpret_cast<const uint8_t*>(first) + kExpected.size() * 4 - 1) {
+        g_gate_state.store(kGateRefused, std::memory_order_relaxed);
+        CYP_LOGW(kTag, "Audio output mode: stereo requested, but vm 0x%llx..0x%llx is not inside the game image; "
+                 "nothing patched (the game renders its spatial mix when it asks for headphones panning)",
+                 static_cast<unsigned long long>(kWindowVm),
+                 static_cast<unsigned long long>(kWindowVm + kExpected.size() * 4));
+        return;
+    }
+
+    bool already = false;
+    for (size_t i = 0; i < kExpected.size(); ++i) {
+        if (i == kBranchIdx && first[i] == kNop) {
+            already = true;
+            continue;
+        }
+        if (first[i] == kExpected[i]) continue;
+        g_gate_state.store(kGateRefused, std::memory_order_relaxed);
+        char found[20 * 9 + 1] = {};
+        for (size_t j = 0; j < kExpected.size(); ++j) {
+            std::snprintf(found + j * 9, sizeof(found) - j * 9, "%08x%s", first[j], j + 1 < kExpected.size() ? " " : "");
+        }
+        CYP_LOGW(kTag, "Audio output mode: stereo requested, but the Wwise sink code differs at vm 0x%llx (0x%08x, "
+                 "expected 0x%08x; another game build?); nothing patched, the game renders its spatial mix when it "
+                 "asks for headphones panning. Words at vm 0x%llx: %s",
+                 static_cast<unsigned long long>(kWindowVm + i * 4), first[i], kExpected[i],
+                 static_cast<unsigned long long>(kWindowVm), found);
+        return;
+    }
+    if (already) {
+        g_gate_state.store(kGateAlreadyPatched, std::memory_order_relaxed);
+        CYP_LOGI(kTag, "Audio output mode: stereo - Wwise spatial gate at vm 0x%llx already a nop (20 words checked)",
+                 static_cast<unsigned long long>(kBranchVm));
+        return;
+    }
+
+    // Same sequence as cp2077_runner's apply_patch_group: RW, write, flush, back to R-X. The game's code has not run
+    // yet, so no thread executes this page while it is not executable.
+    uint32_t* insn = first + kBranchIdx;
+    const auto page_sz = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+    void* page = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(insn) & ~(page_sz - 1));
+    if (mprotect(page, page_sz, PROT_READ | PROT_WRITE) != 0) {
+        g_gate_state.store(kGateRefused, std::memory_order_relaxed);
+        CYP_LOGE(kTag, "Audio output mode: stereo requested, but mprotect(%p, RW) failed (errno %d); nothing patched",
+                 page, errno);
+        return;
+    }
+    *insn = kNop;
+    __builtin___clear_cache(reinterpret_cast<char*>(insn), reinterpret_cast<char*>(insn + 1));
+    if (mprotect(page, page_sz, PROT_READ | PROT_EXEC) != 0) {
+        CYP_LOGE(kTag, "Audio output mode: restoring r-x on page %p failed (errno %d); running code there will fault",
+                 page, errno);
+    }
+    g_gate_state.store(kGatePatched, std::memory_order_relaxed);
+    CYP_LOGI(kTag, "Audio output mode: stereo - Wwise spatial gate patched (vm 0x%llx b.ne -> nop @ %p, 20 words "
+             "verified): the sink takes its non-spatial path and renders the output node's stereo layout",
+             static_cast<unsigned long long>(kBranchVm), static_cast<void*>(insn));
 }
 
 

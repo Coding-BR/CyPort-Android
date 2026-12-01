@@ -62,6 +62,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_GPU_TURBO = "gpu_turbo"
         const val EXTRA_PSO_WARMUP = "pso_warmup"
         const val EXTRA_PERF_DIAG = "perf_diagnostics"
+        const val EXTRA_AB_FLAGS = "ab_flags"
         const val EXTRA_LSFG_DLL = "lsfg_dll"                 // path of the player's Lossless.dll, "" = no frame gen
         const val EXTRA_GAME_RAM_MB = "game_ram_mb"           // memory the game is told the machine has; 0 = real
 
@@ -170,6 +171,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var sentDisplayHz = 0f
     // Runtime GPU timestamps (the HUD GPU-load fallback needs them).
     private var perfDiag = true
+    private var abFlags = 0  // CyPortJni.AB_*: A/B switches of the runtime audit (launcher debug mode)
     private var upscaler = 0
     // Values the settings panel changes while the game runs (shared with the launcher through a file).
     private lateinit var live: LiveSettings
@@ -206,9 +208,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 val type = try { File(zone, "type").readText().trim().lowercase(Locale.US) } catch (_: Exception) { return@forEach }
                 val temp = File(zone, "temp")
                 if (readTempC(temp) == null) return@forEach
+                // Sensor names differ by SoC vendor: Qualcomm cpu-0-0-0 / cpuss-0 / gpuss-0, MediaTek mtktscpu /
+                // cpu-big-core0 / soc_max / gpu1, Samsung Exynos and Google Tensor BIG / MID / LITTLE / G3D.
                 when {
-                    type.startsWith("cpu") -> cpu.add(temp)  // cpu-0-0-0, cpuss-0, cpu-1-2-1 ...
-                    type.startsWith("gpu") -> gpu.add(temp)  // gpuss-0, gpu0 ...
+                    type.contains("cpu") || type == "big" || type == "mid" || type == "little" -> cpu.add(temp)
+                    type.contains("gpu") || type == "g3d" -> gpu.add(temp)
                 }
             }
         } catch (_: Exception) {
@@ -429,6 +433,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         L10n.load(this)  // the ":game" process: the language the launcher had when the game was started
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         perfDiag = intent.getBooleanExtra(EXTRA_PERF_DIAG, true)
+        abFlags = intent.getIntExtra(EXTRA_AB_FLAGS, 0)
         psoWarmupOnly = intent.getBooleanExtra(EXTRA_PSO_WARMUP_ONLY, false)
         live = LiveSettings.load(this)
         activityManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -539,10 +544,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             live,
             onUpscaler = { mode -> applyUpscaler(mode) },
             onWidescreen = { on -> applyWidescreen(on) },
-            // WFG and Win-FG are built in: frame generation can be switched on in every run that shows the game
-            // (LSFG among the engines only when the launcher passed a Lossless.dll).
-            frameGenLaunched = !psoWarmupOnly,
-            lsfgLaunched = !psoWarmupOnly && !intent.getStringExtra(EXTRA_LSFG_DLL).isNullOrEmpty(),
+            // Frame generation is LSFG only (0.1.235): it can be switched on in a run that shows the game and got a
+            // Lossless.dll from the launcher.
+            frameGenLaunched = !psoWarmupOnly && !intent.getStringExtra(EXTRA_LSFG_DLL).isNullOrEmpty(),
             onPadChanged = { applyPadSettings() },
             onHudChanged = { applyHudMode() },
             onExit = { quitGame() },
@@ -777,17 +781,18 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         CyPortJni.nativeSetPresentSharpness(2, live.sharpSgsr / 100f)
         CyPortJni.nativeSetFpsLimit(if (psoWarmupOnly) 0 else live.fpsLimit)
         CyPortJni.nativeSetLowLatency(!psoWarmupOnly && live.lowLatency)
-        CyPortJni.nativeSetGameFg(live.gameFgEngine, live.gameFgExtrapolate)
+        CyPortJni.nativeSetGameFg(live.gameFgEngine)
         CyPortJni.nativeSetAdpf(if (psoWarmupOnly) LiveSettings.ADPF_OFF else live.adpf)
         // Before the game reads hw.memsize: how much memory it is told the machine has (its pools scale with it).
         CyPortJni.nativeSetReportedMemoryMb(intent.getIntExtra(EXTRA_GAME_RAM_MB, 0))
-        // Core restriction before the game's threads exist: they inherit it from this thread.
+        // Core restriction before the game's threads exist: they inherit it from this thread. The CPU count the game is
+        // told is the number of cores left (runtime: device::usable_cpu_count).
         if (live.cpuMask != 0L) CyPortJni.nativeSetCpuAffinity(live.effectiveCpuMask())
+        // The phone's SoC by name for the log and for the CPU name the game reads (one table: SocNames.kt).
+        CyPortJni.nativeSetSocName(SocNames.brand())
         perfHandler.postDelayed(perfUpdater, 250L)
         // Keeps the game process from being reclaimed first when another app comes to the front.
         if (!psoWarmupOnly) GameKeepAliveService.start(this)
-        // The runtime starts the ray tracing self-test through this service (its own process) before the device.
-        RtSelftestService.appContext = applicationContext
 
         Thread({
             val code = CyPortJni.nativeRunGame(
@@ -814,8 +819,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 live.frameGen,
                 live.fgFlow,
                 live.fgPerformance,
-                live.fgEngine,
                 displayHz,
+                abFlags,
             )
             // The runtime is gone once nativeRunGame returned (it saved the pipeline cache and flushed the log
             // itself): nothing native may be called from here on.
@@ -863,8 +868,17 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (launched) CyPortJni.nativeSetAppFocused(true)
     }
 
+    // Memory pressure (docs/runtime-audit.md V1): the GPU allocator frees its empty blocks. The call only wakes the
+    // runtime's allocator thread, so it is safe on the UI thread.
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (launched) CyPortJni.nativeTrimMemory(level)
+    }
+
+    // Android lets no thread touch the surface once this returns: the runtime releases its swapchain inside the call
+    // (waits for the GPU to go idle, a frame at most; docs/runtime-audit.md V1).
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        if (launched) CyPortJni.nativeSurfaceLost()
+        if (launched && !gameReturned) CyPortJni.nativeSurfaceLost()
     }
 
     private var lastBackMs = 0L

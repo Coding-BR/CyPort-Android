@@ -1,0 +1,35 @@
+#version 450
+#extension GL_KHR_shader_subgroup_ballot : require
+// wg_extra: does the driver launch workgroups outside the dispatch? (docs/runtime-audit.md S15, docs/workarounds.md 5)
+// The translator returns from every compute workgroup with WorkgroupId >= NumWorkgroups because the d2r-mobile port
+// reported an extra row of workgroups on Adreno 825/830 for some odd group counts. qgl_probe's wgcount mode runs this
+// shader over many local sizes (specialization constants 0..2) and group counts, direct and indirect, and checks
+// that exactly x*y*z workgroups ran, none of them outside NumWorkgroups, each one once.
+// Build: glslc -fshader-stage=comp --target-env=vulkan1.3 wg_extra.comp -o wg_extra.spv
+layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
+
+layout(std430, set = 0, binding = 0) buffer Out {
+    uint total;      // workgroups that ran (first invocation of each)
+    uint outside;    // ... with WorkgroupId >= NumWorkgroups in any dimension
+    uint max_x, max_y, max_z;  // largest WorkgroupId seen
+    uint invocations;          // invocations that ran
+    uint pad0, pad1;
+    uint hits[];               // per workgroup (linear id inside the dispatch): how many times it ran
+} o;
+
+void main() {
+    // One atomic per subgroup: large dispatches would otherwise queue millions of atomics on one word.
+    const uint lanes = subgroupBallotBitCount(subgroupBallot(true));
+    if (subgroupElect()) atomicAdd(o.invocations, lanes);
+    if (gl_LocalInvocationIndex != 0u) return;
+    atomicAdd(o.total, 1u);
+    atomicMax(o.max_x, gl_WorkGroupID.x);
+    atomicMax(o.max_y, gl_WorkGroupID.y);
+    atomicMax(o.max_z, gl_WorkGroupID.z);
+    if (any(greaterThanEqual(gl_WorkGroupID, gl_NumWorkGroups))) {
+        atomicAdd(o.outside, 1u);
+        return;
+    }
+    const uint id = (gl_WorkGroupID.z * gl_NumWorkGroups.y + gl_WorkGroupID.y) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    atomicAdd(o.hits[id], 1u);
+}

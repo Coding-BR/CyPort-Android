@@ -36,6 +36,30 @@ void* cyp_galaxy_user() {
     }
     return user;
 }
+
+// Scoped pthread_rwlock holders (the analysis does not follow these; the tables are private to SymbolResolver and
+// every access below takes one of them).
+class ReadLock {
+public:
+    explicit ReadLock(pthread_rwlock_t& l) : l_(l) { pthread_rwlock_rdlock(&l_); }
+    ~ReadLock() { pthread_rwlock_unlock(&l_); }
+    ReadLock(const ReadLock&) = delete;
+    ReadLock& operator=(const ReadLock&) = delete;
+
+private:
+    pthread_rwlock_t& l_;
+};
+
+class WriteLock {
+public:
+    explicit WriteLock(pthread_rwlock_t& l) : l_(l) { pthread_rwlock_wrlock(&l_); }
+    ~WriteLock() { pthread_rwlock_unlock(&l_); }
+    WriteLock(const WriteLock&) = delete;
+    WriteLock& operator=(const WriteLock&) = delete;
+
+private:
+    pthread_rwlock_t& l_;
+};
 }
 
 std::string dylib_basename(const std::string& path) {
@@ -44,7 +68,12 @@ std::string dylib_basename(const std::string& path) {
     return (slash == std::string::npos) ? path : path.substr(slash + 1);
 }
 
+SymbolResolver::~SymbolResolver() {
+    pthread_rwlock_destroy(&tables_lock_);
+}
+
 void SymbolResolver::register_host_symbol(const std::string& name, void* addr) {
+    WriteLock lock(tables_lock_);
     host_symbols_[name] = addr;
 }
 
@@ -52,67 +81,108 @@ void SymbolResolver::register_host_library_symbol(
     const std::string& lib_basename,
     const std::string& name,
     void* addr) {
+    WriteLock lock(tables_lock_);
     lib_symbols_[lib_basename][name] = addr;
     // Also index in flat table if not already present
     host_symbols_.try_emplace(name, addr);
 }
 
+void SymbolResolver::reserve_macho_exports(size_t strong, size_t weak) {
+    WriteLock lock(tables_lock_);
+    if (strong) macho_strong_exports_.reserve(macho_strong_exports_.size() + strong);
+    if (weak) macho_weak_exports_.reserve(macho_weak_exports_.size() + weak);
+}
+
+SymbolResolver::ExportNameStats SymbolResolver::export_name_stats() const {
+    ReadLock lock(tables_lock_);
+    return name_stats_;
+}
+
+std::string_view SymbolResolver::flat_key(std::string_view name, bool name_in_image,
+                                          const std::unordered_map<std::string_view, void*>& other) {
+    if (name_in_image) {
+        ++name_stats_.in_image;
+        name_stats_.in_image_bytes += name.size();
+        return name;
+    }
+    if (auto it = other.find(name); it != other.end()) return it->first;
+    ++name_stats_.copied;
+    name_stats_.copied_bytes += name.size();
+    return interned_names_.emplace_back(name);
+}
+
 void SymbolResolver::register_macho_export(
     const std::string& image_basename,
-    const std::string& name,
+    std::string_view name,
     void* addr,
     bool weak,
-    bool index_by_library) {
+    bool index_by_library,
+    bool name_in_image) {
     if (image_basename == "libGalaxy.dylib" && name == "__ZN6galaxy3api4UserEv" && addr) {
         g_real_galaxy_user = reinterpret_cast<GalaxyUserFn>(addr);
         addr = reinterpret_cast<void*>(&cyp_galaxy_user);
     }
-    if (export_interceptor_ && addr) addr = export_interceptor_(image_basename, name, addr);
+    if (export_interceptor_ && addr) addr = export_interceptor_(image_basename, std::string(name), addr);
+    WriteLock lock(tables_lock_);
     if (index_by_library && !image_basename.empty()) {
         if (weak) {
-            lib_symbols_[image_basename].try_emplace(name, addr);
+            lib_symbols_[image_basename].try_emplace(std::string(name), addr);
         } else {
-            lib_symbols_[image_basename][name] = addr;
+            lib_symbols_[image_basename][std::string(name)] = addr;
         }
     }
-    if (weak) {
-        macho_weak_exports_.try_emplace(name, addr);
-    } else {
-        macho_strong_exports_[name] = addr;
+    // As before with string keys: a strong export replaces an earlier one of the same name, a weak one does not.
+    auto& table = weak ? macho_weak_exports_ : macho_strong_exports_;
+    if (auto it = table.find(name); it != table.end()) {
+        if (!weak) it->second = addr;
+        return;
     }
+    table.emplace(flat_key(name, name_in_image, weak ? macho_strong_exports_ : macho_weak_exports_), addr);
 }
 
-void* SymbolResolver::resolve(const std::string& lib_name, const std::string& sym_name, bool weak_import) {
-    std::string base = dylib_basename(lib_name);
-
+bool SymbolResolver::lookup_tables(const std::string& base, const std::string& sym_name, void*& out) const {
+    ReadLock lock(tables_lock_);
     // 1. Exact library match
     if (!base.empty() && base[0] != '<') {
         if (auto lit = lib_symbols_.find(base); lit != lib_symbols_.end()) {
             if (auto sit = lit->second.find(sym_name); sit != lit->second.end()) {
-                return sit->second;
+                out = sit->second;
+                return true;
             }
         }
     }
 
     // 2. Host global table
     if (auto hit = host_symbols_.find(sym_name); hit != host_symbols_.end()) {
-        return hit->second;
+        out = hit->second;
+        return true;
     }
 
     // 3. Mach-O strong then weak exports
     if (auto mit = macho_strong_exports_.find(sym_name); mit != macho_strong_exports_.end()) {
-        return mit->second;
+        out = mit->second;
+        return true;
     }
     if (auto wit = macho_weak_exports_.find(sym_name); wit != macho_weak_exports_.end()) {
-        return wit->second;
+        out = wit->second;
+        return true;
     }
+    return false;
+}
+
+void* SymbolResolver::resolve(const std::string& lib_name, const std::string& sym_name, bool weak_import) {
+    std::string base = dylib_basename(lib_name);
+    if (void* found = nullptr; lookup_tables(base, sym_name, found)) return found;
 
     if (weak_import) {
         CYP_LOGD(kTag, "Weak import unresolved (set to nullptr): %s (%s)", sym_name.c_str(), lib_name.c_str());
         return nullptr;
     }
 
-    unresolved_symbols_.push_back(base + ":" + sym_name);
+    {
+        std::lock_guard lock(unresolved_mtx_);
+        unresolved_symbols_.push_back(base + ":" + sym_name);
+    }
     if (unresolved_handler_) {
         void* fallback = unresolved_handler_(lib_name, sym_name);
         if (fallback != nullptr) {

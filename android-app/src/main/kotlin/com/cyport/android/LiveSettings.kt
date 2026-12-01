@@ -33,21 +33,19 @@ class LiveSettings {
     /** HUD rows over the game: HUD_OFF .. HUD_FULL_LOG. */
     var hudMode = HUD_FULL_LOG
     /**
-     * Frame generation: 0 = off, 2 = x2, 3 = x3; LSFG's flow scale in percent; the mode (true = performance: LSFG's
-     * performance chain, WFG's Fast flow, Win-FG's Performance preset); the engine (FG_ENGINE_*).
+     * Frame generation (LSFG, needs the player's Lossless.dll): 0 = off, 2 = x2, 3 = x3; LSFG's flow scale in percent;
+     * the mode (true = LSFG's performance chain, false = its quality chain). (0.1.209-0.1.234 an engine choice offered
+     * WFG and Win-FG as well; removed in 0.1.235.)
      */
     var frameGen = 0
     var fgFlow = 50
     var fgPerformance = true
-    var fgEngine = FG_ENGINE_LSFG
     /**
      * The game's own frame generation (its Frame Generation setting, "MetalFX"; 0.1.201): what makes the generated
-     * frame (GAME_FG_CHOICES) and whether it continues past the real frame (extrapolation, no added latency, jumps
-     * back when the camera stops) or lies between the previous and the real frame, shown before it (interpolation,
-     * what MetalFX does; the default since 0.1.202). LSFG always interpolates.
+     * frame (GAME_FG_CHOICES). Every generator interpolates: the frame lies between the previous and the real frame
+     * and is shown before it, as MetalFX does (the extrapolation switch, 0.1.201-0.1.234, was removed in 0.1.235).
      */
     var gameFgEngine = GAME_FG_AUTO
-    var gameFgExtrapolate = false
     /** CPU cores the game may run on: bit i = core i; 0 = all cores (no restriction). */
     var cpuMask = 0L
     /** Frame rate limit of the game in fps, 0 = off. */
@@ -113,9 +111,7 @@ class LiveSettings {
         p.setProperty(K_FRAME_GEN, frameGen.toString())
         p.setProperty(K_FG_FLOW, fgFlow.toString())
         p.setProperty(K_FG_PERF, fgPerformance.toString())
-        p.setProperty(K_FG_ENGINE, fgEngine.toString())
         p.setProperty(K_GAME_FG_ENGINE, gameFgEngine.toString())
-        p.setProperty(K_GAME_FG_EXTRAPOLATE, gameFgExtrapolate.toString())
         p.setProperty(K_CPU_MASK, cpuMask.toString())
         p.setProperty(K_FPS_LIMIT, fpsLimit.toString())
         p.setProperty(K_WIDESCREEN, widescreen.toString())
@@ -146,16 +142,6 @@ class LiveSettings {
         val FRAME_GEN_VALUES = listOf(0, 2, 3)
         val FRAME_GEN_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), "X2", "X3")
         val FG_FLOW_VALUES = listOf(25, 50, 75, 100)
-        /**
-         * Frame generation engines (runtime: graphics/framegen/lsfg_host.hpp, Engine). LSFG needs the player's
-         * Lossless.dll; WFG (WinNative) and Win-FG (FidelityFX Optical Flow) are built in.
-         */
-        const val FG_ENGINE_LSFG = 0
-        const val FG_ENGINE_WFG = 1
-        const val FG_ENGINE_WINFG = 2
-        val FG_ENGINE_VALUES = listOf(FG_ENGINE_LSFG, FG_ENGINE_WFG, FG_ENGINE_WINFG)
-        val FG_ENGINE_LABELS = listOf("LSFG", "WFG", "WIN-FG")
-        fun fgEngineName(engine: Int): String = FG_ENGINE_LABELS[FG_ENGINE_VALUES.indexOf(engine).coerceAtLeast(0)]
         const val ADPF_OFF = 0
         const val ADPF_ON = 1
         const val ADPF_EFFICIENT = 2
@@ -170,8 +156,8 @@ class LiveSettings {
          * only" (GAME_FG_VECTORS) behaved the same and is gone from the choice; a saved one loads as METALFX.
          */
         val GAME_FG_CHOICES = listOf(GAME_FG_AUTO, GAME_FG_CAMERA, GAME_FG_LSFG)
-        /** The third generator is the frame generation engine chosen above (FG_ENGINE_*; "LSFG" up to 0.1.208). */
-        val GAME_FG_LABELS get() = listOf("METALFX", tr("CAMERA", "КАМЕРА"), tr("FG ENGINE", "ДВИЖОК FG"))
+        /** The third generator is LSFG ("FG ENGINE" 0.1.209-0.1.234, while WFG / Win-FG could take its place). */
+        val GAME_FG_LABELS get() = listOf("METALFX", tr("CAMERA", "КАМЕРА"), "LSFG")
         fun gameFgIndex(engine: Int): Int = GAME_FG_CHOICES.indexOf(engine).coerceAtLeast(0)
 
         private const val K_UPSCALER = "upscaler"
@@ -187,11 +173,8 @@ class LiveSettings {
         private const val K_FRAME_GEN = "frame_gen"
         private const val K_FG_FLOW = "fg_flow"
         private const val K_FG_PERF = "fg_performance"
-        private const val K_FG_ENGINE = "fg_engine"
+        // ("fg_engine" and "game_fg_extrapolate2" of 0.1.202-0.1.234 are no longer read; the next save drops them.)
         private const val K_GAME_FG_ENGINE = "game_fg_engine"
-        // A new key in 0.1.202: 0.1.201 saved "game_fg_extrapolate" = true by default for everyone, and the default
-        // is now off (the MetalFX behaviour).
-        private const val K_GAME_FG_EXTRAPOLATE = "game_fg_extrapolate2"
         private const val K_CPU_MASK = "cpu_mask"
         private const val K_FPS_LIMIT = "fps_limit"
         private const val K_WIDESCREEN = "widescreen"
@@ -223,6 +206,26 @@ class LiveSettings {
             val mhz = coreMaxMhz(i)
             if (mhz > 0) "CPU $i\n" + String.format(java.util.Locale.US, tr("%.1f GHz", "%.1f ГГц"), mhz / 1000.0)
             else "CPU $i"
+        }
+
+        /**
+         * This phone's core classes by maximum clock, slowest first: "8 cores: 2×2.0 + 2×2.8 + 3×3.0 + 1×3.2 GHz" on a
+         * Snapdragon 8s Gen 4; "8 cores" when sysfs does not tell the clocks.
+         */
+        fun coreClassesText(): String {
+            val n = CPU_COUNT
+            val ru = when {
+                n % 10 == 1 && n % 100 != 11 -> "ядро"
+                n % 10 in 2..4 && n % 100 !in 12..14 -> "ядра"
+                else -> "ядер"
+            }
+            val head = tr("$n cores", "$n $ru")
+            val mhz = (0 until CPU_COUNT).map { coreMaxMhz(it) }
+            if (mhz.all { it == 0 }) return head
+            val classes = mhz.groupBy { it }.toSortedMap().entries.joinToString(" + ") { (m, cores) ->
+                if (m == 0) "${cores.size}×?" else "${cores.size}×" + String.format(java.util.Locale.US, "%.1f", m / 1000.0)
+            }
+            return "$head: $classes " + tr("GHz", "ГГц")
         }
 
         /** Maximum frequency of core i in MHz (0 when sysfs does not tell): tells the big cores from the small ones. */
@@ -266,9 +269,7 @@ class LiveSettings {
             s.frameGen = int(K_FRAME_GEN, 0).let { if (it in FRAME_GEN_VALUES) it else 0 }
             s.fgFlow = int(K_FG_FLOW, 50).let { if (it in FG_FLOW_VALUES) it else 50 }
             s.fgPerformance = bool(K_FG_PERF, true)
-            s.fgEngine = int(K_FG_ENGINE, FG_ENGINE_LSFG).let { if (it in FG_ENGINE_VALUES) it else FG_ENGINE_LSFG }
             s.gameFgEngine = int(K_GAME_FG_ENGINE, GAME_FG_AUTO).let { if (it in GAME_FG_CHOICES) it else GAME_FG_AUTO }
-            s.gameFgExtrapolate = bool(K_GAME_FG_EXTRAPOLATE, false)
             // A mask that names every core, or none of this device's, means "no restriction".
             s.cpuMask = (p.getProperty(K_CPU_MASK)?.trim()?.toLongOrNull() ?: 0L) and allCoresMask()
             if (s.cpuMask == allCoresMask()) s.cpuMask = 0L

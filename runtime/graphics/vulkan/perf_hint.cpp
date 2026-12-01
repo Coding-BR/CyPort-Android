@@ -2,20 +2,28 @@
 
 #include <dirent.h>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "../../core/logger.hpp"
+#include "../../darwin/thread_policy.hpp"
 
 namespace cyport::gfx::vk::perf_hint {
 namespace {
@@ -24,9 +32,28 @@ constexpr const char* kTag = "CYP_ADPF";
 constexpr int64_t kGapNs = 250'000'000;          // longer between presents: loading / background, start again
 constexpr int64_t kRescanNs = 10'000'000'000;    // the game starts and ends threads: look at the thread list again
 constexpr int64_t kLogNs = 10'000'000'000;
-constexpr double kTargetScale = 0.9;             // the CPU part should end a little before the GPU's
+constexpr double kTargetScale = 0.9;             // legacy measure: the CPU part should end a little before the GPU's
 constexpr int64_t kMinTargetNs = 4'000'000, kMaxTargetNs = 200'000'000;
 constexpr int64_t kMinActualNs = 100'000;
+
+// The measure (runtime audit V2). Until 0.1.224 the reported actual time was the frame period minus the runtime's
+// pacing waits and the target 0.9 x the GPU time of a frame. GPU-bound (the open world), the period IS the GPU time,
+// so actual > target on every frame: an eternal "late", and the system boosted the CPU clocks for nothing, spending
+// thermal headroom the GPU needs. Now: actual = the CPU time the busiest hinted thread really used since the previous
+// present (its thread CPU clock), target = the pacing period. The busiest thread, not the sum: the workers run in
+// parallel, so the sum is several times the wall time a frame's CPU work takes, while the busiest thread's own run
+// time is a lower bound of the frame's critical path that still grows when the clocks are lowered - it reaches the
+// target only when a frame thread is busy for the whole frame period, which is when the CPU starts to limit the frame
+// rate. Spin-waiting counts as CPU time (sched_yield loops), so a spinning thread can look busy; the log names the
+// thread that was the busiest most often.
+constexpr const char* kMeasureText = "busiest hinted thread's CPU time per frame vs the pacing period (V2)";
+constexpr const char* kLegacyMeasureText = "LEGACY frame period minus pacing waits vs 0.9 x GPU time per frame";
+std::atomic<bool> g_legacy_measure{false};
+// A failed createSession is tried again (0.1.224): in 0.1.223 the first try came during start-up, when the game starts
+// and ends threads all the time, failed once and switched ADPF off for the whole run, although the same device had
+// given a session in 0.1.222. Attempt n waits n x kRetryNs after the one before.
+constexpr int kMaxCreateAttempts = 6;
+constexpr int64_t kRetryNs = 2'000'000'000;
 
 // android/performance_hint.h (libandroid): API 33 unless noted.
 using GetManagerFn = void* (*)();
@@ -56,18 +83,45 @@ std::atomic<int64_t> g_wait_ns{0};
 // on_present state: one caller at a time (the present statistics lock).
 Api g_api;
 bool g_failed = false;
+int g_create_attempts = 0;  // failed createSession calls in a row
+int64_t g_retry_ns = 0;     // no new createSession before this time
 void* g_mgr = nullptr;
 void* g_session = nullptr;
 std::vector<int32_t> g_tids;
-int64_t g_last_ns = 0, g_rescan_ns = 0, g_log_ns = 0;
+int64_t g_last_ns = 0, g_log_ns = 0;
 uint64_t g_busy_last = 0;
 double g_gpu_ema = 0.0;
+double g_period_ema = 0.0;  // present-to-present period, 1/8 per frame
 int64_t g_target_ns = 0;
 struct Window {
-    uint64_t frames = 0, report_errors = 0, target_updates = 0;
+    uint64_t frames = 0, report_errors = 0, target_updates = 0, paced_frames = 0, cpu_frames = 0, lost_threads = 0;
     int last_error = 0;
-    double actual_sum = 0, actual_max = 0, gpu_sum = 0, wait_sum = 0, target_sum = 0;
+    double actual_sum = 0, actual_max = 0, gpu_sum = 0, wait_sum = 0, target_sum = 0, period_sum = 0;
+    double cpu_max_sum = 0, cpu_max_max = 0, cpu_all_sum = 0;
+    std::vector<std::pair<int32_t, uint32_t>> busiest;  // tid -> frames in which it was the busiest hinted thread
 } g_win;
+
+// CPU clocks of the hinted threads (on_present only). One clock_gettime per thread and frame (~12 system calls, a few
+// us): /proc/self/task/<tid>/schedstat shows the same run time but costs an open, a read and a close each.
+struct CpuProbe {
+    int32_t tid = 0;
+    clockid_t clock = 0;
+    int64_t last_ns = 0;
+    bool alive = false;
+};
+std::vector<CpuProbe> g_probes;
+
+// The thread list is walked on a thread of its own (cyp-adpf-scan): /proc/self/task plus one comm file per thread
+// (~75 threads, ~225 system calls) used to run on the present thread every 10 s. on_present only takes the result.
+std::mutex g_scan_mtx;
+std::condition_variable g_scan_cv;
+std::vector<int32_t> g_scan_tids;              // g_scan_mtx
+uint32_t g_scan_workers = 0, g_scan_game = 0;  // g_scan_mtx
+bool g_scan_now = false;                       // g_scan_mtx: scan without waiting for the next 10 s
+std::atomic<bool> g_scan_ready{false};         // a result is waiting for on_present
+std::atomic<bool> g_scan_live{false};          // a session exists: the scanner scans
+std::atomic<int32_t> g_commit_tid{0};          // the committing thread (on_present's caller), part of every list
+bool g_scanner_started = false;                // on_present only
 
 std::string thread_comm(int tid) {
     char path[64];
@@ -80,6 +134,12 @@ std::string thread_comm(int tid) {
     }
     while (!name.empty() && (name.back() == '\n' || name.back() == ' ')) name.pop_back();
     return name;
+}
+
+bool tid_alive(int32_t tid) {
+    char path[48];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d", static_cast<int>(tid));
+    return access(path, F_OK) == 0;
 }
 
 // The game's frame threads: its job workers (redDispatcher*), its GameThread*s and the committing thread.
@@ -104,6 +164,114 @@ std::vector<int32_t> scan_threads(int32_t self, uint32_t* workers, uint32_t* gam
     if (self > 0 && std::find(out.begin(), out.end(), self) == out.end()) out.push_back(self);
     std::sort(out.begin(), out.end());
     return out;
+}
+
+// The CPU clock of one thread of this process: MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED) of the kernel's
+// include/linux/posix-timers.h - ~tid in the upper bits, 4 = per thread, 2 = CPUCLOCK_SCHED (run time in ns, the first
+// field of /proc/<tid>/schedstat). The kernel lets a process read the clocks of its own threads (posix-cpu-timers.c,
+// lookup_task: same thread group); a thread that has ended answers EINVAL.
+clockid_t thread_cpu_clock(int32_t tid) {
+    return static_cast<clockid_t>((~static_cast<uint32_t>(tid) << 3) | 6u);
+}
+
+bool read_cpu_ns(clockid_t clock, int64_t* out) {
+    timespec ts{};
+    if (clock_gettime(clock, &ts) != 0) return false;
+    *out = static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+    return true;
+}
+
+// Probes for g_tids, each starting from its clock's value now.
+void rebuild_probes() {
+    g_probes.clear();
+    g_probes.reserve(g_tids.size());
+    for (int32_t tid : g_tids) {
+        CpuProbe p;
+        p.tid = tid;
+        p.clock = thread_cpu_clock(tid);
+        p.alive = read_cpu_ns(p.clock, &p.last_ns);
+        g_probes.push_back(p);
+    }
+}
+
+// After a gap (loading, background): the next frame counts from now.
+void rebase_probes() {
+    for (CpuProbe& p : g_probes) {
+        if (p.alive) p.alive = read_cpu_ns(p.clock, &p.last_ns);
+    }
+}
+
+struct CpuSample {
+    int64_t max_ns = 0, sum_ns = 0;
+    int32_t max_tid = 0;
+    bool valid = false;  // at least one hinted thread was read
+    bool lost = false;   // a hinted thread has ended
+};
+
+// The CPU time each hinted thread used since the previous call.
+CpuSample sample_probes() {
+    CpuSample s;
+    for (CpuProbe& p : g_probes) {
+        if (!p.alive) continue;
+        int64_t v = 0;
+        if (!read_cpu_ns(p.clock, &v)) {
+            p.alive = false;
+            s.lost = true;
+            continue;
+        }
+        const int64_t d = std::max<int64_t>(0, v - p.last_ns);
+        p.last_ns = v;
+        s.sum_ns += d;
+        if (!s.valid || d > s.max_ns) {
+            s.max_ns = d;
+            s.max_tid = p.tid;
+        }
+        s.valid = true;
+    }
+    return s;
+}
+
+void request_scan() {
+    {
+        std::lock_guard lk(g_scan_mtx);
+        g_scan_now = true;
+    }
+    g_scan_cv.notify_one();
+}
+
+void scanner_main() {
+    pthread_setname_np(pthread_self(), "cyp-adpf-scan");
+    // Background work, not frame work: the thread is started from the committing thread and inherits its nice (-4 or
+    // -2 for a game thread) and, under the big-core affinity experiment, its binding; both are dropped here. Raising
+    // one's own nice is always allowed.
+    if (setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 0) != 0) {
+        CYP_LOGW(kTag, "ADPF: thread list scanner keeps its inherited priority (setpriority: errno %d %s)", errno,
+                 std::strerror(errno));
+    }
+    cyport::darwin::reset_inherited_affinity();
+    std::unique_lock lk(g_scan_mtx);
+    for (;;) {
+        g_scan_cv.wait_for(lk, std::chrono::nanoseconds(kRescanNs), [] { return g_scan_now; });
+        g_scan_now = false;
+        if (!g_scan_live.load(std::memory_order_relaxed)) continue;
+        const int32_t self = g_commit_tid.load(std::memory_order_relaxed);
+        lk.unlock();
+        uint32_t workers = 0, game_threads = 0;
+        std::vector<int32_t> tids = scan_threads(self, &workers, &game_threads);
+        lk.lock();
+        g_scan_tids.swap(tids);
+        g_scan_workers = workers;
+        g_scan_game = game_threads;
+        g_scan_ready.store(true, std::memory_order_release);
+    }
+}
+
+void start_scanner() {
+    if (g_scanner_started) return;
+    g_scanner_started = true;
+    std::thread(scanner_main).detach();
+    CYP_LOGI(kTag, "ADPF: the hinted thread list is rescanned every %.0f s on thread cyp-adpf-scan (not on the present "
+             "thread)", static_cast<double>(kRescanNs) / 1e9);
 }
 
 bool load_api() {
@@ -131,22 +299,76 @@ bool load_api() {
 
 bool create_session(int64_t now, int64_t target) {
     if (!g_mgr) {
-        if (!load_api()) return false;
+        if (!load_api()) {
+            g_failed = true;  // no API on this system: trying again cannot help
+            return false;
+        }
         g_mgr = g_api.get_manager();
         if (!g_mgr) {
             CYP_LOGW(kTag, "ADPF (P1): APerformanceHint_getManager returned null; no session");
+            g_failed = true;
             return false;
         }
     }
     uint32_t workers = 0, game_threads = 0;
     g_tids = scan_threads(static_cast<int32_t>(gettid()), &workers, &game_threads);
+    errno = 0;  // the API does not promise to set errno: do not report an older call's value as its cause
     g_session = g_api.create(g_mgr, g_tids.data(), g_tids.size(), target);
     if (!g_session) {
-        CYP_LOGW(kTag, "ADPF (P1): APerformanceHint_createSession(%zu threads, target %.1f ms) failed (errno %d %s): the "
-                 "device offers no hint sessions", g_tids.size(), static_cast<double>(target) / 1e6, errno,
-                 std::strerror(errno));
-        return false;
+        const int err = errno;
+        // The service refuses the whole list when one thread is not the app's: a thread that ended between the scan
+        // and the call counts as one. Find out which case this is before trying again.
+        const size_t listed = g_tids.size();
+        std::vector<int32_t> alive;
+        for (int32_t t : g_tids) {
+            if (tid_alive(t)) alive.push_back(t);
+        }
+        const size_t ended = listed - alive.size();
+        std::vector<int32_t> refused;
+        if (!alive.empty()) {
+            if (ended > 0) g_session = g_api.create(g_mgr, alive.data(), alive.size(), target);
+            if (!g_session) {
+                // Each thread on its own (a failure path only, ~25 binder calls): which ones does the service refuse?
+                std::vector<int32_t> accepted;
+                for (int32_t t : alive) {
+                    if (void* one = g_api.create(g_mgr, &t, 1, target)) {
+                        g_api.close(one);
+                        accepted.push_back(t);
+                    } else {
+                        refused.push_back(t);
+                    }
+                }
+                if (!accepted.empty() && !refused.empty()) {
+                    g_session = g_api.create(g_mgr, accepted.data(), accepted.size(), target);
+                }
+                alive.swap(accepted);
+            }
+        }
+        std::string refused_txt;
+        for (size_t i = 0; i < refused.size() && i < 8; ++i) {
+            refused_txt += (i ? ", " : "") + std::to_string(refused[i]) + " '" + thread_comm(refused[i]) + "'";
+        }
+        if (g_session) {
+            CYP_LOGW(kTag, "ADPF (P1): createSession refused the list of %zu threads (errno %d, may be stale); %zu had "
+                     "ended, %zu refused on their own%s%s%s; the session runs on the other %zu", listed, err, ended,
+                     refused.size(), refused.empty() ? "" : " (", refused_txt.c_str(), refused.empty() ? "" : ")",
+                     alive.size());
+            g_tids.swap(alive);
+        } else {
+            ++g_create_attempts;
+            const bool last = g_create_attempts >= kMaxCreateAttempts;
+            CYP_LOGW(kTag, "ADPF (P1): APerformanceHint_createSession(%zu threads, target %.1f ms) failed, attempt %d of "
+                     "%d (errno %d %s, may be stale: the API does not promise errno) | %zu of the threads had ended, "
+                     "%zu refused on their own%s%s%s | %s", listed, static_cast<double>(target) / 1e6,
+                     g_create_attempts, kMaxCreateAttempts, err, err ? std::strerror(err) : "-", ended, refused.size(),
+                     refused.empty() ? "" : " (", refused_txt.c_str(), refused.empty() ? "" : ")",
+                     last ? "ADPF off for this run (switch it off and on again to retry)" : "trying again later");
+            g_retry_ns = now + kRetryNs * g_create_attempts;
+            if (last) g_failed = true;
+            return false;
+        }
     }
+    g_create_attempts = 0;
     int eff = -1;
     const bool efficient = g_efficient.load(std::memory_order_relaxed);
     if (g_api.prefer_efficiency) eff = g_api.prefer_efficiency(g_session, efficient);
@@ -157,15 +379,21 @@ bool create_session(int64_t now, int64_t target) {
              static_cast<double>(rate) / 1e6, efficient ? "on" : "off",
              !g_api.prefer_efficiency ? "API 35 call missing" : eff == 0 ? "ok" : "failed");
     g_target_ns = target;
-    g_rescan_ns = now;
     return true;
 }
 
-void rescan(int64_t now) {
-    g_rescan_ns = now;
+// The scanner's newest thread list (taken on the present thread, which owns the session): the session follows it.
+void apply_scan(int64_t now) {
+    std::vector<int32_t> tids;
     uint32_t workers = 0, game_threads = 0;
-    std::vector<int32_t> tids = scan_threads(static_cast<int32_t>(gettid()), &workers, &game_threads);
-    if (tids == g_tids) return;
+    {
+        std::lock_guard lk(g_scan_mtx);
+        tids.swap(g_scan_tids);
+        workers = g_scan_workers;
+        game_threads = g_scan_game;
+        g_scan_ready.store(false, std::memory_order_relaxed);
+    }
+    if (tids.empty() || tids == g_tids) return;
     if (g_api.set_threads) {
         const int r = g_api.set_threads(g_session, tids.data(), tids.size());
         if (r != 0) {
@@ -177,14 +405,27 @@ void rescan(int64_t now) {
         g_api.close(g_session);
         g_session = g_api.create(g_mgr, tids.data(), tids.size(), g_target_ns);
         if (!g_session) {
-            CYP_LOGW(kTag, "ADPF (P1): re-creating the hint session for %zu threads failed; ADPF off", tids.size());
-            g_failed = true;
+            // on_present creates it again through create_session (with its retries and thread checks).
+            CYP_LOGW(kTag, "ADPF (P1): re-creating the hint session for %zu threads failed; trying again later",
+                     tids.size());
+            g_retry_ns = now + kRetryNs;
             return;
         }
     }
     CYP_LOGI(kTag, "ADPF (P1): session threads %zu -> %zu (%u redDispatcher, %u GameThread)", g_tids.size(),
              tids.size(), workers, game_threads);
     g_tids.swap(tids);
+    rebuild_probes();
+}
+
+void note_busiest(int32_t tid) {
+    for (auto& e : g_win.busiest) {
+        if (e.first == tid) {
+            ++e.second;
+            return;
+        }
+    }
+    g_win.busiest.emplace_back(tid, 1u);
 }
 
 void log_window(int64_t now) {
@@ -195,13 +436,37 @@ void log_window(int64_t now) {
     const float headroom = thermal_headroom();
     char hb[24] = "n/a";
     if (!std::isnan(headroom)) std::snprintf(hb, sizeof(hb), "%.2f", headroom);
-    CYP_LOGI(kTag, "ADPF %.1fs (P1): %llu frames on %zu threads | GPU per frame avg %.1f ms, target avg %.1f ms "
-             "(%llu updates) | reported CPU part avg %.1f max %.1f ms (frame period minus pacing waits avg %.1f ms) | "
-             "report errors %llu (last %d) | thermal headroom %s", secs, static_cast<unsigned long long>(g_win.frames),
-             g_tids.size(), g_win.gpu_sum / n, g_win.target_sum / n,
-             static_cast<unsigned long long>(g_win.target_updates), g_win.actual_sum / n, g_win.actual_max,
-             g_win.wait_sum / n, static_cast<unsigned long long>(g_win.report_errors), g_win.last_error,
-             hb);
+    // The hinted threads' CPU time (both measures sample it, so an A/B pair of logs can be compared on it).
+    char cpu[256] = "no thread CPU clock read";
+    if (g_win.cpu_frames > 0) {
+        const double cn = static_cast<double>(g_win.cpu_frames);
+        const auto top = std::max_element(g_win.busiest.begin(), g_win.busiest.end(),
+                                          [](const auto& a, const auto& b) { return a.second < b.second; });
+        std::string top_name = top != g_win.busiest.end() ? thread_comm(top->first) : std::string();
+        std::snprintf(cpu, sizeof(cpu), "busiest hinted thread's CPU time per frame avg %.1f max %.1f ms, all %zu "
+                      "together avg %.1f ms; busiest most often '%s'(%d) in %.0f%% of frames%s",
+                      g_win.cpu_max_sum / cn, g_win.cpu_max_max, g_probes.size(), g_win.cpu_all_sum / cn,
+                      top_name.empty() ? "?" : top_name.c_str(), top != g_win.busiest.end() ? top->first : 0,
+                      top != g_win.busiest.end() ? 100.0 * top->second / cn : 0.0,
+                      g_win.lost_threads ? " (a hinted thread ended: list rescanned)" : "");
+    }
+    if (g_legacy_measure.load(std::memory_order_relaxed)) {
+        CYP_LOGI(kTag, "ADPF %.1fs (P1, LEGACY measure): %llu frames on %zu threads | GPU per frame avg %.1f ms, target "
+                 "avg %.1f ms (%llu updates) | reported CPU part avg %.1f max %.1f ms (frame period minus pacing waits "
+                 "avg %.1f ms) | %s | report errors %llu (last %d) | thermal headroom %s", secs,
+                 static_cast<unsigned long long>(g_win.frames), g_tids.size(), g_win.gpu_sum / n, g_win.target_sum / n,
+                 static_cast<unsigned long long>(g_win.target_updates), g_win.actual_sum / n, g_win.actual_max,
+                 g_win.wait_sum / n, cpu, static_cast<unsigned long long>(g_win.report_errors), g_win.last_error, hb);
+    } else {
+        CYP_LOGI(kTag, "ADPF %.1fs (V2): %llu frames on %zu threads | target = pacing period avg %.1f ms (%s; %llu "
+                 "updates), frame period avg %.1f ms | reported = %s; reported avg %.1f max %.1f ms | GPU per frame avg "
+                 "%.1f ms, pacing waits avg %.1f ms | report errors %llu (last %d) | thermal headroom %s", secs,
+                 static_cast<unsigned long long>(g_win.frames), g_tids.size(), g_win.target_sum / n,
+                 g_win.paced_frames * 2 > g_win.frames ? "the runtime's frame rate limit" : "measured present period",
+                 static_cast<unsigned long long>(g_win.target_updates), g_win.period_sum / n, cpu,
+                 g_win.actual_sum / n, g_win.actual_max, g_win.gpu_sum / n, g_win.wait_sum / n,
+                 static_cast<unsigned long long>(g_win.report_errors), g_win.last_error, hb);
+    }
     g_win = Window{};
 }
 
@@ -221,16 +486,23 @@ void note_wait(int64_t ns) {
     if (ns > 0 && g_on.load(std::memory_order_relaxed)) g_wait_ns.fetch_add(ns, std::memory_order_relaxed);
 }
 
-void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns) {
+void set_legacy_measure(bool legacy) {
+    g_legacy_measure.store(legacy, std::memory_order_relaxed);
+    CYP_LOGI(kTag, "ADPF: measure %s", legacy ? kLegacyMeasureText : kMeasureText);
+}
+
+void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period_ns) {
     // The setting changes while the game runs (configure from the UI thread); the session is only touched here.
     static bool s_applied_efficient = false;
     static bool s_state_logged = false;
+    const bool legacy = g_legacy_measure.load(std::memory_order_relaxed);
     if (!s_state_logged) {
         // The launcher hands the setting over before the log file is open, so configure()'s own line is lost.
         s_state_logged = true;
         const bool on = g_on.load(std::memory_order_relaxed);
-        CYP_LOGI(kTag, "ADPF (P1): %s at the first present (launcher / in-game setting)",
-                 !on ? "off" : g_efficient.load(std::memory_order_relaxed) ? "on, prefer power efficiency" : "on");
+        CYP_LOGI(kTag, "ADPF (P1): %s at the first present (launcher / in-game setting); measure: %s",
+                 !on ? "off" : g_efficient.load(std::memory_order_relaxed) ? "on, prefer power efficiency" : "on",
+                 legacy ? kLegacyMeasureText : kMeasureText);
     }
     if (!g_on.load(std::memory_order_relaxed)) {
         if (g_session) {
@@ -239,9 +511,13 @@ void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns) {
             g_session = nullptr;
             CYP_LOGI(kTag, "ADPF (P1): hint session closed (switched off)");
         }
+        g_scan_live.store(false, std::memory_order_relaxed);
+        g_probes.clear();
         g_last_ns = 0;
         g_log_ns = 0;
         g_failed = false;  // switching it on again tries again
+        g_create_attempts = 0;
+        g_retry_ns = 0;
         g_win = Window{};
         return;
     }
@@ -253,30 +529,53 @@ void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns) {
                  !g_api.prefer_efficiency ? "API 35 call missing" : eff == 0 ? "ok" : "failed");
     }
     s_applied_efficient = efficient;
+    g_commit_tid.store(static_cast<int32_t>(gettid()), std::memory_order_relaxed);
     const int64_t wait = g_wait_ns.exchange(0, std::memory_order_relaxed);
     if (g_last_ns == 0 || now_ns - g_last_ns > kGapNs) {
         g_last_ns = now_ns;
         g_busy_last = gpu_busy_total_ns;
         if (g_log_ns == 0) g_log_ns = now_ns;
+        rebase_probes();
         return;
     }
     const int64_t period = now_ns - g_last_ns;
     g_last_ns = now_ns;
     const int64_t gpu = static_cast<int64_t>(gpu_busy_total_ns - g_busy_last);
     g_busy_last = gpu_busy_total_ns;
-    const int64_t actual = std::max<int64_t>(period - wait, kMinActualNs);
     g_gpu_ema = g_gpu_ema > 0.0 ? g_gpu_ema + (static_cast<double>(gpu) - g_gpu_ema) / 8.0 : static_cast<double>(gpu);
-    const int64_t target = std::clamp<int64_t>(static_cast<int64_t>(g_gpu_ema * kTargetScale), kMinTargetNs,
-                                               kMaxTargetNs);
+    g_period_ema = g_period_ema > 0.0 ? g_period_ema + (static_cast<double>(period) - g_period_ema) / 8.0
+                                      : static_cast<double>(period);
+    // Since the previous present, per hinted thread (both measures sample it; only the new one reports it).
+    const CpuSample cpu = sample_probes();
+    if (cpu.lost) request_scan();
+    int64_t actual = 0, target = 0;
+    if (legacy) {
+        actual = std::max<int64_t>(period - wait, kMinActualNs);
+        target = std::clamp<int64_t>(static_cast<int64_t>(g_gpu_ema * kTargetScale), kMinTargetNs, kMaxTargetNs);
+    } else {
+        // The pacing period: the runtime's frame rate limit when one paces the frames (the caller passes it), else
+        // the measured present period. GPU-bound, the latter is the GPU's frame time, and the CPU threads only have
+        // to finish within it; CPU-bound, the busiest thread runs for about the whole period and the report sits at
+        // the target, so ADPF adds no boost beyond what the governor's own load tracking gives.
+        actual = std::max<int64_t>(cpu.max_ns, kMinActualNs);
+        target = std::clamp<int64_t>(paced_period_ns > 0 ? paced_period_ns : std::llround(g_period_ema), kMinTargetNs,
+                                     kMaxTargetNs);
+    }
     if (!g_session) {
-        if (!create_session(now_ns, target)) {
-            g_failed = true;
+        if (now_ns < g_retry_ns) return;
+        if (!create_session(now_ns, target)) return;  // g_failed once there is no point in trying again
+        rebuild_probes();
+        g_scan_live.store(true, std::memory_order_relaxed);
+        start_scanner();
+        if (!legacy) return;  // the new probes have no CPU time of this frame yet
+    } else if (g_scan_ready.load(std::memory_order_acquire)) {
+        apply_scan(now_ns);
+        if (!g_session) {
+            g_scan_live.store(false, std::memory_order_relaxed);
             return;
         }
-    } else if (now_ns - g_rescan_ns >= kRescanNs) {
-        rescan(now_ns);
-        if (g_failed) return;
     }
+    if (!legacy && !cpu.valid) return;  // no hinted thread could be read (all ended): nothing true to report
     if (std::llabs(target - g_target_ns) * 10 > g_target_ns) {  // more than 10 % off
         if (g_api.update_target(g_session, target) == 0) {
             g_target_ns = target;
@@ -295,6 +594,17 @@ void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns) {
     g_win.gpu_sum += static_cast<double>(gpu) / 1e6;
     g_win.wait_sum += static_cast<double>(wait) / 1e6;
     g_win.target_sum += static_cast<double>(g_target_ns) / 1e6;
+    g_win.period_sum += static_cast<double>(period) / 1e6;
+    if (paced_period_ns > 0) ++g_win.paced_frames;
+    if (cpu.lost) ++g_win.lost_threads;
+    if (cpu.valid) {
+        ++g_win.cpu_frames;
+        const double mx = static_cast<double>(cpu.max_ns) / 1e6;
+        g_win.cpu_max_sum += mx;
+        g_win.cpu_max_max = std::max(g_win.cpu_max_max, mx);
+        g_win.cpu_all_sum += static_cast<double>(cpu.sum_ns) / 1e6;
+        note_busiest(cpu.max_tid);
+    }
     if (now_ns - g_log_ns >= kLogNs) log_window(now_ns);
 }
 

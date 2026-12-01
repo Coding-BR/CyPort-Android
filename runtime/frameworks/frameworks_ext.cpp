@@ -4,15 +4,24 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwctype>
+#include <limits>
+#include <mutex>
 #include <string>
+#include <typeinfo>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "../core/logger.hpp"
 #include "../objc/objc_runtime.hpp"
+#include "frameworks_core.hpp"
 
 namespace cyport::frameworks {
 namespace {
@@ -48,7 +57,21 @@ struct CFCallBacks {
 CFCallBacks g_dummy_callbacks{};
 
 uint8_t g_ns_rect_zero[32] = {};
-uint8_t g_ns_exception_ehtype[32] = {};
+// _OBJC_EHTYPE_$_NSException: objc4's objc_ehtype_t {vtable, name, cls}, which sits where the C++ personality expects
+// a std::type_info {vptr, __type_name}. ___objc_personality_v0 is __gxx_personality_v0 (objc_runtime.cpp), which calls
+// can_catch() on this "type" when a C++ exception unwinds through a @catch (NSException *) clause (the Wwise
+// AVAudioEngine sink has four). The vptr is therefore a real host __class_type_info vtable: its can_catch() compares
+// type_info identity / name, and the name pointer below is no C++ type's, so the answer is "no" for every C++
+// exception, as objc4's EHTYPE answers for non-ObjC exceptions. No ObjC exception is ever thrown here
+// (objc_exception_throw is not provided). Until the runtime audit of 2026-11-30 this was 32 zero bytes: a null vptr,
+// harmless only because the personality never got as far as a catch clause.
+struct ObjcEhType {
+    const void* vtable;
+    const char* name;
+    void* cls;
+};
+struct NSExceptionEhTypeTag {};  // non-polymorphic class: typeid() is a __cxxabiv1::__class_type_info
+ObjcEhType g_ns_exception_ehtype{};
 uint8_t g_cg_color_black[32] = {};
 uint8_t g_cg_colorspace_pq[32] = {};
 
@@ -70,23 +93,232 @@ const uint8_t* cf_data_get_ptr(CFMutableData* d) {
 long cf_data_get_len(CFMutableData* d) {
     return d ? static_cast<long>(d->bytes.size()) : 0;
 }
-uint64_t cf_data_type_id() { return 10; }
-uint64_t cf_dict_type_id() { return 11; }
-uint64_t cf_number_type_id() { return 12; }
-uint64_t cf_get_type_id(objc::ObjcObject* obj) {
-    if (!obj || !obj->isa || !obj->isa->name) return 0;
-    std::string n(obj->isa->name);
-    if (n.find("Data") != std::string::npos) return 10;
-    if (n.find("Dict") != std::string::npos) return 11;
-    if (n.find("Number") != std::string::npos) return 12;
-    return 1;
+// true the first time (what, value) comes by: "logged once" for values that are no objects (encodings, number types,
+// option flags).
+bool first_time(const char* what, uint64_t value) {
+    static std::mutex s_mtx;
+    static std::unordered_set<std::string> s_seen;
+    char key[48];
+    std::snprintf(key, sizeof(key), "%p:%llx", static_cast<const void*>(what), static_cast<unsigned long long>(value));
+    std::lock_guard lock(s_mtx);
+    return s_seen.size() < 1024 && s_seen.insert(key).second;
 }
-const void* cf_dict_get_value(CFDictShim* d, const void* key) {
+
+// "game vm 0x..." or the host address of a shim's caller, for log lines.
+std::string caller_text(const void* caller) {
+    char text[48];
+    if (const uint64_t vm = objc::game_vm_address(caller)) {
+        std::snprintf(text, sizeof(text), "game vm 0x%llx", static_cast<unsigned long long>(vm));
+    } else {
+        std::snprintf(text, sizeof(text), "%p", caller);
+    }
+    return text;
+}
+
+// Type ids: this runtime's own numbering (data / dictionary / number are what the game's _CF*GetTypeID imports return).
+constexpr uint64_t kTypeIdString = 7, kTypeIdData = 10, kTypeIdDictionary = 11, kTypeIdNumber = 12,
+                   kTypeIdArray = 19, kTypeIdBoolean = 21, kTypeIdOther = 1;
+uint64_t cf_data_type_id() { return kTypeIdData; }
+uint64_t cf_dict_type_id() { return kTypeIdDictionary; }
+uint64_t cf_number_type_id() { return kTypeIdNumber; }
+// CFGetTypeID by what the object is. Until the runtime audit of 2026-11-30 it searched the class name for "Data" /
+// "Dict" / "Number" after reading an isa from whatever it was given (a string said 1, kCFBooleanTrue read a byte).
+uint64_t cf_get_type_id(const void* obj) {
+    switch (cf_kind_of(obj)) {
+        case CfKind::kNull: return 0;
+        case CfKind::kString: return kTypeIdString;
+        case CfKind::kData: return kTypeIdData;
+        case CfKind::kDictionary: return kTypeIdDictionary;
+        case CfKind::kNumber: return kTypeIdNumber;
+        case CfKind::kArray: return kTypeIdArray;
+        case CfKind::kBoolean: return kTypeIdBoolean;
+        case CfKind::kOther: break;
+    }
+    cf_log_once_per_class("CFGetTypeID of an object of no CF type known here (returns 1)", obj,
+                          __builtin_return_address(0));
+    return kTypeIdOther;
+}
+// Keys go through cf_dictionary_key like every other dictionary shim; this read any key as a constant string's
+// +16 char pointer before the runtime audit of 2026-11-30.
+const void* cf_dict_get_value(void* d, const void* key) {
     if (!d || !key) return nullptr;
-    auto* kstr = static_cast<const AppleCFConstStr*>(key);
-    std::string k = (kstr->str) ? kstr->str : "";
-    auto it = d->kv.find(k);
-    return (it != d->kv.end()) ? it->second : nullptr;
+    if (cf_kind_of(d) != CfKind::kDictionary) {
+        cf_log_once_per_class("CFDictionaryGetValue on a non-dictionary (returns NULL)", d, __builtin_return_address(0));
+        return nullptr;
+    }
+    const auto* dict = static_cast<const CFDictShim*>(d);
+    auto it = dict->kv.find(cf_dictionary_key(key));
+    return (it != dict->kv.end()) ? it->second : nullptr;
+}
+
+// --- CFNumberGetValue -----------------------------------------------------------------------------------------------
+// Integer result with C semantics: float sources truncate toward zero and clamp at the limits, integer sources
+// wrap; false unless the value came through exactly.
+template <typename T>
+bool convert_int(const CfNumberValue& v, T* r) {
+    using L = std::numeric_limits<T>;
+    if (v.is_float) {
+        const double d = v.f;
+        const double hi = std::ldexp(1.0, L::digits);  // first value above L::max(); L::min() == -hi
+        if (std::isnan(d)) {
+            *r = 0;
+            return false;
+        }
+        if (d >= hi) {
+            *r = L::max();
+            return false;
+        }
+        if (d < -hi) {
+            *r = L::min();
+            return false;
+        }
+        *r = static_cast<T>(d);
+        return static_cast<double>(*r) == d;
+    }
+    if (v.is_unsigned) {
+        const auto u = static_cast<uint64_t>(v.i);
+        *r = static_cast<T>(u);
+        return u <= static_cast<uint64_t>(L::max());
+    }
+    *r = static_cast<T>(v.i);
+    return v.i >= static_cast<int64_t>(L::min()) && v.i <= static_cast<int64_t>(L::max());
+}
+template <typename F>
+bool convert_float(const CfNumberValue& v, F* r) {
+    const double lim = std::ldexp(1.0, 63);
+    if (v.is_float) {
+        *r = static_cast<F>(v.f);
+        return std::isnan(v.f) || static_cast<double>(*r) == v.f;
+    }
+    if (v.is_unsigned) {
+        const auto u = static_cast<uint64_t>(v.i);
+        *r = static_cast<F>(u);
+        return static_cast<double>(*r) < 2.0 * lim && static_cast<uint64_t>(*r) == u;
+    }
+    *r = static_cast<F>(v.i);
+    return static_cast<double>(*r) < lim && static_cast<double>(*r) >= -lim && static_cast<int64_t>(*r) == v.i;
+}
+template <typename T>
+bool store_number(void* out, const CfNumberValue& v, bool (*convert)(const CfNumberValue&, T*)) {
+    T r{};
+    const bool exact = convert(v, &r);
+    if (out) std::memcpy(out, &r, sizeof(r));
+    return exact;
+}
+
+// CFNumberGetValue(number, theType, valuePtr): converts to theType and writes exactly that type's size; false when
+// the conversion is lossy or out of range (CF then passes back an approximation, as here). Until the runtime audit of
+// 2026-11-30 it wrote an int64 0 whatever the number and type (8 bytes into a 4-byte kCFNumberSInt32Type or
+// kCFNumberFloatType variable) and returned true.
+bool cf_number_get_value(void* number, long type, void* out) {
+    CfNumberValue v;
+    const bool is_number = cf_number_value(number, &v);
+    if (!is_number) {
+        cf_log_once_per_class("CFNumberGetValue on a non-number (passes back 0, returns false)", number,
+                              __builtin_return_address(0));
+    }
+    bool exact = false;
+    switch (type) {
+        case 1:   // kCFNumberSInt8Type
+        case 7:   // kCFNumberCharType
+            exact = store_number<int8_t>(out, v, &convert_int<int8_t>);
+            break;
+        case 2:   // kCFNumberSInt16Type
+        case 8:   // kCFNumberShortType
+            exact = store_number<int16_t>(out, v, &convert_int<int16_t>);
+            break;
+        case 3:   // kCFNumberSInt32Type
+        case 9:   // kCFNumberIntType
+            exact = store_number<int32_t>(out, v, &convert_int<int32_t>);
+            break;
+        case 4:   // kCFNumberSInt64Type
+        case 10:  // kCFNumberLongType (LP64)
+        case 11:  // kCFNumberLongLongType
+        case 14:  // kCFNumberCFIndexType
+        case 15:  // kCFNumberNSIntegerType
+            exact = store_number<int64_t>(out, v, &convert_int<int64_t>);
+            break;
+        case 5:   // kCFNumberFloat32Type
+        case 12:  // kCFNumberFloatType
+            exact = store_number<float>(out, v, &convert_float<float>);
+            break;
+        case 6:   // kCFNumberFloat64Type
+        case 13:  // kCFNumberDoubleType
+        case 16:  // kCFNumberCGFloatType (double on 64-bit)
+            exact = store_number<double>(out, v, &convert_float<double>);
+            break;
+        default:
+            if (first_time("CFNumberGetValue type", static_cast<uint64_t>(type))) {
+                CYP_LOGW(kTag, "CFNumberGetValue: unknown CFNumberType %ld (nothing written, returns false), called "
+                         "from %s", type, caller_text(__builtin_return_address(0)).c_str());
+            }
+            return false;
+    }
+    return is_number && exact;
+}
+
+// --- CFString ---------------------------------------------------------------------------------------------------
+// CFStringCompare(a, b, compareOptions): kCFCompareLessThan / EqualTo / GreaterThan (-1 / 0 / 1) over UTF-16 units,
+// the order of CF's non-localized compare. Honoured: kCFCompareCaseInsensitive (1), kCFCompareNumerically (64: digit
+// runs compare by value) and kCFCompareForcedOrdering (512: strings equal under those still get an order).
+// kCFCompareBackwards (4) and kCFCompareAnchored (8) do not apply to a whole-string compare and CF ignores them too.
+// kCFCompareNonliteral (16), kCFCompareLocalized (32), kCFCompareDiacriticInsensitive (128),
+// kCFCompareWidthInsensitive (256) and unknown bits are logged once per combination and compared literally. Until
+// the runtime audit of 2026-11-30 every pair compared equal.
+uint32_t fold_case(uint32_t c) {
+    if (c < 0x80) return (c >= 'A' && c <= 'Z') ? c + 32 : c;
+    if (c >= 0xD800 && c <= 0xDFFF) return c;
+    return static_cast<uint32_t>(std::towlower(static_cast<wint_t>(c)));
+}
+int compare_utf16(const std::u16string& x, const std::u16string& y, bool fold, bool numeric) {
+    auto is_digit = [](char16_t c) { return c >= u'0' && c <= u'9'; };
+    size_t i = 0, j = 0;
+    while (i < x.size() && j < y.size()) {
+        if (numeric && is_digit(x[i]) && is_digit(y[j])) {
+            size_t a = i, b = j;
+            while (i < x.size() && is_digit(x[i])) ++i;
+            while (j < y.size() && is_digit(y[j])) ++j;
+            while (a + 1 < i && x[a] == u'0') ++a;  // leading zeros do not count
+            while (b + 1 < j && y[b] == u'0') ++b;
+            if (i - a != j - b) return (i - a) < (j - b) ? -1 : 1;
+            for (; a < i; ++a, ++b) {
+                if (x[a] != y[b]) return x[a] < y[b] ? -1 : 1;
+            }
+            continue;
+        }
+        uint32_t c = x[i], d = y[j];
+        if (fold) {
+            c = fold_case(c);
+            d = fold_case(d);
+        }
+        if (c != d) return c < d ? -1 : 1;
+        ++i;
+        ++j;
+    }
+    if (i < x.size()) return 1;
+    if (j < y.size()) return -1;
+    return 0;
+}
+long cf_string_compare(void* a, void* b, uint64_t flags) {
+    constexpr uint64_t kCaseInsensitive = 1, kBackwards = 4, kAnchored = 8, kNumerically = 64, kForcedOrdering = 512;
+    if (const uint64_t other = flags & ~(kCaseInsensitive | kBackwards | kAnchored | kNumerically | kForcedOrdering)) {
+        if (first_time("CFStringCompare flags", flags)) {
+            CYP_LOGW(kTag, "CFStringCompare: options 0x%llx include 0x%llx, which are not implemented (compared "
+                     "literally), called from %s", static_cast<unsigned long long>(flags),
+                     static_cast<unsigned long long>(other), caller_text(__builtin_return_address(0)).c_str());
+        }
+    }
+    const std::u16string x = cf_string_utf16(a), y = cf_string_utf16(b);
+    const bool fold = (flags & kCaseInsensitive) != 0, numeric = (flags & kNumerically) != 0;
+    int r = compare_utf16(x, y, fold, numeric);
+    if (r == 0 && (flags & kForcedOrdering) && (fold || numeric)) r = compare_utf16(x, y, false, false);
+    return r;
+}
+
+// CFStringCreateWithCharacters(alloc, chars, numChars): a new string with those UTF-16 units. Returned an immortal
+// empty constant before the runtime audit of 2026-11-30.
+void* cf_string_create_with_characters(void*, const char16_t* chars, long num_chars) {
+    return cf_make_string(utf16_to_utf8(chars, num_chars > 0 ? static_cast<size_t>(num_chars) : 0));
 }
 void* cf_array_create_mutable(void*, long, void*) {
     auto* cls = objc::lookup_class("NSMutableArray");
@@ -104,21 +336,112 @@ void* cf_locale_preferred_langs() {
 }
 uint32_t cf_bundle_version_number(void*) { return 0x02508000u; }
 long cf_string_max_size_for_enc(long len, uint32_t) { return len * 4 + 4; }
-long cf_string_get_bytes(void* s, uint64_t loc, uint64_t len, uint32_t, uint8_t, bool, uint8_t* buf, long max_len, long* used) {
-    if (!s) return 0;
-    const char* p = reinterpret_cast<const char* (*)(void*, objc::SEL)>(objc::cyp_objc_msgSend)(
-        s, objc::register_selector("UTF8String"));
-    if (!p) return 0;
-    size_t slen = std::strlen(p);
-    size_t take = (loc < slen) ? std::min<size_t>(len, slen - loc) : 0;
-    if (buf && max_len > 0) {
-        size_t cp = std::min<size_t>(take, static_cast<size_t>(max_len));
-        std::memcpy(buf, p + loc, cp);
-        if (used) *used = static_cast<long>(cp);
-    } else if (used) {
-        *used = static_cast<long>(take);
+// CFStringGetBytes(string, range, encoding, lossByte, isExternalRepresentation, buffer, maxBufLen, usedBufLen):
+// converts the UTF-16 units in range, returns how many were converted and puts the byte count in *usedBufLen. With
+// buffer NULL it only measures (maxBufLen ignored); otherwise it stops before a character that does not fit. A
+// character the encoding cannot hold becomes lossByte, or ends the conversion when lossByte is 0. Encodings: UTF-8,
+// ASCII, ISO Latin 1, UTF-16 (kCFStringEncodingUnicode in host order, with a BOM when isExternalRepresentation; BE;
+// LE). Any other is logged once and converted as UTF-8. Until the runtime audit of 2026-11-30 it copied UTF-8 bytes at
+// byte offsets whatever the encoding.
+long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss_byte, bool external, uint8_t* buf,
+                         long max_len, long* used) {
+    const std::u16string u = cf_string_utf16(s);
+    const long size = static_cast<long>(u.size());
+    if (loc < 0 || len < 0 || loc > size || len > size - loc) {
+        if (first_time("CFStringGetBytes range", 0)) {
+            CYP_LOGW(kTag, "CFStringGetBytes: range {%ld, %ld} outside a string of %ld UTF-16 units (clamped; CF "
+                     "raises), called from %s", loc, len, size, caller_text(__builtin_return_address(0)).c_str());
+        }
+        loc = std::min(std::max(loc, 0L), size);
+        len = std::min(std::max(len, 0L), size - loc);
     }
-    return static_cast<long>(take);
+    enum class Out { kUtf8, kAscii, kLatin1, kUtf16Le, kUtf16Be };
+    Out mode = Out::kUtf8;
+    bool bom = false;
+    switch (enc) {
+        case 0x08000100: mode = Out::kUtf8; break;                     // kCFStringEncodingUTF8
+        case 0x0600: mode = Out::kAscii; break;                        // kCFStringEncodingASCII
+        case 0x0201: mode = Out::kLatin1; break;                       // kCFStringEncodingISOLatin1
+        case 0x0100: mode = Out::kUtf16Le; bom = external; break;     // kCFStringEncodingUnicode / UTF16, host order
+        case 0x10000100: mode = Out::kUtf16Be; break;                  // kCFStringEncodingUTF16BE
+        case 0x14000100: mode = Out::kUtf16Le; break;                  // kCFStringEncodingUTF16LE
+        default:
+            if (first_time("CFStringGetBytes encoding", enc)) {
+                CYP_LOGW(kTag, "CFStringGetBytes: encoding 0x%x not implemented (converted as UTF-8), called from %s",
+                         enc, caller_text(__builtin_return_address(0)).c_str());
+            }
+            break;
+    }
+    const size_t cap = buf ? static_cast<size_t>(std::max(max_len, 0L)) : SIZE_MAX;
+    size_t out_n = 0;
+    auto put = [&](const uint8_t* bytes, size_t n) {
+        if (n > cap - out_n) return false;
+        if (buf) std::memcpy(buf + out_n, bytes, n);
+        out_n += n;
+        return true;
+    };
+    long i = loc;
+    const long end = loc + len;
+    const uint8_t bom_bytes[2] = {0xFF, 0xFE};  // little-endian host
+    if (!bom || put(bom_bytes, 2)) {
+        while (i < end) {
+            const char16_t c = u[static_cast<size_t>(i)];
+            uint8_t bytes[4];
+            size_t n = 0;
+            long units = 1;
+            switch (mode) {
+                case Out::kUtf8: {
+                    uint32_t cp = c;
+                    const bool high = c >= 0xD800 && c <= 0xDBFF;
+                    const char16_t next = i + 1 < end ? u[static_cast<size_t>(i + 1)] : 0;
+                    if (high && next >= 0xDC00 && next <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (next - 0xDC00);
+                        units = 2;
+                    } else if (c >= 0xD800 && c <= 0xDFFF) {
+                        break;  // unpaired surrogate: no UTF-8 for it (n stays 0)
+                    }
+                    if (cp < 0x80) {
+                        bytes[n++] = static_cast<uint8_t>(cp);
+                    } else if (cp < 0x800) {
+                        bytes[n++] = static_cast<uint8_t>(0xC0 | (cp >> 6));
+                        bytes[n++] = static_cast<uint8_t>(0x80 | (cp & 0x3F));
+                    } else if (cp < 0x10000) {
+                        bytes[n++] = static_cast<uint8_t>(0xE0 | (cp >> 12));
+                        bytes[n++] = static_cast<uint8_t>(0x80 | ((cp >> 6) & 0x3F));
+                        bytes[n++] = static_cast<uint8_t>(0x80 | (cp & 0x3F));
+                    } else {
+                        bytes[n++] = static_cast<uint8_t>(0xF0 | (cp >> 18));
+                        bytes[n++] = static_cast<uint8_t>(0x80 | ((cp >> 12) & 0x3F));
+                        bytes[n++] = static_cast<uint8_t>(0x80 | ((cp >> 6) & 0x3F));
+                        bytes[n++] = static_cast<uint8_t>(0x80 | (cp & 0x3F));
+                    }
+                    break;
+                }
+                case Out::kAscii:
+                    if (c < 0x80) bytes[n++] = static_cast<uint8_t>(c);
+                    break;
+                case Out::kLatin1:
+                    if (c < 0x100) bytes[n++] = static_cast<uint8_t>(c);
+                    break;
+                case Out::kUtf16Le:
+                    bytes[n++] = static_cast<uint8_t>(c & 0xFF);
+                    bytes[n++] = static_cast<uint8_t>(c >> 8);
+                    break;
+                case Out::kUtf16Be:
+                    bytes[n++] = static_cast<uint8_t>(c >> 8);
+                    bytes[n++] = static_cast<uint8_t>(c & 0xFF);
+                    break;
+            }
+            if (n == 0) {  // not representable in this encoding
+                if (loss_byte == 0) break;
+                bytes[n++] = loss_byte;
+            }
+            if (!put(bytes, n)) break;
+            i += units;
+        }
+    }
+    if (used) *used = static_cast<long>(out_n);
+    return i - loc;
 }
 
 // libcurl offline stubs
@@ -170,7 +493,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFDictionaryGetTypeID", &cf_dict_type_id);
     reg_cf("_CFDictionaryGetValue", &cf_dict_get_value);
     reg_cf("_CFNumberGetTypeID", &cf_number_type_id);
-    reg_cf("_CFNumberGetValue", +[](void*, int, void* out) -> bool { if (out) *static_cast<int64_t*>(out) = 0; return true; });
+    reg_cf("_CFNumberGetValue", &cf_number_get_value);
     reg_cf("_CFGetTypeID", &cf_get_type_id);
     reg_cf("_CFArrayCreateMutable", &cf_array_create_mutable);
     reg_cf("_CFArrayAppendValue", &cf_array_append);
@@ -178,8 +501,8 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFBundleGetVersionNumber", &cf_bundle_version_number);
     reg_cf("_CFStringGetMaximumSizeForEncoding", &cf_string_max_size_for_enc);
     reg_cf("_CFStringGetBytes", &cf_string_get_bytes);
-    reg_cf("_CFStringCreateWithCharacters", +[](void*, const uint16_t*, long) -> void* { return make_cf_const(""); });
-    reg_cf("_CFStringCompare", +[](void*, void*, uint64_t) -> long { return 0; });
+    reg_cf("_CFStringCreateWithCharacters", &cf_string_create_with_characters);
+    reg_cf("_CFStringCompare", &cf_string_compare);
     reg_cf("_CFURLCreateFromFileSystemRepresentation", +[](void*, const uint8_t* p, long n, bool) -> void* {
         std::string s(reinterpret_cast<const char*>(p), static_cast<size_t>(n));
         return make_cf_const(strdup(s.c_str()));
@@ -190,7 +513,10 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_kCFTypeDictionaryKeyCallBacks", &g_dummy_callbacks);
     reg_cf("_kCFTypeDictionaryValueCallBacks", &g_dummy_callbacks);
     reg_cf("_kCFCopyStringDictionaryKeyCallBacks", &g_dummy_callbacks);
-    reg_cf("_OBJC_EHTYPE_$_NSException", g_ns_exception_ehtype);
+    g_ns_exception_ehtype.vtable = *reinterpret_cast<const void* const*>(&typeid(NSExceptionEhTypeTag));
+    g_ns_exception_ehtype.name = "NSException";
+    g_ns_exception_ehtype.cls = objc::lookup_class("NSException");  // nil: no NSException class in this runtime
+    reg_cf("_OBJC_EHTYPE_$_NSException", &g_ns_exception_ehtype);
 
     // Foundation string constants & geometry helpers
     auto reg_fd = [&](const char* name, auto ptr) {
