@@ -247,5 +247,9 @@ void sync_darwin_errno_from_host();
 // Path remapping (macOS bundle / sandbox paths -> Android game/save paths)
 void set_path_mappings(const std::string& app_bundle_dir, const std::string& user_data_dir);
 std::string remap_darwin_path(const char* path);
+// Serves host_path (a file the runtime wrote into its own data folder) for every game path that ends with suffix
+// (ASCII case-insensitive), so a game file can be changed without touching the read-only game folder. Logged once per
+// suffix when first served.
+void set_game_file_override(const std::string& suffix, const std::string& host_path);
 
 }  // namespace cyport::darwin

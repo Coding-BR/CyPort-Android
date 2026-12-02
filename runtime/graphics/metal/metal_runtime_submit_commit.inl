@@ -49,6 +49,9 @@ struct PendingPresent {
     uint32_t gen_count = 0;
     uint32_t gen_image[fg_present::kMaxGen]{};
     VkSemaphore gen_sem[fg_present::kMaxGen]{};
+    // Event values the present must wait for (present gate, 0.1.242); its events are retained here and released by
+    // present_after_commit or by the present thread after the hold.
+    PresentGate gate;
 };
 void present_after_commit(const PendingPresent& pp);
 
@@ -501,6 +504,14 @@ void cb_submit_locked(CypMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         pp.swap_gen = cb->pending_present->swap_gen;
         pp.wait_sem = cb->render_done_sem;
         pp.submit_seq = cb->submit_seq;
+        {
+            // The command buffer still keeps its events alive here (CbSyncInfo::keep, until it completed); the gate
+            // takes its own references, because the values may come after the completion.
+            std::lock_guard lock(g_cbsync_mtx);
+            auto it = g_cbsync.find(cb);
+            if (it != g_cbsync.end()) pp.gate = it->second.gate;
+        }
+        present_gate::retain(pp.gate);
         // A failed submit signals nothing: its generated frames are not presented (the device is lost anyway).
         if (sub_res == VK_SUCCESS) {
             pp.gen_count = fg_frame.count;
@@ -733,6 +744,12 @@ double g_call_sum_ms CYP_GUARDED_BY(g_mtx) = 0.0, g_call_max_ms CYP_GUARDED_BY(g
 double g_lat_sum_ms CYP_GUARDED_BY(g_mtx) = 0.0, g_lat_max_ms CYP_GUARDED_BY(g_mtx) = 0.0;
 uint64_t g_waits CYP_GUARDED_BY(g_mtx) = 0;
 double g_wait_sum_ms CYP_GUARDED_BY(g_mtx) = 0.0, g_wait_max_ms CYP_GUARDED_BY(g_mtx) = 0.0;
+// Intervals between presents (0.1.242): two presents closer than kCloseNs reach the display on consecutive refreshes,
+// which is what the game's frame generation pacing (present gate) is against.
+constexpr int64_t kCloseNs = 6'000'000;
+int64_t g_last_at CYP_GUARDED_BY(g_mtx) = 0;
+uint64_t g_intervals CYP_GUARDED_BY(g_mtx) = 0, g_close CYP_GUARDED_BY(g_mtx) = 0;
+double g_iv_min_ms CYP_GUARDED_BY(g_mtx) = 0.0, g_iv_max_ms CYP_GUARDED_BY(g_mtx) = 0.0;
 
 // The committing thread waited `ns` for the previous frame's GPU work.
 void note_wait(int64_t ns) {
@@ -756,17 +773,30 @@ void note(int64_t commit, int64_t gpu_ns, bool gpu_timeout, int64_t at, int64_t 
     acc(g_gpu_sum_ms, g_gpu_max_ms, gpu_ns);
     acc(g_call_sum_ms, g_call_max_ms, call_ns);
     acc(g_lat_sum_ms, g_lat_max_ms, at + call_ns - commit);
+    if (g_last_at != 0 && at - g_last_at < game_fg::kActiveWindowNs) {
+        const double ms = static_cast<double>(at - g_last_at) / 1e6;
+        g_iv_min_ms = g_intervals ? std::min(g_iv_min_ms, ms) : ms;
+        g_iv_max_ms = std::max(g_iv_max_ms, ms);
+        ++g_intervals;
+        if (at - g_last_at < kCloseNs) ++g_close;
+    }
+    g_last_at = at;
     if (at - g_win_start_ns < 10'000'000'000LL) return;
     const double n = static_cast<double>(g_presents);
     CYP_LOGI(kTag, "Present %.1fs: %llu presents after the GPU finished, without a semaphore | wait for the GPU (from commit) avg %.1f "
              "max %.1f ms (%llu over %.0f ms, presented with the semaphore) | present call avg %.2f max %.1f ms | "
-             "commit to present avg %.1f max %.1f ms | the game waited for the frame before avg %.1f max %.1f ms%s",
+             "commit to present avg %.1f max %.1f ms | the game waited for the frame before avg %.1f max %.1f ms | "
+             "interval min %.1f max %.1f ms, under %.0f ms %llu of %llu%s%s",
              static_cast<double>(at - g_win_start_ns) / 1e9, static_cast<unsigned long long>(g_presents),
              g_gpu_sum_ms / n, g_gpu_max_ms, static_cast<unsigned long long>(g_gpu_timeouts),
              static_cast<double>(game_fg_pacing::kGpuWaitMaxNs) / 1e6, g_call_sum_ms / n, g_call_max_ms,
              g_lat_sum_ms / n, g_lat_max_ms, g_waits ? g_wait_sum_ms / static_cast<double>(g_waits) : 0.0,
-             g_wait_max_ms, low_latency::take_stats().c_str());
+             g_wait_max_ms, g_iv_min_ms, g_iv_max_ms, static_cast<double>(kCloseNs) / 1e6,
+             static_cast<unsigned long long>(g_close), static_cast<unsigned long long>(g_intervals),
+             present_gate::take_stats().c_str(), low_latency::take_stats().c_str());
     g_win_start_ns = at;
+    g_intervals = g_close = 0;
+    g_iv_min_ms = g_iv_max_ms = 0.0;
     g_presents = g_gpu_timeouts = g_waits = 0;
     g_gpu_sum_ms = g_gpu_max_ms = g_call_sum_ms = g_call_max_ms = g_lat_sum_ms = g_lat_max_ms = 0.0;
     g_wait_sum_ms = g_wait_max_ms = 0.0;
@@ -793,6 +823,7 @@ struct Item {
     bool fg_gen = false;    // game_fg: the generated frame of the pair (the game presents it before the real one)
     int64_t step_ns = 0;    // game_fg: half the game's time step of the frame at commit
     uint64_t frame = 0;     // game_fg: the game frame (game_fg::current_frame) whose pair this present belongs to
+    PresentGate gate;       // plain: event values to wait for after the GPU (present_gate::hold releases the events)
 };
 // Checked by -Wthread-safety (core/thread_annotations.hpp): every access below must hold g_mtx. The predicates of
 // the condition-variable waits run with it held, which a lambda cannot declare.
@@ -823,9 +854,11 @@ void thread_main() {
         lk.unlock();
         if (it.plain) {
             const bool gpu_ok = game_fg_pacing::wait_gpu(it.submit_seq, game_fg_pacing::kGpuWaitMaxNs);
+            const int64_t gpu_done = mono_now_ns();
+            present_gate::hold(it.gate);  // the game's own pacing (FSR 3 frame generation): see PresentGate
             const int64_t at = mono_now_ns();
             present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq, /*gpu_done=*/gpu_ok);
-            plain_present_stats::note(it.due_ns, at - it.due_ns, !gpu_ok, at, mono_now_ns() - at);
+            plain_present_stats::note(it.due_ns, gpu_done - it.due_ns, !gpu_ok, at, mono_now_ns() - at);
         } else if (!it.game_fg) {
             present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq);
         } else {
@@ -935,6 +968,12 @@ void present_after_commit(const PendingPresent& pp) {
         // half the game's time step after the previous present (game_fg_pacing).
         fg_pacer::Item it{pp.image_index, pp.swap_gen, pp.wait_sem, pp.submit_seq, commit_ns};
         it.game_fg = true;
+        // The game's MetalFX frame interpolation goes through the same present loop and event waits; game_fg_pacing
+        // already spaces these presents (verified 0.1.168), so the gate is not held on top of it.
+        if (pp.gate.n) {
+            present_gate::g_not_held.fetch_add(1, std::memory_order_relaxed);
+            present_gate::release(pp.gate);
+        }
         game_fg::g_gen_pending.store(false, std::memory_order_relaxed);
         const int pair_pos = game_fg::g_pair_pos.fetch_add(1, std::memory_order_relaxed);
         it.fg_gen = pair_pos == 0;
@@ -957,6 +996,7 @@ void present_after_commit(const PendingPresent& pp) {
         // (in_flight), so the game stays at most one frame ahead of the GPU.
         fg_pacer::Item it{pp.image_index, pp.swap_gen, pp.wait_sem, pp.submit_seq, commit_ns};
         it.plain = true;
+        it.gate = pp.gate;  // the pacer thread holds the present for it and releases the events
         fg_pacer::enqueue(it);
         ok = true;  // the result comes later, on the pacer thread
         const uint64_t prev = in_flight::push(pp.submit_seq, 1);
@@ -969,6 +1009,7 @@ void present_after_commit(const PendingPresent& pp) {
             stage0::note_pace(stage0::kPaceLowLatency, t0, mono_now_ns());
         }
     } else {
+        present_gate::release(pp.gate);  // our own frame generation (LSFG) presents on its own schedule
         fg_pacer::flush();
         in_flight::push(pp.submit_seq, 1);
         // The game's frame period as measured (smoothed; a gap over 250 ms starts it again): the generated frames

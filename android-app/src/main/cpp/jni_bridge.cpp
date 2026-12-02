@@ -193,6 +193,26 @@ Java_com_cyport_android_CyPortJni_nativeGetPresentState(JNIEnv* env, jclass /*cl
     env->SetIntArrayRegion(out, 0, 6, vals);
 }
 
+// Implementation of the game's MetalFX temporal upscaler: 0 = ours, 1 = SGSR 2. Before or while the game runs.
+extern "C" JNIEXPORT void JNICALL
+Java_com_cyport_android_CyPortJni_nativeSetMtlfxUpscaler(JNIEnv* /*env*/, jclass /*clazz*/, jint impl) {
+    cyport::gfx::metal::set_mtlfx_upscaler(impl == 1 ? 1u : 0u);
+}
+
+// out[0] = 1 when the game used the MetalFX temporal upscaler within the last 2 s, out[1] = implementation that ran
+// (0 ours, 1 SGSR 2), out[2..5] = its frame width, height -> output width, height.
+extern "C" JNIEXPORT void JNICALL
+Java_com_cyport_android_CyPortJni_nativeGetMtlfxState(JNIEnv* env, jclass /*clazz*/, jintArray out) {
+    if (!out || env->GetArrayLength(out) < 6) return;
+    cyport::gfx::metal::MtlfxUpscaleState st;
+    cyport::gfx::metal::get_mtlfx_upscale_state(st);
+    const jint vals[6] = {
+        st.active ? 1 : 0,          static_cast<jint>(st.impl),  static_cast<jint>(st.in_w),
+        static_cast<jint>(st.in_h), static_cast<jint>(st.out_w), static_cast<jint>(st.out_h),
+    };
+    env->SetIntArrayRegion(out, 0, 6, vals);
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_cyport_android_CyPortJni_nativeSetGpuTurbo(JNIEnv* /*env*/, jclass /*clazz*/, jint mode) {
     return cyport::gfx::vk::set_gpu_turbo(static_cast<int>(mode)) ? JNI_TRUE : JNI_FALSE;
@@ -315,6 +335,14 @@ Java_com_cyport_android_CyPortJni_nativeSetFrameGen(JNIEnv* /*env*/, jclass /*cl
 extern "C" JNIEXPORT void JNICALL
 Java_com_cyport_android_CyPortJni_nativeSetDisplayRate(JNIEnv* /*env*/, jclass /*clazz*/, jfloat hz) {
     cyport::gfx::framegen::set_display_hz(hz);
+}
+
+// Some frame generation runs right now: the game's MetalFX Frame Interpolation or LSFG (Metal layer) or the game's
+// FSR 3 frame generation (its GPU layer). The activity asks for the display's fastest mode meanwhile.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_cyport_android_CyPortJni_nativeIsFrameGenRunning(JNIEnv* /*env*/, jclass /*clazz*/) {
+    return cyport::gfx::metal::frame_generation_running() || cyport::game::fsr3_frame_gen_running() ? JNI_TRUE
+                                                                                                    : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jstring JNICALL

@@ -651,6 +651,7 @@ struct ComputeLimits {
     uint32_t max_size[3] = {1024, 1024, 64};
     uint32_t max_invocations = 1024;
     uint32_t subgroup_size = 64;
+    uint32_t max_groups[3] = {65535, 65535, 65535};  // maxComputeWorkGroupCount (Vulkan's guaranteed minimum)
 };
 const ComputeLimits& compute_limits() {
     static ComputeLimits lim = [] {
@@ -662,9 +663,13 @@ const ComputeLimits& compute_limits() {
         vkGetPhysicalDeviceProperties2(g_vk->physical_device(), &pp2);
         for (int i = 0; i < 3; ++i) l.max_size[i] = pp2.properties.limits.maxComputeWorkGroupSize[i];
         l.max_invocations = pp2.properties.limits.maxComputeWorkGroupInvocations;
+        for (int i = 0; i < 3; ++i) {
+            if (pp2.properties.limits.maxComputeWorkGroupCount[i]) l.max_groups[i] = pp2.properties.limits.maxComputeWorkGroupCount[i];
+        }
         if (sgp.subgroupSize) l.subgroup_size = sgp.subgroupSize;
-        CYP_LOGI(kTag, "Compute limits: workgroup %ux%ux%u, %u invocations, subgroup %u",
-                 l.max_size[0], l.max_size[1], l.max_size[2], l.max_invocations, l.subgroup_size);
+        CYP_LOGI(kTag, "Compute limits: workgroup %ux%ux%u, %u invocations, subgroup %u, group count %ux%ux%u",
+                 l.max_size[0], l.max_size[1], l.max_size[2], l.max_invocations, l.subgroup_size, l.max_groups[0],
+                 l.max_groups[1], l.max_groups[2]);
         return l;
     }();
     return lim;

@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "../core/logger.hpp"
 
@@ -32,6 +33,14 @@ thread_local int g_darwin_errno = 0;
 std::mutex g_path_mutex;
 std::string g_app_bundle_dir;
 std::string g_user_data_dir;
+
+// set_game_file_override: game path suffix -> host file in the runtime's data folder.
+struct GameFileOverride {
+    std::string suffix;
+    std::string host_path;
+    bool logged = false;
+};
+std::vector<GameFileOverride> g_file_overrides;
 
 int open_flags_darwin_to_linux(int dflags) {
     int lflags = 0;
@@ -288,6 +297,17 @@ void set_path_mappings(const std::string& app_bundle_dir, const std::string& use
     g_user_data_dir = user_data_dir;
 }
 
+void set_game_file_override(const std::string& suffix, const std::string& host_path) {
+    std::lock_guard lock(g_path_mutex);
+    for (auto it = g_file_overrides.begin(); it != g_file_overrides.end(); ++it) {
+        if (it->suffix == suffix) {
+            g_file_overrides.erase(it);
+            break;
+        }
+    }
+    if (!suffix.empty() && !host_path.empty()) g_file_overrides.push_back({suffix, host_path, false});
+}
+
 namespace {
 
 bool ascii_ieq(const char* a, const char* b) {
@@ -431,6 +451,19 @@ std::string remap_darwin_path(const char* path) {
                 }
             }
             return ov;
+        }
+    }
+    // Game files the runtime serves changed copies of (set_game_file_override), e.g. the platform options.json of the
+    // launcher's FSR 3 test.
+    {
+        std::lock_guard lock(g_path_mutex);
+        for (auto& o : g_file_overrides) {
+            if (!ends_with_ci(o.suffix.c_str())) continue;
+            if (!o.logged) {
+                o.logged = true;
+                CYP_LOGI(kTag, "Game file override: '%s' served from '%s'", p.c_str(), o.host_path.c_str());
+            }
+            return o.host_path;
         }
     }
     return resolve_ci_path(p);

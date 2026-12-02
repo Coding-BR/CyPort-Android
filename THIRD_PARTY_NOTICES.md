@@ -26,6 +26,7 @@ Not part of this project, and never in the repository or the APK: the game files
 | Khronos SPIR-V headers (`spirv.hpp`, `GLSL.std.450.h`) | Khronos (MIT-style) | `runtime/third_party/dxbc/include/spirv/thirdparty/` | compiled in |
 | AMD FidelityFX Super Resolution 1 (EASU, RCAS) | MIT | `runtime/graphics/metal/shaders/fsr1_easu.frag`, `fsr1_rcas.frag`, `mtlfx_rcas.comp` | yes, as SPIR-V inside `libcyport.so` |
 | Qualcomm Snapdragon Game Super Resolution 1 | BSD-3-Clause | `runtime/graphics/metal/shaders/sgsr1.frag` | yes, as SPIR-V inside `libcyport.so` |
+| Qualcomm Snapdragon Game Super Resolution 2 | BSD-3-Clause | `runtime/graphics/metal/shaders/sgsr2_convert.comp`, `sgsr2_upscale.comp` | yes, as SPIR-V inside `libcyport.so` |
 | Kotlin standard library | Apache-2.0 | dexed from the Kotlin compiler distribution | yes, in `classes.dex` |
 | LLVM libc++ / libc++abi (Android NDK) | Apache-2.0 WITH LLVM-exception | statically linked | yes, in every `.so` |
 | CyPort (Thijs2004/CyPort) | MIT | reference and specification; see below | no code |
@@ -154,6 +155,45 @@ THE SOFTWARE.
 
 ```
 Copyright (c) 2023, Qualcomm Innovation Center, Inc. All rights reserved.
+SPDX-License-Identifier: BSD-3-Clause
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## Qualcomm Snapdragon Game Super Resolution 2: BSD-3-Clause
+
+- Where: `runtime/graphics/metal/shaders/sgsr2_convert.comp` and `sgsr2_upscale.comp` are adapted from the two-pass
+  compute variant of SGSR 2 (`sgsr/v2/include/glsl_2_pass_cs/`, commit d926f07). The changes are listed in the header
+  of each file: the game's MetalFX inputs (reversed-Z depth, full-screen motion vectors), dynamic resolution, NaN
+  cleaning, push constants instead of the uniform buffer, the five-sample path only. They are compiled to SPIR-V and
+  embedded in `libcyport.so`, and power the "SGSR 2" choice of the game's MetalFX upscaler.
+- Original: Snapdragon Game Super Resolution, <https://github.com/SnapdragonStudios/snapdragon-gsr>.
+
+```
+Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.
 SPDX-License-Identifier: BSD-3-Clause
 
 Redistribution and use in source and binary forms, with or without

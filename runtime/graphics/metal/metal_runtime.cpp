@@ -312,6 +312,10 @@ void get_perf_stats(MetalPerfStats& out) {
     out.gpu_fault_stubs = gpu_fault_stub_count();
 }
 
+bool frame_generation_running() {
+    return game_fg::active(mono_now_ns()) || framegen::wanted();
+}
+
 void set_debug_options(const MetalDebugOptions& opts) {
     {
         std::lock_guard lock(g_dump_mtx);

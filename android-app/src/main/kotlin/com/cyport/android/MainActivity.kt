@@ -672,6 +672,23 @@ class MainActivity : Activity() {
                 "«ГРАФИКА ИГРЫ». У каждой группы пресеты от ВЫКЛ до УЛЬТРА, меняются на лету, выбор запоминается."),
             Cyber.MUTED, 11.5f,
         ))
+        // The game's MetalFX upscaler: which implementation runs it (0.1.237); also in the in-game panel.
+        gfx.addView(ui.label(tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)"), top = 8))
+        val (mfxSeg, setMfx) = ui.segmented(LiveSettings.MTLFX_LABELS, live.mtlfxUpscaler, Cyber.CYAN) { i ->
+            live.mtlfxUpscaler = i
+            live.save(this)
+        }
+        liveSync += { setMfx(live.mtlfxUpscaler) }
+        gfx.addView(mfxSeg, ui.full(mfxSeg, 8))
+        gfx.addView(ui.body(
+            tr("When MetalFX is the upscaler chosen in the game's graphics menu. OURS: the port's temporal upscaler " +
+                "with sharpening. SGSR 2: Snapdragon Game Super Resolution 2 (Qualcomm), built for phone GPUs, no " +
+                "sharpening. Also switchable in the game.",
+                "Когда в графическом меню игры выбран апскейлер MetalFX. НАШ — временной апскейлер порта с резкостью. " +
+                "SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm), сделан для GPU телефонов, без резкости. " +
+                "Переключается и в игре."),
+            Cyber.DIM, 11f,
+        ))
         val oldIni = File(dataDir(), "config_overrides/user.ini")
         if (oldIni.exists()) {
             val note = ui.body(tr("A user.ini from an old version was found: it is applied at every start and may conflict with the " +
@@ -714,10 +731,10 @@ class MainActivity : Activity() {
         pace.addView(adpfSeg, ui.full(adpfSeg, 8))
         pace.addView(ui.body(
             tr("Android learns how much of the frame time the CPU needs and can lower core clocks while the CPU " +
-                "keeps up with the GPU: less heat. ECO also asks Android to save power (Android 15+). Off by " +
+                "keeps up with the GPU: less heat. ECO also asks Android to save power (Android 15+). On by " +
                 "default. Also switchable in the game.",
                 "Android узнаёт, сколько времени кадра нужно CPU, и может снижать частоты ядер, пока CPU успевает за " +
-                "GPU: меньше нагрев. «Эконом» — ещё и просьба беречь энергию (Android 15+). По умолчанию выключено. " +
+                "GPU: меньше нагрев. «Эконом» — ещё и просьба беречь энергию (Android 15+). По умолчанию включено. " +
                 "Переключается и в игре."),
             Cyber.DIM, 11f,
         ))
@@ -868,6 +885,19 @@ class MainActivity : Activity() {
             "глубине, без них по камере. КАМЕРА: только по движению камеры (движущиеся объекты стоят). LSFG: на " +
             "кадре без интерфейса (нужен Lossless.dll); множитель выше можно оставить выключенным. Переключается и в " +
             "игре."), Cyber.DIM, 11f))
+
+        // The game's FSR 3 frame generation: always in the game's Frame Generation menu since 0.1.243 (0.1.238-0.1.242
+        // behind a launcher test switch). It needs AMD FSR 3 in Resolution Scaling (the game's own upscaler, which
+        // gives the generator its sizes; always listed and the first-run default since 0.1.241).
+        fg.addView(ui.label(tr("Game frame generation (FSR 3)", "Генерация кадров игры (FSR 3)"), top = 10))
+        fg.addView(ui.body(tr("In the game: Graphics → Resolution Scaling = AMD FSR 3, then Frame Generation = FSR 3. " +
+            "With MetalFX or FSR 2 scaling the generator has no frame size and its extra frames are copies. The game " +
+            "paces the two frames itself. While any frame generation runs, the screen is asked for its fastest " +
+            "refresh rate if the system allows it.",
+            "В игре: Графика → Масштабирование = AMD FSR 3, затем Генерация кадров = FSR 3. С MetalFX или FSR 2 " +
+            "у генератора нет размера кадра, и добавленные кадры будут копиями. Кадры по времени расставляет сама " +
+            "игра. Пока работает любая генерация кадров, у экрана запрашивается максимальная частота, если система " +
+            "её разрешает."), Cyber.DIM, 11f))
         return fg
     }
 
@@ -1134,10 +1164,10 @@ class MainActivity : Activity() {
             live.save(this)
         }
         ingame.addView(hud)
-        ingame.addView(ui.body(tr("FPS: one line; FULL: also temperatures (coloured by heat), CPU / GPU / RAM load and every core " +
-                "(load and clock); + LOG: the last lines of the log.",
-                "FPS — одна строка; Полный — ещё температуры (цвет по нагреву), нагрузка CPU / GPU / ОЗУ и каждое ядро " +
-                "(загрузка и частота); + Лог — последние строки лога."),
+        ingame.addView(ui.body(tr("FPS (default): one line; FULL: also temperatures (coloured by heat) and CPU / GPU / RAM load; " +
+                "+ LOG: the last lines of the log.",
+                "FPS (по умолчанию) — одна строка; Полный — ещё температуры (цвет по нагреву) и нагрузка CPU / GPU / " +
+                "ОЗУ; + Лог — последние строки лога."),
             Cyber.DIM, 11f))
         ingame.addView(ui.divider())
         val (padRow, padSw) = ui.toggle(tr("Touch controls", "Сенсорное управление"),

@@ -698,6 +698,128 @@ bool apply_patch_group(uintptr_t base, const VerifiedInsnPatch* patches, size_t 
     return writable;
 }
 
+// Set by prepare_fsr3_upscaler_option when the served options.json lists FSR 3 in Resolution Scaling.
+std::atomic<bool> g_fsr3_upscaler_listed{false};
+// The served options.json has the FSR 3 quality list Auto / NativeAA / Quality / Balanced / Performance / Dynamic
+// (the first-run default "Quality" is position 2 of it).
+std::atomic<bool> g_fsr3_quality_list_known{false};
+// The game's FSR 3 frame generation presents (its GPU layer is enabled), from start_frame_generation_state_log.
+std::atomic<bool> g_fsr3_fg_running{false};
+constexpr char kMacOptionsSuffix[] = "/r6/config/settings/platform/mac/options.json";
+
+// The quoted strings of the JSON array whose '[' is at `open` (the names in it have no escapes); *close = its ']'.
+bool json_string_array(const std::string& s, size_t open, size_t* close, std::vector<std::string>* out) {
+    out->clear();
+    for (size_t i = open + 1; i < s.size();) {
+        const char c = s[i];
+        if (c == ']') {
+            *close = i;
+            return true;
+        }
+        if (c == '"') {
+            const size_t e = s.find('"', i + 1);
+            if (e == std::string::npos) return false;
+            out->push_back(s.substr(i + 1, e - i - 1));
+            i = e + 1;
+        } else if (c == ',' || std::isspace(static_cast<unsigned char>(c))) {
+            ++i;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+// AMD FSR 3 in Resolution Scaling (0.1.240 behind the launcher's FSR 3 test switch, always since 0.1.241 and the
+// first-run default): this macOS build defines the Resolution Scaling setting in the game's
+// r6/config/settings/platform/mac/options.json as "Off", "FSR2", "MetalFX" (is_dynamic false), so the menu never offers
+// FSR 3, although the game has the FSR 3 upscaler (UpscalingType 3, the FSR manager's Upscale 0x104395adc) and the
+// same file carries its sub-settings ("FSR3" quality with NativeAA, "FSR3_Sharpness"). The FSR 3 frame generator gets
+// its render sizes only from that upscaler (0.1.239, log 232849: with the MetalFX upscaler one of its passes asks
+// 67108864 x 67108864 groups every frame). A copy of the file with "FSR3" inserted before "MetalFX" (the order of the
+// game's own GetAvailableResolutionScalingTechniques 0x1047bacf0) is written to <data>/config_overrides/ and served in
+// its place; the game folder stays read-only. Both arrays are compared with the expected lists first; anything else
+// leaves the game's file in use. apply_cp2077_patches then makes the position -> type formulas count FSR 3. Ran in
+// 0.1.240 (logs 235115, 235340): upscaler set up, Performance 640x360 -> 1280x720, NativeAA at full size.
+void prepare_fsr3_upscaler_option(const RunnerConfig& cfg) {
+    const std::string src = darwin::remap_darwin_path((cfg.game_root + kMacOptionsSuffix).c_str());
+    auto fail = [&](const char* why) {
+        CYP_LOGW(kTag, "Resolution Scaling: AMD FSR 3 not added (%s, '%s'); the menu keeps Off / FSR 2 / MetalFX and the "
+                 "first run keeps the game's defaults", why, src.c_str());
+    };
+    std::string text;
+    if (FILE* f = std::fopen(src.c_str(), "rb")) {
+        char buf[65536];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
+        std::fclose(f);
+    }
+    if (text.empty()) return fail("file not read");
+    const size_t name = text.find("\"name\": \"ResolutionScaling\"");
+    if (name == std::string::npos) return fail("no ResolutionScaling setting");
+    size_t block_end = text.find("\"name\"", name + 8);
+    if (block_end == std::string::npos) block_end = text.size();
+    const size_t values = text.find("\"values\"", name);
+    const size_t display = text.find("\"display_values\"", name);
+    if (values == std::string::npos || display == std::string::npos || values > block_end || display > block_end) {
+        return fail("values not found in the setting");
+    }
+    const size_t v_open = text.find('[', values), d_open = text.find('[', display);
+    size_t v_close = 0, d_close = 0;
+    std::vector<std::string> v, d;
+    if (v_open > block_end || d_open > block_end || !json_string_array(text, v_open, &v_close, &v) ||
+        !json_string_array(text, d_open, &d_close, &d)) {
+        return fail("values not readable");
+    }
+    const std::vector<std::string> want_v = {"Off", "FSR2", "MetalFX"};
+    const std::vector<std::string> want_d = {"UI-Settings-Video-QualitySetting-Off", "UI-Settings-Video-Advanced-FSR2",
+                                             "UI-Settings-Video-Advanced-MFX"};
+    if (v != want_v || d != want_d) return fail("values are not Off / FSR2 / MetalFX");
+    // The FSR 3 quality list, for the first-run default "Quality" (position 2; apply_cp2077_patches). Read before the
+    // insertions below move the text.
+    {
+        const size_t q = text.find("\"name\": \"FSR3\"");
+        size_t q_end = q == std::string::npos ? std::string::npos : text.find("\"name\"", q + 8);
+        if (q_end == std::string::npos) q_end = text.size();
+        const size_t q_values = q == std::string::npos ? std::string::npos : text.find("\"values\"", q);
+        const size_t q_open = q_values == std::string::npos ? std::string::npos : text.find('[', q_values);
+        size_t q_close = 0;
+        std::vector<std::string> qv;
+        const std::vector<std::string> want_q = {"Auto", "NativeAA", "Quality", "Balanced", "Performance", "Dynamic"};
+        if (q_open != std::string::npos && q_open < q_end && json_string_array(text, q_open, &q_close, &qv) &&
+            qv == want_q) {
+            g_fsr3_quality_list_known.store(true, std::memory_order_relaxed);
+        } else {
+            CYP_LOGW(kTag, "Resolution Scaling: the FSR 3 quality list is not Auto / NativeAA / Quality / Balanced / "
+                     "Performance / Dynamic; the first run keeps the game's FSR 3 quality");
+        }
+    }
+    // display_values follow values in the file: insert there first so the earlier offset stays valid.
+    const size_t d_mfx = text.find("\"UI-Settings-Video-Advanced-MFX\"", d_open);
+    const size_t v_mfx = text.find("\"MetalFX\"", v_open);
+    if (d_mfx > d_close || v_mfx > v_close || v_close > d_open) return fail("unexpected layout");
+    text.insert(d_mfx, "\"UI-Settings-Video-Advanced-FSR3\", ");
+    text.insert(v_mfx, "\"FSR3\", ");
+    const std::string dir = cfg.data_dir + "/config_overrides";
+    ensure_dir(dir);
+    const std::string out = dir + "/mac_options_fsr3.json";
+    FILE* f = std::fopen(out.c_str(), "wb");
+    if (!f) return fail("copy not writable");
+    const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (std::fclose(f) != 0 || !ok) return fail("copy not written");
+    darwin::set_game_file_override(kMacOptionsSuffix, out);
+    g_fsr3_upscaler_listed.store(true, std::memory_order_relaxed);
+    // The game's first run (InGameConfig::IsFirstRun) picks its own graphics defaults; without a saved settings file
+    // this start is one. Only for the log: the first-run defaults are a code patch (apply_cp2077_patches).
+    const std::string user_settings =
+        cfg.data_dir + "/home/Library/Application Support/CD Projekt Red/Cyberpunk 2077/UserSettings.json";
+    const bool first_run = ::access(user_settings.c_str(), F_OK) != 0;
+    CYP_LOGI(kTag, "Resolution Scaling lists Off / FSR2 / FSR3 / MetalFX (options.json served from '%s', %zu bytes); "
+             "saved settings %s", out.c_str(), text.size(),
+             first_run ? "absent: the game's first run, defaults AMD FSR 3 Quality without frame generation"
+                       : "present: the game keeps the player's choice");
+}
+
 // ray_tracing: the Vulkan device has ray queries (docs/raytracing.md). MetalFX Frame Interpolation is always reported
 // as supported (docs/metalfx_frame_interpolation.md; the off marker of 0.1.182-0.1.197 is gone).
 void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
@@ -716,7 +838,7 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
         patches.push_back({"rt_working_set_gate", 0x03a71d20ULL, 0xeb19013fu, 0xf100013fu});
     }
     const auto base = static_cast<uintptr_t>(main_img->base);
-    std::vector<VerifiedInsnPatch> fsr3_group;  // applied as one group after the single patches
+    std::vector<VerifiedInsnPatch> fsr3_upscaler_group;  // FSR 3 in Resolution Scaling, one group after the single patches
     {
         // The same device capability function stores "MetalFX Frame Interpolation supported" (device data + 0x10,
         // read by GetHardwareMFXFrameInterpolationSupport 0x1045ff5e8) as (operatingSystemVersion.major > 26):
@@ -728,84 +850,169 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
         const auto* w = reinterpret_cast<const uint32_t*>(base + 0x03a71dacULL);
         if (w[0] == 0xf100691fu && w[3] == 0x39004308u) {
             patches.push_back({"metalfx_frame_interpolation_supported", 0x03a71db0ULL, 0x1a9fd7e8u, 0x52800028u});
-            // FSR 3 frame generation leaves the game's Frame Generation list (0.1.182): it cannot run in this build
-            // (docs/metalfx_frame_interpolation.md, section 1: the mode at start never equals the requested type, and
-            // without the FSR 3 upscaler, which the Mac menu does not offer, its passes are 0x0). Disassembled:
-            //  * GetAvailableFrameGenerationTechniques (0x1047bc3ac) appends "Off" and "FSR3" unconditionally, then
-            //    "FSR4" and "MetalFX" when the device supports them. The FSR3 block (0x1047bc52c..0x1047bc658: a
-            //    String built on the stack, appended with its CName, destroyed) is jumped over.
-            //  * The list position becomes a FrameGenerationType in three copies of one formula (0 -> 0, 1 -> 2,
-            //    2 -> 5; 0x1047b9710, 0x1047bcd98, 0x1047c0004): with FSR 3 gone, position 1 is MetalFX, so every
-            //    position other than 0 becomes 5 (mov w8, #5 ; csel wD, wzr, w8, eq).
-            //  * Back from a type to a position in two copies (0x1047bcdfc, 0x1047c31b8 in SetFrameGeneration):
-            //    5 -> 1, anything else -> 0 (cmp wT, #5 ; cset wD, eq).
-            // The list of ALL techniques (GetAllFrameGenerationTechniques, by name, used at start) is unchanged. The
-            // formula never counts FSR 4 (position 2 is MetalFX there too), so a device with FSR 4 is no new case.
-            // All words are compared first; one mismatch leaves the whole group out.
-            constexpr uint32_t kNop = 0xd503201fu;
-            const std::vector<VerifiedInsnPatch> hide_fsr3 = {
-                {"fg_list_skip_fsr3", 0x047bc52cULL, 0xf00172c1u, 0x1400004cu},
-                {"fg_pos_to_type_1a", 0x047b9714ULL, 0x1a9407e8u, 0x528000a8u},
-                {"fg_pos_to_type_1b", 0x047b9718ULL, 0x7100091fu, 0x1a8803f3u},
-                {"fg_pos_to_type_1c", 0x047b971cULL, 0x1a889508u, kNop},
-                {"fg_pos_to_type_1d", 0x047b9720ULL, 0x71000d1fu, kNop},
-                {"fg_pos_to_type_1e", 0x047b9724ULL, 0x1a889513u, kNop},
-                {"fg_pos_to_type_2a", 0x047bcd9cULL, 0x1a8007e8u, 0x528000a8u},
-                {"fg_pos_to_type_2b", 0x047bcda0ULL, 0x7100091fu, 0x1a8803f3u},
-                {"fg_pos_to_type_2c", 0x047bcda4ULL, 0x1a889508u, kNop},
-                {"fg_pos_to_type_2d", 0x047bcda8ULL, 0x71000d1fu, kNop},
-                {"fg_pos_to_type_2e", 0x047bcdacULL, 0x1a889513u, kNop},
-                {"fg_pos_to_type_3a", 0x047c0008ULL, 0x1a8807e8u, 0x528000a8u},
-                {"fg_pos_to_type_3b", 0x047c000cULL, 0x7100091fu, 0x1a8803f9u},
-                {"fg_pos_to_type_3c", 0x047c0010ULL, 0x1a889508u, kNop},
-                {"fg_pos_to_type_3d", 0x047c0014ULL, 0x71000d1fu, kNop},
-                {"fg_pos_to_type_3e", 0x047c0018ULL, 0x1a889519u, kNop},
-                {"fg_type_to_pos_1a", 0x047bcdfcULL, 0x71000408u, 0x7100141fu},
-                {"fg_type_to_pos_1b", 0x047bce00ULL, 0x1a8833e8u, 0x1a9f17f3u},
-                {"fg_type_to_pos_1c", 0x047bce04ULL, 0x7100091fu, kNop},
-                {"fg_type_to_pos_1d", 0x047bce08ULL, 0x1a9f97e9u, kNop},
-                {"fg_type_to_pos_1e", 0x047bce0cULL, 0x4b090108u, kNop},
-                {"fg_type_to_pos_1f", 0x047bce10ULL, 0x71000d1fu, kNop},
-                {"fg_type_to_pos_1g", 0x047bce14ULL, 0x1a9f97e9u, kNop},
-                {"fg_type_to_pos_1h", 0x047bce18ULL, 0x4b090113u, kNop},
-                {"fg_type_to_pos_2a", 0x047c31b8ULL, 0x7100068au, 0x7100169fu},
-                {"fg_type_to_pos_2b", 0x047c31bcULL, 0x1a8a33eau, 0x1a9f17eau},
-                {"fg_type_to_pos_2c", 0x047c31c0ULL, 0x7100095fu, kNop},
-                {"fg_type_to_pos_2d", 0x047c31c4ULL, 0x1a9f97ebu, kNop},
-                {"fg_type_to_pos_2e", 0x047c31c8ULL, 0x4b0b014au, kNop},
-                {"fg_type_to_pos_2f", 0x047c31ccULL, 0x71000d5fu, kNop},
-                {"fg_type_to_pos_2g", 0x047c31d0ULL, 0x1a9f97ebu, kNop},
-                {"fg_type_to_pos_2h", 0x047c31d4ULL, 0x4b0b014au, kNop},
-            };
-            const VerifiedInsnPatch* bad = nullptr;
-            for (const auto& p : hide_fsr3) {
-                if (*reinterpret_cast<const uint32_t*>(base + p.vm_off) != p.expected) {
-                    bad = &p;
-                    break;
-                }
-            }
-            if (bad) {
-                CYP_LOGW(kTag, "Hiding FSR 3 frame generation: %s at 0x%llx is 0x%08x, not 0x%08x; none of the %zu "
-                         "words patched (FSR 3 stays in the list)", bad->name,
-                         static_cast<unsigned long long>(base + bad->vm_off),
-                         *reinterpret_cast<const uint32_t*>(base + bad->vm_off), bad->expected, hide_fsr3.size());
-            } else {
-                fsr3_group = hide_fsr3;
-            }
         } else {
             CYP_LOGW(kTag, "MetalFX frame generation: the capability code at 0x103a71dac is not the expected one "
                      "(0x%08x, 0x%08x); not patched", w[0], w[3]);
         }
     }
+    {
+        // FSR 3 frame generation is always offered (0.1.243, the player's wish; 0.1.238-0.1.242 behind a launcher test
+        // switch, 0.1.182-0.1.237 hidden from the list by the 32-word group hide_fsr3, see docs/workarounds.md item 43).
+        // GetAvailableFrameGenerationTechniques (0x1047bc3ac) lists "Off" and "FSR3" unconditionally and "MetalFX" when
+        // supported (patch above). The renderer (0x10458c888..0x10458c89c, the only caller of the FSR 3 manager's Reset)
+        // turns FSR 3 FG on only when the mode at start AND the requested type are both 2. The requested type is a
+        // FrameGenerationType (FSR3 = 2), but the mode at start is the setting's POSITION in
+        // GetAllFrameGenerationTechniques, which this macOS build fills with "Off", "FSR3", "MetalFX": FSR 3 is position
+        // 1, so the two never match. It is also fixed at start-up: a player who starts with MetalFX (position 2) and
+        // picks FSR 3 in the menu gets nothing (0.1.238, log 231713). The accessor FrameGenerationModeOnStart
+        // (0x104606c68) has two callers, both here (== 2 and == 3); the stored byte (renderer + 0x7d74, written at
+        // 0x1045fcf1c) is otherwise only copied into a settings snapshot. So the start-mode condition is dropped: the
+        // `b.ne` after `bl 0x104606c68 ; cmp w0, #2` becomes a nop, and FSR 3 FG follows the requested type alone
+        // (`cmp w21, #2`), like the MetalFX path does. MetalFX (5) and Off (0) still fail that check. The frame
+        // generator gets its render sizes only from the FSR 3 upscaler (UpscalingType 3 runs the manager's Upscale).
+        constexpr uint32_t kNop = 0xd503201fu;
+        if (*reinterpret_cast<const uint32_t*>(base + 0x0458c88cULL) == 0x9401e8f7u &&
+            *reinterpret_cast<const uint32_t*>(base + 0x0458c890ULL) == 0x7100081fu &&
+            *reinterpret_cast<const uint32_t*>(base + 0x0458c898ULL) == 0x71000abfu) {
+            patches.push_back({"fsr3_fg_ignore_mode_at_start", 0x0458c894ULL, 0x54000221u, kNop});
+            CYP_LOGI(kTag, "FSR 3 frame generation: offered in the Frame Generation list and follows the menu without "
+                     "the start-up mode; it needs Graphics -> Resolution Scaling = AMD FSR 3");
+        } else {
+            CYP_LOGW(kTag, "FSR 3 frame generation: the renderer's check at 0x10458c88c..0x10458c898 is not the "
+                     "expected code; not patched (the game will not switch FSR 3 FG on)");
+        }
+    }
+    // FSR 3 in Resolution Scaling (prepare_fsr3_upscaler_option served options.json with Off / FSR2 / FSR3 / MetalFX).
+    // Two copies of the list position -> UpscalingType formula, in GetUpscalingType (0x1047bd45c) and
+    // OnResolutionScalingChanged (0x1047c03dc): `csinc w8, wzr, wP, eq ; cmp w8, #2 ; cinc wT, w8, hi ; ...` count Off 0
+    // and FSR2 2, then skip type 3 (FSR 3) and, without FSR 4, types 4..6, so position 2 is MetalFX (7). The `cinc` that
+    // skips type 3 becomes `mov wT, w8`: position 2 -> 3 (FSR 3), position 3 -> 7 (MetalFX). The way back
+    // (SetResolutionScaling 0x1047ba980) already gives 3 -> 2 and clamps MetalFX to the last position. The graphics
+    // presets (SetResolutionScalingBasedOnPreset 0x1047ba3d8) set position 1 for a preset with FSR 2 and
+    // SetResolutionScaling(7) - the last position - for one with MetalFX (no longer called with the FSR 3 upscaler
+    // listed: presets_keep_upscaler below). FSR 4 (renderer vtable +0x60) is never
+    // supported here (the runtime reports macOS 15); with it, position 3 would be FSR 4. The `cmp w8, #2` before each
+    // word is compared as well; on any mismatch the game's options.json is served again, so the menu and the formula
+    // never disagree.
+    std::vector<VerifiedInsnPatch> first_run_group;  // first-run defaults, only together with the upscaler group
+    std::vector<VerifiedInsnPatch> preset_group;     // quick presets leave the upscaler alone, same condition
+    if (g_fsr3_upscaler_listed.load(std::memory_order_relaxed)) {
+        if (*reinterpret_cast<const uint32_t*>(base + 0x047bd4d0ULL) == 0x7100091fu &&
+            *reinterpret_cast<const uint32_t*>(base + 0x047c03e4ULL) == 0x7100091fu) {
+            fsr3_upscaler_group = {
+                {"upscaler_pos_to_type_fsr3_1", 0x047bd4d4ULL, 0x1a889513u, 0x2a0803f3u},
+                {"upscaler_pos_to_type_fsr3_2", 0x047c03e8ULL, 0x1a889515u, 0x2a0803f5u},
+            };
+        } else {
+            darwin::set_game_file_override(kMacOptionsSuffix, "");
+            CYP_LOGW(kTag, "Resolution Scaling: the formulas at 0x1047bd4d0 / 0x1047c03e4 are not the expected code; "
+                     "AMD FSR 3 not added (the game's options.json is used)");
+        }
+        // First-run defaults (the player's wish, 2026-12-02): AMD FSR 3, quality "Quality", no frame generation.
+        // SelectQualityLevel (0x1047d487c) calls OnDetectCapabilitiesOnFreshStart_GraphicsTab (0x1047c2a2c) only when
+        // InGameConfig::IsFirstRun; that function sets list settings to their LAST position (`ldr w8, [xV, #0x9c]`
+        // = the value count ; `cmp w8, #1 ; csinc w8, w8, wzr, lt ; sub w8, w8, #1`): the FSR 2 and FSR 3 quality
+        // lists (CNames from the globals 0x109665420 "FSR2" / 0x109665428 "FSR3", filled at 0x1047c7cdc / 0x1047c7d54)
+        // to "Dynamic", Resolution Scaling to MetalFX, Frame Generation to MetalFX. The three `sub` become a fixed
+        // position: FSR 3 quality 2 ("Quality" of Auto / NativeAA / Quality / ..., checked in options.json), Resolution
+        // Scaling 2 (FSR 3 in the served list), Frame Generation 0 ("Off" heads the list in every variant). The
+        // instruction that names each variable is compared too (ldr x1, [x22, #0x218] for FSR3; the top movk of the
+        // ResolutionScaling / FrameGeneration CName).
+        // The same start then applies the detected quick preset, and its preset-change listener (0x104609e80 ->
+        // OnPresetChanged 0x1047bf7b0, the Apple Silicon preset: GetRenderSettings_AppleSilicon, upscaler type 7 at
+        // +0x19c) writes Resolution Scaling TWICE, so MetalFX replaced the first-run FSR 3:
+        //  1. MapRenderingSettingsToInGameSettings (0x1047d61f4, called only from OnPresetChanged at 0x1047bf864) ends
+        //     with `ResolutionScaling = min(settings +0x19c, count - 1)` - the TYPE used as a list position, so 7 is
+        //     clamped to the last position, MetalFX - through the list setter 0x1012d35dc (`bl` at 0x1047d7410), then
+        //     the FSR 2 / MetalFX quality lists from +0x184 / +0x198;
+        //  2. SetResolutionScalingBasedOnPreset (0x1047ba3d8; its only caller is the `bl` at 0x1047bf874) sets the
+        //     upscaler again from the same +0x19c (2 -> FSR 2, 7 -> MetalFX, else Off).
+        // Log 005937 (0.1.241): all three first_run_* patches applied, MetalFX temporal scaler 12 s later. 0.1.242 NOPed
+        // only call 2 and log 081603 (0.1.243, first run) still had MetalFX from call 1 - which therefore is the LAST
+        // write of the first run. 0.1.244 NOPed call 1 as well and log 082628 (first run) had NO upscaler (type 0,
+        // "Off" in the menu) until the player picked FSR 3: something between the first-run function and the preset
+        // leaves Off, and on the Mac only the preset's write covered it (the FSR 3 quality from first_run_fsr3_quality
+        // did survive: "quality 1" = 1280x720 from 1080p). So call 1 now sets FSR 3 instead of the preset's type:
+        // `ldrb w8, [x19, #0x19c]` -> `mov w8, #2` (presets_upscaler_fsr3; the following `min(w8, count - 1)`, the
+        // empty-list -1 and the setter are kept), and call 2 stays a NOP (presets_keep_upscaler). A quick preset - on the
+        // first run, on "restore defaults" or picked in the menu - selects AMD FSR 3 as the game's presets selected
+        // MetalFX before. Normal launches do not apply a preset (logs 002942 / 003651 / 080326 / 080738 with saved
+        // settings: FSR 3 from the start on 0.1.241-0.1.242). The words around each site are compared too: the
+        // ResolutionScaling CName (movz/movk), the list lookup, the argument move and the setter call after the load;
+        // the MapRenderingSettingsToInGameSettings call, argument moves and the notification around call 2.
+        const auto word = [base](uint64_t off) { return *reinterpret_cast<const uint32_t*>(base + off); };
+        if (!fsr3_upscaler_group.empty()) {
+            const bool map_site = word(0x047d73d4ULL) == 0xd28b1308u && word(0x047d73e0ULL) == 0xf2f32248u &&
+                                  word(0x047d73e8ULL) == 0xaa1503e0u && word(0x047d73ecULL) == 0x972bb6f4u &&
+                                  word(0x047d73f4ULL) == 0xb9409c09u && word(0x047d740cULL) == 0xaa1403e2u &&
+                                  word(0x047d7410ULL) == 0x972bf073u && word(0x047d7414ULL) == 0x3940a2e8u;
+            const bool by_preset_site = word(0x047bf864ULL) == 0x94005a64u && word(0x047bf868ULL) == 0x910843e0u &&
+                                        word(0x047bf86cULL) == 0xaa1403e1u && word(0x047bf870ULL) == 0xaa1303e2u &&
+                                        word(0x047bf878ULL) == 0xaa1503e0u && word(0x047bf87cULL) == 0x528000c1u;
+            if (map_site && by_preset_site) {
+                preset_group = {
+                    {"presets_upscaler_fsr3", 0x047d73f0ULL, 0x39467268u, 0x52800048u},
+                    {"presets_keep_upscaler", 0x047bf874ULL, 0x97ffead9u, 0xd503201fu},
+                };
+            } else {
+                CYP_LOGW(kTag, "Quick presets: %s is not the expected code; presets keep setting the upscaler (MetalFX)",
+                         map_site ? "OnPresetChanged at 0x1047bf864..0x1047bf87c"
+                                  : "MapRenderingSettingsToInGameSettings at 0x1047d73d4..0x1047d7414");
+            }
+        }
+        const bool rs_site = word(0x047c2be0ULL) == 0xf2f32248u && word(0x047c2c08ULL) == 0xb9409e88u &&
+                             word(0x047c2c0cULL) == 0x7100051fu && word(0x047c2c10ULL) == 0x1a9fb508u;
+        const bool fg_site = word(0x047c2c6cULL) == 0xf2e359c8u && word(0x047c2c8cULL) == 0xb9409e88u &&
+                             word(0x047c2c90ULL) == 0x7100051fu && word(0x047c2c94ULL) == 0x1a9fb508u;
+        const bool q_site = word(0x047c2b48ULL) == 0xf9410ec1u && word(0x047c2b68ULL) == 0xf2e92828u &&
+                            word(0x047c2b7cULL) == 0xb9409ea8u && word(0x047c2b80ULL) == 0x7100051fu &&
+                            word(0x047c2b84ULL) == 0x1a9fb508u;
+        if (!fsr3_upscaler_group.empty() && rs_site && fg_site) {
+            first_run_group = {
+                {"first_run_upscaler_fsr3", 0x047c2c14ULL, 0x51000508u, 0x52800048u},
+                {"first_run_frame_generation_off", 0x047c2c98ULL, 0x51000508u, 0x52800008u},
+            };
+            if (q_site && g_fsr3_quality_list_known.load(std::memory_order_relaxed)) {
+                first_run_group.push_back({"first_run_fsr3_quality", 0x047c2b88ULL, 0x51000508u, 0x52800048u});
+            } else {
+                CYP_LOGW(kTag, "First-run defaults: the FSR 3 quality site at 0x1047c2b48..0x1047c2b88 or the quality "
+                         "list is not the expected one; the first run keeps the game's FSR 3 quality");
+            }
+        } else if (!fsr3_upscaler_group.empty()) {
+            CYP_LOGW(kTag, "First-run defaults: OnDetectCapabilitiesOnFreshStart_GraphicsTab at 0x1047c2be0..0x1047c2c98 "
+                     "is not the expected code; the first run keeps the game's defaults (MetalFX)");
+        }
+    }
     for (const auto& p : patches) {
         apply_patch_group(base, &p, 1, p.name);
     }
-    if (!fsr3_group.empty()) {
-        if (apply_patch_group(base, fsr3_group.data(), fsr3_group.size(), "hide_fsr3")) {
-            CYP_LOGI(kTag, "Frame Generation list: FSR 3 hidden (%zu verified words), MetalFX is position 1",
-                     fsr3_group.size());
+    bool fsr3_upscaler_ok = false;
+    if (!fsr3_upscaler_group.empty()) {
+        fsr3_upscaler_ok = apply_patch_group(base, fsr3_upscaler_group.data(), fsr3_upscaler_group.size(), "fsr3_upscaler");
+        if (fsr3_upscaler_ok) {
+            CYP_LOGI(kTag, "Resolution Scaling: AMD FSR 3 added (position 2 -> UpscalingType 3, MetalFX position 3 -> 7)");
         } else {
-            CYP_LOGW(kTag, "Frame Generation list: FSR 3 could not be hidden (see above); it stays in the list");
+            darwin::set_game_file_override(kMacOptionsSuffix, "");
+            CYP_LOGW(kTag, "Resolution Scaling: AMD FSR 3 not added (patch refused, see above); the game's options.json "
+                     "is used");
+        }
+    }
+    if (fsr3_upscaler_ok && !first_run_group.empty()) {
+        if (apply_patch_group(base, first_run_group.data(), first_run_group.size(), "first_run_defaults")) {
+            CYP_LOGI(kTag, "First-run defaults: Resolution Scaling = AMD FSR 3, %s, Frame Generation = Off (they apply "
+                     "only when the game has no saved settings)",
+                     first_run_group.size() == 3 ? "FSR 3 quality = Quality" : "FSR 3 quality = the game's");
+        } else {
+            CYP_LOGW(kTag, "First-run defaults: patch refused (see above); the first run keeps the game's defaults");
+        }
+    }
+    if (fsr3_upscaler_ok && !preset_group.empty()) {
+        if (apply_patch_group(base, preset_group.data(), preset_group.size(), "presets_keep_upscaler")) {
+            CYP_LOGI(kTag, "Quick presets: Resolution Scaling from a preset is AMD FSR 3 (the Apple Silicon preset used to "
+                     "set MetalFX twice, in MapRenderingSettingsToInGameSettings and SetResolutionScalingBasedOnPreset; "
+                     "the first run applies a preset after its defaults)");
+        } else {
+            CYP_LOGW(kTag, "Quick presets: patch refused (see above); presets keep setting the upscaler (MetalFX)");
         }
     }
 }
@@ -832,8 +1039,10 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
 //
 // Setting that byte to 2 was tried (0.1.148..0.1.151, marker file cyport_game_framegen, since removed): FSR 3
 // frame generation then switches on completely and hangs the GPU on its first frame, because its render sizes
-// (+0x2e0..+0x2ec) are written only by the FSR 3 upscaler pass (Upscale, 0x104395adc) and this macOS build offers
-// no FSR 3 upscaler. So this function only reads. See "Исправлено (для истории)" in docs/workarounds.md.
+// (+0x2e0..+0x2ec) are written only by the FSR 3 upscaler pass (Upscale, 0x104395adc), and that run used another
+// upscaler. The upscaler list does offer FSR 3 (correction 2026-12-01); since 0.1.238 a verified code patch
+// (fsr3_fg_ignore_mode_at_start, always on since 0.1.243) fixes the check instead of writing the byte. This function
+// only reads. See "Исправлено (для истории)" in docs/workarounds.md.
 void start_frame_generation_state_log(loader::LoadedImage* main_img) {
     static const uint32_t kAccessor[6] = {0xb002fda8u, 0xf940d508u, 0x529d7a49u, 0x72a021e9u, 0x38696900u, 0xd65f03c0u};
     constexpr uint64_t kAccessorOff = 0x03a73618ULL, kDevicePtrOff = 0x09a281a8ULL, kObjectOff = 0x10fea68ULL;
@@ -881,7 +1090,7 @@ void start_frame_generation_state_log(loader::LoadedImage* main_img) {
         uint32_t last = ~0u;
         uint32_t last_sizes[7] = {};
         int32_t last_hudless = 0;
-        uint32_t last_small = 0;
+        uint32_t last_small = ~0u;  // the first sample is logged even when everything is zero
         for (uint32_t tick = 0;; ++tick) {
             // Fast at first: the game applies its settings in the first seconds.
             std::this_thread::sleep_for(std::chrono::milliseconds(tick < 600 ? 50 : 2000));
@@ -928,7 +1137,13 @@ void start_frame_generation_state_log(loader::LoadedImage* main_img) {
             const auto dev = *reinterpret_cast<const uintptr_t*>(base + kDevicePtrOff);
             // fg[x] = the GPU layer's object + x: only 0xe0..0x16f are read, in one read.
             uint8_t fg[0x170] = {};
-            if (!dev || !peek(dev + kObjectOff + 0xe0, fg + 0xe0, 0x90)) continue;
+            if (!dev || !peek(dev + kObjectOff + 0xe0, fg + 0xe0, 0x90)) {
+                g_fsr3_fg_running.store(false, std::memory_order_relaxed);
+                continue;
+            }
+            // GPU layer enabled: the game's FSR 3 frame generation presents (fsr3_frame_gen_running, for the activity's
+            // display mode request).
+            g_fsr3_fg_running.store((fg[0x16b] & 1u) != 0, std::memory_order_relaxed);
             int32_t queued = 0, in_flight = 0;
             float min_duration = 0;
             uintptr_t callback = 0;
@@ -941,7 +1156,8 @@ void start_frame_generation_state_log(loader::LoadedImage* main_img) {
             const uint32_t state = gpu_state | mode_on_start << 8 | mgr_state << 16;
             if (state == last) continue;
             last = state;
-            CYP_LOGI(kTag, "Game frame generation state: mode at start %u (2 = FSR 3 is what the game requires) | FSR 3 "
+            CYP_LOGI(kTag, "Game frame generation state: mode at start %u (position in Off/FSR3/MetalFX; the renderer "
+                     "wants 2 for FSR 3, ignored with the launcher's FSR 3 FG test) | FSR 3 "
                      "manager %s: enabled=%u, off for now=%u, swapchain replaced=%u, set up=%u, type in use %u | GPU "
                      "layer: enabled=%u, game renders into the generator's textures=%u, switch pending=%u, present "
                      "thread started=%u, dispatch callback %s, frames queued %d, presents in flight %d, minimum time "
@@ -1600,9 +1816,14 @@ bool run_game(loader::LoadedImage* main_img, const std::string& exe_path, const 
 
 }  // namespace
 
+bool fsr3_frame_gen_running() {
+    return g_fsr3_fg_running.load(std::memory_order_relaxed);
+}
+
 int run_cp2077(const RunnerConfig& cfg) {
     const std::string log_dir = start_logging(cfg);
     const GamePaths paths = prepare_process(cfg);
+    prepare_fsr3_upscaler_option(cfg);
     const MarkerSettings markers = read_marker_settings(cfg.game_root, log_dir);
     apply_marker_switches(markers);
     configure_metal(cfg, markers);

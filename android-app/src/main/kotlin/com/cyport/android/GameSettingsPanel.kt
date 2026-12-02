@@ -52,6 +52,8 @@ class GameSettingsPanel(
     private val gfxSelectors = HashMap<String, (Int) -> Unit>()
 
     private lateinit var upscalerStatus: TextView
+    private lateinit var mtlfxStatus: TextView
+    private val mtlfxState = IntArray(6)
     private lateinit var sharpBox: LinearLayout
     private lateinit var sharpBar: SeekBar
     private lateinit var fgStatus: TextView
@@ -161,6 +163,28 @@ class GameSettingsPanel(
                 "По умолчанию 100 % (эталонное значение Qualcomm). Меньше — мягче края."),
             Cyber.DIM, 10.5f,
         ))
+    }
+
+    /** The game's own MetalFX upscaler: which implementation runs it (0.1.237). */
+    private fun buildMtlfxUpscaler(parent: LinearLayout) {
+        section(parent, tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)"))
+        mtlfxStatus = ui.body("", Cyber.MUTED, 11f)
+        parent.addView(mtlfxStatus)
+        val (seg, _) = ui.segmented(LiveSettings.MTLFX_LABELS, live.mtlfxUpscaler, Cyber.CYAN) { i ->
+            live.mtlfxUpscaler = i
+            CyPortJni.nativeSetMtlfxUpscaler(i)
+            live.save(activity)
+            refreshStatus()
+        }
+        parent.addView(seg, ui.full(seg, 8))
+        parent.addView(ui.body(tr("Works when MetalFX is the upscaler chosen in the game's graphics menu. OURS: the port's " +
+            "temporal upscaler with sharpening. SGSR 2: Snapdragon Game Super Resolution 2 (Qualcomm), built for " +
+            "phone GPUs, no sharpening. Switches at once; the picture settles over a few frames. Compare the " +
+            "\"MetalFX temporal upscale\" rows of the GPU profile in the log.",
+            "Работает, когда в графическом меню игры выбран апскейлер MetalFX. НАШ — временной апскейлер " +
+            "порта с резкостью. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm), сделан для GPU телефонов, " +
+            "без резкости. Переключается сразу; картинка устаканивается за несколько кадров. Сравнить цену — строки " +
+            "«MetalFX temporal upscale» в GPU-профиле лога."), Cyber.DIM, 10.5f))
     }
 
     private fun buildWidescreen(parent: LinearLayout) {
@@ -502,6 +526,21 @@ class GameSettingsPanel(
                 "Кадр игры $sw×$sh не меньше области вывода $dw×$dh: растягивать нечего")
         }
         upscalerStatus.setTextColor(if (live.upscaler != 0 && active == 1) Cyber.GREEN else Cyber.MUTED)
+        CyPortJni.nativeGetMtlfxState(mtlfxState)
+        val (mActive, mImpl, mw, mh, mow, moh) = mtlfxState
+        val implName = LiveSettings.MTLFX_LABELS[if (mImpl == LiveSettings.MTLFX_SGSR2) 1 else 0]
+        mtlfxStatus.text = when {
+            mActive == 0 -> tr("Not in use: the game does not upscale with MetalFX right now",
+                "Не используется: игра сейчас не масштабирует через MetalFX")
+            mImpl != live.mtlfxUpscaler -> tr("Now: $implName (SGSR 2 is not possible here, see the log), $mw×$mh → $mow×$moh",
+                "Сейчас: $implName (SGSR 2 здесь невозможен, см. лог), $mw×$mh → $mow×$moh")
+            else -> tr("Now: $implName, $mw×$mh → $mow×$moh", "Сейчас: $implName, $mw×$mh → $mow×$moh")
+        }
+        mtlfxStatus.setTextColor(when {
+            mActive == 0 -> Cyber.MUTED
+            mImpl != live.mtlfxUpscaler -> Cyber.YELLOW
+            else -> Cyber.GREEN
+        })
         if (frameGenLaunched) {
             val st = CyPortJni.nativeGetFrameGenStatus()
             fgStatus.text = st
@@ -550,6 +589,7 @@ class GameSettingsPanel(
         }
         content.addView(tabs, ui.full(tabs, 8))
         buildUpscaler(portPage)
+        buildMtlfxUpscaler(portPage)
         buildWidescreen(portPage)
         buildFpsLimit(portPage)
         buildLowLatency(portPage)

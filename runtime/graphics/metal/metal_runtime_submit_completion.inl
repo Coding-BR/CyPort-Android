@@ -38,11 +38,26 @@ struct EventWait {
     std::atomic<uint64_t>* value = nullptr;  // MTLSharedEvent signaled_value (the CPU side of the event)
     uint64_t target = 0;
 };
+// Present gate (0.1.242): the encodeWaitForEvent:value: waits of a presenting command buffer that nothing committed
+// before it satisfies (ev_order::on_commit), i.e. values the CPU (setSignaledValue:) or a later command buffer sets.
+// Metal's GPU stops at such a wait, so the drawable is shown only once the value is reached; here the GPU work runs in
+// queue order anyway and only the present is held (present_gate below). The game's FSR 3 frame generation paces its
+// presents this way: its pacing thread (0x103a96a3c) sets one event at once for the generated frame and another about
+// half a game frame later for the real one (kevent64 EVFILT_TIMER, absolute mach time); without the hold both reached
+// the display back to back (log 003213: values set 3-28 ms after the GPU had finished the waiting command buffer).
+struct PresentGate {
+    static constexpr uint32_t kMax = 4;
+    uint32_t n = 0;
+    void* event[kMax]{};                       // retained while the gate is held (present_gate::retain / release)
+    std::atomic<uint64_t>* value[kMax]{};      // the event's signaled_value
+    uint64_t target[kMax]{};
+};
 struct CbSyncInfo {
     std::vector<void*> completed_handlers;  // heap block copies: void (^)(id<MTLCommandBuffer>)
     std::vector<void*> scheduled_handlers;
     std::vector<EventSignal> signals;
-    std::vector<EventWait> waits;  // encodeWaitForEvent:value: (ev_order diagnostics)
+    std::vector<EventWait> waits;  // encodeWaitForEvent:value: (ev_order diagnostics, present gate)
+    PresentGate gate;              // filled at commit (ev_order::on_commit) for a presenting buffer, unretained
     std::vector<CypCAMetalDrawable*> presented;  // retained; their presented handlers fire on completion
     std::vector<objc::ObjcObject*> keep;         // retained until the command buffer completed (adopt_cb_transient)
 };
@@ -378,6 +393,79 @@ bool wait_shared_event(std::atomic<uint64_t>* value, uint64_t v, uint64_t timeou
                             [&] { return value->load(std::memory_order_acquire) >= v; });
 }
 
+// The hold of a gated present (PresentGate above), on the present thread (fg_pacer) after the GPU finished the
+// command buffer. The game's pacing holds a real frame at most half of its 100 ms interval cap; kMaxHoldNs only keeps
+// a value that never comes (frame generation switched off with a present in flight) from stopping the display.
+namespace present_gate {
+constexpr int64_t kMaxHoldNs = 200'000'000;
+std::atomic<uint64_t> g_held{0}, g_held_ns{0}, g_held_max_ns{0}, g_timeouts{0}, g_not_held{0};
+std::atomic<uint32_t> g_logs{0};
+
+void retain(const PresentGate& g) {
+    for (uint32_t i = 0; i < g.n; ++i) objc::retain_object(static_cast<objc::ObjcObject*>(g.event[i]));
+}
+void release(const PresentGate& g) {
+    for (uint32_t i = 0; i < g.n; ++i) objc::release_object(static_cast<objc::ObjcObject*>(g.event[i]));
+}
+bool reached(const PresentGate& g) {
+    for (uint32_t i = 0; i < g.n; ++i) {
+        if (g.value[i]->load(std::memory_order_acquire) < g.target[i]) return false;
+    }
+    return true;
+}
+
+// Blocks (no lock of the caller held) until every value of `g` is reached or kMaxHoldNs passed, then releases the
+// gate's events.
+void hold(const PresentGate& g) {
+    if (g.n == 0) return;
+    const int64_t t0 = mono_now_ns();
+    bool ok = reached(g);
+    if (!ok) {
+        std::unique_lock lock(g_ev_mtx);
+        ok = g_ev_cv.wait_for(lock, std::chrono::nanoseconds(kMaxHoldNs), [&g] { return reached(g); });
+    }
+    const uint64_t ns = static_cast<uint64_t>(mono_now_ns() - t0);
+    if (g_held.fetch_add(1, std::memory_order_relaxed) == 0) {
+        CYP_LOGI(kTag, "Present gate: a presenting command buffer waits for MTLSharedEvent value %llu that is set later "
+                 "(the game's own frame pacing); its present is held until then, as Metal's GPU would (held %.1f ms)",
+                 static_cast<unsigned long long>(g.target[0]), static_cast<double>(ns) / 1e6);
+    }
+    g_held_ns.fetch_add(ns, std::memory_order_relaxed);
+    uint64_t mx = g_held_max_ns.load(std::memory_order_relaxed);
+    while (ns > mx && !g_held_max_ns.compare_exchange_weak(mx, ns, std::memory_order_relaxed)) {}
+    if (!ok) {
+        g_timeouts.fetch_add(1, std::memory_order_relaxed);
+        if (g_logs.fetch_add(1, std::memory_order_relaxed) < 10) {
+            for (uint32_t i = 0; i < g.n; ++i) {
+                CYP_LOGW(kTag, "Present gate: event %p still at %llu after %.0f ms, the present waited for %llu; "
+                         "presented anyway", g.event[i],
+                         static_cast<unsigned long long>(g.value[i]->load(std::memory_order_acquire)),
+                         static_cast<double>(kMaxHoldNs) / 1e6, static_cast<unsigned long long>(g.target[i]));
+            }
+        }
+    }
+    release(g);
+}
+
+// For the "Present" log line: empty while nothing was gated.
+std::string take_stats() {
+    const uint64_t held = g_held.exchange(0, std::memory_order_relaxed);
+    const uint64_t not_held = g_not_held.exchange(0, std::memory_order_relaxed);
+    const uint64_t sum = g_held_ns.exchange(0, std::memory_order_relaxed);
+    const uint64_t mx = g_held_max_ns.exchange(0, std::memory_order_relaxed);
+    const uint64_t tmo = g_timeouts.exchange(0, std::memory_order_relaxed);
+    if (held == 0 && not_held == 0) return {};
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  " | held for the game's event waits %llu (avg %.1f max %.1f ms, %llu gave up after %.0f ms), "
+                  "not held (paced by the MetalFX frame generation pacer) %llu",
+                  static_cast<unsigned long long>(held), held ? static_cast<double>(sum) / 1e6 / static_cast<double>(held) : 0.0,
+                  static_cast<double>(mx) / 1e6, static_cast<unsigned long long>(tmo),
+                  static_cast<double>(kMaxHoldNs) / 1e6, static_cast<unsigned long long>(not_held));
+    return buf;
+}
+}  // namespace present_gate
+
 void invoke_cb_handlers(std::vector<void*>& handlers, CypMTLCommandBuffer* cb) {
     for (void* h : handlers) {
         auto* b = static_cast<GuestBlockLiteral*>(h);
@@ -604,7 +692,7 @@ void on_commit(CypMTLCommandBuffer* cb, uint64_t seq) CYP_REQUIRES(g_submit_mtx)
     std::lock_guard lock(g_cbsync_mtx);
     auto it = g_cbsync.find(cb);
     if (it == g_cbsync.end()) return;
-    const CbSyncInfo& info = it->second;
+    CbSyncInfo& info = it->second;
     // The game waits for and signals the same value inside one command buffer (log 001133: every wait of the first
     // event is signalled by the buffer that waits); recording keeps one buffer's encoders in order, so those count.
     auto own_signal = [&info](const void* ev) {
@@ -621,6 +709,17 @@ void on_commit(CypMTLCommandBuffer* cb, uint64_t seq) CYP_REQUIRES(g_submit_mtx)
         const uint64_t cpu = w.value ? w.value->load(std::memory_order_acquire) : 0;
         if (committed >= w.target || cpu >= w.target || own_signal(w.event) >= w.target) continue;
         g_waits_early.fetch_add(1, std::memory_order_relaxed);
+        // A present behind this wait is held until the value is reached (present gate; signals are counted into
+        // g_committed only below, so this buffer's own later signals never satisfy its waits here).
+        if (cb->pending_present && w.value) {
+            PresentGate& g = info.gate;
+            if (g.n < PresentGate::kMax) {
+                g.event[g.n] = const_cast<void*>(w.event);
+                g.value[g.n] = w.value;
+                g.target[g.n] = w.target;
+                ++g.n;
+            }
+        }
         if (g_early.size() < 4096) g_early.push_back({w.event, w.target, seq, mono_now_ns()});
         if (g_logs.fetch_add(1, std::memory_order_relaxed) < 30) {
             CYP_LOGW(kTag, "EVENT ORDER: command buffer #%llu committed waiting for event %p value %llu, but no "

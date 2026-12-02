@@ -116,6 +116,16 @@ object CyPortJni {
     @JvmStatic
     external fun nativeGetPresentState(out: IntArray)
 
+    // Implementation of the game's MetalFX temporal upscaler: LiveSettings.MTLFX_OURS / MTLFX_SGSR2. Before or while
+    // the game runs; the switch restarts the upscaler's history.
+    @JvmStatic
+    external fun nativeSetMtlfxUpscaler(impl: Int)
+
+    // out (6 ints): [0] 1 = the game used the MetalFX temporal upscaler in the last 2 s, [1] implementation that ran
+    // (0 ours, 1 SGSR 2), [2..5] its frame w, h -> output w, h.
+    @JvmStatic
+    external fun nativeGetMtlfxState(out: IntArray)
+
     // Adreno GPU Turbo (KGSL): LiveSettings.TURBO_OFF / TURBO_MAX_CLOCK / TURBO_KEEP_AWAKE; false = the kernel refused
     // (what is in effect then: the log's CYP_TURBO lines).
     @JvmStatic
@@ -175,6 +185,11 @@ object CyPortJni {
     // The display switched its refresh rate while the game runs (Hz): frame pacing follows it. Any time.
     @JvmStatic
     external fun nativeSetDisplayRate(hz: Float)
+
+    // Some frame generation runs right now (the game's MetalFX or FSR 3 one, or LSFG): the activity asks for the
+    // display's fastest mode meanwhile. Any time.
+    @JvmStatic
+    external fun nativeIsFrameGenRunning(): Boolean
 
     // One line for the panel: what frame generation is doing or why it is not running ("!" first = a failure).
     @JvmStatic

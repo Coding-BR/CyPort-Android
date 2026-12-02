@@ -667,8 +667,46 @@ bool check_surfel_gi_dispatch(const CypMTLComputeCommandEncoder* enc, uint32_t g
     return true;
 }
 
+// Group counts of a direct dispatch. Two cases above the device's maxComputeWorkGroupCount (65535 on Adreno):
+//  * Plausible work: the game's own large copies go above it in X (CopyBufferCompute 71455 x 1 x 1 with 32-thread
+//    groups, a 2.3 MB copy, log 231713). Strictly that is outside the Vulkan limit (VUID-vkCmdDispatch-groupCountX-
+//    00386), but both Adreno drivers take 32-bit group counts (Turnip's CP_EXEC_CS) and ran such copies in every build
+//    before 0.1.238; dropping one loses the copy. They go to the driver as before and are logged (first 10).
+//  * Impossible work: more than 2^22 groups in one dimension or 2^26 in all (a 8K x 8K image in 8x8 groups is 2^20).
+//    Those come from a pass whose sizes were never set: FSR 3 frame generation without its upscaler dispatched
+//    67108864 x 67108864 groups in 0.1.151 and hung the GPU. They are dropped and logged with the function, so the run
+//    continues and the log names the pass (docs/workarounds.md, item 43).
+bool dispatch_groups_plausible(CypMTLComputeCommandEncoder* enc, uint64_t gx, uint64_t gy, uint64_t gz,
+                               const MTLSize& tg) {
+    const ComputeLimits& lim = compute_limits();
+    if (gx <= lim.max_groups[0] && gy <= lim.max_groups[1] && gz <= lim.max_groups[2]) return true;
+    constexpr uint64_t kMaxDim = 1ULL << 22, kMaxTotal = 1ULL << 26;
+    const bool impossible = gx > kMaxDim || gy > kMaxDim || gz > kMaxDim || gx * gy > kMaxTotal ||
+                            gx * gy * gz > kMaxTotal;
+    static std::atomic<uint32_t> s_dropped{0}, s_over_limit{0};
+    const uint32_t n = (impossible ? s_dropped : s_over_limit).fetch_add(1, std::memory_order_relaxed) + 1;
+    if (impossible ? (n <= 20 || n % 1000 == 0) : n <= 10) {
+        char thread_name[32] = "?";
+        pthread_getname_np(pthread_self(), thread_name, sizeof(thread_name));
+        const CypMTLFunction* fn = enc->active_pso ? enc->active_pso->fn : nullptr;
+        ::cyport::log_msg(impossible ? ::cyport::LogLevel::Error : ::cyport::LogLevel::Info, kTag,
+                          "%s (#%u in the run): groups %llux%llux%llu, maxComputeWorkGroupCount %ux%ux%u | tg "
+                          "%llux%llux%llu, fn %s (%s), frame %llu, thread %s",
+                          impossible ? "Dispatch dropped, impossible group counts"
+                                     : "Dispatch above maxComputeWorkGroupCount passed to the driver",
+                          n, static_cast<unsigned long long>(gx), static_cast<unsigned long long>(gy),
+                          static_cast<unsigned long long>(gz), lim.max_groups[0], lim.max_groups[1], lim.max_groups[2],
+                          static_cast<unsigned long long>(tg.width), static_cast<unsigned long long>(tg.height),
+                          static_cast<unsigned long long>(tg.depth), fn ? fn->meta.name.c_str() : "?",
+                          fn ? trace_fn_tag(fn).c_str() : "?",
+                          static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)), thread_name);
+    }
+    return !impossible;
+}
+
 // dispatchThreadgroups:threadsPerThreadgroup:
 void cenc_dispatch(CypMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, MTLSize tg) {
+    if (!dispatch_groups_plausible(enc, groups.width, groups.height, groups.depth, tg)) return;
     uint32_t gx = static_cast<uint32_t>(std::max<uint64_t>(1, groups.width));
     uint32_t gy = static_cast<uint32_t>(std::max<uint64_t>(1, groups.height));
     uint32_t gz = static_cast<uint32_t>(std::max<uint64_t>(1, groups.depth));
@@ -713,6 +751,13 @@ void cenc_dispatch(CypMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
 // dispatchThreads:threadsPerThreadgroup: (non-uniform grid; the shader clips threads >= grid).
 void cenc_dispatch_threads(CypMTLComputeCommandEncoder* enc, objc::SEL, MTLSize threads, MTLSize tg) {
     if (threads.width == 0 || threads.height == 0 || threads.depth == 0) return;
+    {
+        const auto groups_of = [](uint64_t n, uint64_t t) { return (n + std::max<uint64_t>(1, t) - 1) / std::max<uint64_t>(1, t); };
+        if (!dispatch_groups_plausible(enc, groups_of(threads.width, tg.width), groups_of(threads.height, tg.height),
+                                           groups_of(threads.depth, tg.depth), tg)) {
+            return;
+        }
+    }
     const uint32_t grid[3] = {static_cast<uint32_t>(threads.width), static_cast<uint32_t>(threads.height),
                               static_cast<uint32_t>(threads.depth)};
     PushConstantsData pc{};

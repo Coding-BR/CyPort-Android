@@ -31,6 +31,12 @@ struct MetalPerfStats {
 
 void get_perf_stats(MetalPerfStats& out);
 
+// Frame generation of the Metal layer is running (any thread): the game's MetalFX Frame Interpolation encoded a frame in
+// the last 250 ms, or LSFG is asked for and able to run. The activity asks for the display's fastest mode meanwhile
+// (generated frames are presented in addition to the real ones, and a 60 Hz panel caps them). The game's FSR 3 frame
+// generation runs outside this layer: game::fsr3_frame_gen_running().
+bool frame_generation_running();
+
 // Android surface lifecycle (JNI). surface_lost(): the SurfaceView went away (app in the background); called from
 // surfaceDestroyed, it releases the swapchain before it returns (GPU idle first). Until surface_available() hands over
 // the new window (acquired by the caller, ownership passes to the Metal layer; it is swapped in on the render thread),
@@ -205,6 +211,19 @@ struct PresentUpscaleState {
     uint32_t src_w = 0, src_h = 0, dst_w = 0, dst_h = 0;  // game frame -> rectangle in the swapchain (0 = no composite)
 };
 void get_present_upscale_state(PresentUpscaleState& out);
+
+// The game's MetalFX temporal upscaler (its "MetalFX" resolution scaling) has two implementations (0.1.237):
+// 0 = ours (TAAU + RCAS, shaders/mtlfx_upscale.comp + mtlfx_rcas.comp), 1 = Snapdragon Game Super Resolution 2
+// (shaders/sgsr2_*.comp). Launcher / in-game panel, any thread, before or while the game runs; the next encode switches
+// and starts the new implementation's history afresh.
+void set_mtlfx_upscaler(uint32_t impl);
+struct MtlfxUpscaleState {
+    uint32_t chosen = 0;     // set_mtlfx_upscaler
+    bool active = false;     // a temporal encode within the last 2 s (the game uses the MetalFX upscaler)
+    uint32_t impl = 0;       // implementation of the last temporal encode (SGSR 2 falls back to ours without vectors)
+    uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;  // its frame -> output size
+};
+void get_mtlfx_upscale_state(MtlfxUpscaleState& out);
 
 // The app went to the background (Android onPause): pipelines compiled since the last save are written to the
 // VkPipelineCache file on a worker thread, because the process may be killed while it is not visible.

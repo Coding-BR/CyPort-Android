@@ -41,9 +41,14 @@ long first starts while shaders compile, and heat.
 - Mach-O loader and Darwin / Objective-C runtime for the game binary (no `dyld`, no Darwin kernel).
 - Metal → Vulkan translation, with an AIR → SPIR-V shader translator and a persistent pipeline cache.
 - Output upscaling with **AMD FSR 1** or **Snapdragon GSR 1**, a render-resolution setting and a widescreen mode.
+- The game's own upscalers: **AMD FSR 3** is added to the game's Resolution Scaling menu (the default on the first
+  run, quality "Quality"), and the game's **MetalFX** upscaler runs either on the port's own implementation or on
+  **Snapdragon GSR 2**.
 - Frame generation:
+  - the game's own **AMD FSR 3** frame generation (with Resolution Scaling = AMD FSR 3);
   - the game's own **MetalFX Frame Interpolation** option, reimplemented on Vulkan;
-  - **LSFG** (Lossless Scaling frame generation), using the shaders from *your own* `Lossless.dll`.
+  - **LSFG** (Lossless Scaling frame generation), using the shaders from *your own* `Lossless.dll`;
+  - while any of them runs, the app asks the display for its fastest refresh rate.
 - Custom Vulkan drivers: install Mesa Turnip or Qualcomm driver packages (adrenotools `.zip`) from the launcher.
 - Optional ray tracing through Vulkan ray query, on drivers that expose it (experimental).
 - In-game overlay: HUD (FPS, temperatures, CPU / GPU / RAM load), per-group graphics presets, upscaler, frame

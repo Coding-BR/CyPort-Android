@@ -1443,7 +1443,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }
     }));
     // Same-queue waits are satisfied by submission order (every command buffer starts with a full
-    // memory barrier); a value only the CPU will set later cannot be waited for on the GPU here.
+    // memory barrier); a value only the CPU will set later cannot be waited for on the GPU here. Since 0.1.242 the
+    // present of such a command buffer is held until the value is reached (PresentGate, ev_order::on_commit).
     objc::register_method(g_cls_cmd_buf, "encodeWaitForEvent:value:", reinterpret_cast<objc::IMP>(+[](CypMTLCommandBuffer* cb, objc::SEL, ExtraMetalTypes::SharedEvent* ev, uint64_t val) {
         if (ev && ev->isa != ExtraMetalTypes::cls_shared_event()) {
             ev_order::g_plain_waits.fetch_add(1, std::memory_order_relaxed);  // MTLEvent (newEvent): ignored
@@ -1454,7 +1455,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             static std::atomic<uint32_t> s_log{0};
             if (s_log.fetch_add(1, std::memory_order_relaxed) < 5) {
                 CYP_LOGI(kTag, "encodeWaitForEvent: event %p value %llu not signalled yet at encode time (current %llu); "
-                         "relying on queue order", static_cast<void*>(ev), static_cast<unsigned long long>(val),
+                         "relying on queue order (a present behind it waits for the value)", static_cast<void*>(ev),
+                         static_cast<unsigned long long>(val),
                          static_cast<unsigned long long>(ev->signaled_value.load(std::memory_order_relaxed)));
             }
         }

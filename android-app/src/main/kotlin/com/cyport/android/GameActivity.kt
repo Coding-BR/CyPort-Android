@@ -149,8 +149,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var fgWindowFrames = 0L
     private var fgRate = 0.0
     private lateinit var loadText: TextView
-    private lateinit var coreText: TextView  // every CPU core: load and clock
-    private val coreMonitor = CpuCoreMonitor()
     private var cpuTempZones: List<File>? = null  // thermal_zone*/temp of CPU / GPU sensors, found on first use
     private var gpuTempZones: List<File>? = null
     // CPU / GPU / battery temperatures, coloured by how hot each is; shown after the FPS (full HUD modes).
@@ -170,6 +168,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     // Refresh rate last handed to the runtime. Android switches the display's rate on its own while the game runs
     // (log 204159 started at 120 Hz, SurfaceFlinger showed the game at 60 Hz): the HUD loop re-reads it.
     private var sentDisplayHz = 0f
+    // Display mode asked for while frame generation runs (0 = none asked: the system's own choice), and when frame
+    // generation was last seen running (elapsedRealtime ms, 0 = not yet).
+    private var requestedModeId = 0
+    private var frameGenSeenMs = 0L
     // Runtime GPU timestamps (the HUD GPU-load fallback needs them).
     private var perfDiag = true
     private var abFlags = 0  // CyPortJni.AB_*: A/B switches of the runtime audit (launcher debug mode)
@@ -334,7 +336,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val gpuBusyNs = perfStats[3]
         val gpuQueueNs = perfStats[6]
         val dtMs = now - lastLoadWallMs
-        coreMonitor.sample(now)
         if (lastLoadWallMs != 0L && dtMs > 0) {
             // Apps cannot read /proc/stat since Android 8: CPU is this process's load over all cores.
             val cpuPct = ((cpuMs - lastCpuMs) * 100L / (dtMs * cores)).coerceIn(0L, 100L)
@@ -357,9 +358,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 cpuPct, coresBusy, gpuStr, ramPct, usedB / gb, memInfo.totalMem / gb, readProcessRss() / gb,
             )
         }
-        // Every core of the phone (all apps, not only the game): load in % and clock in GHz.
-        val coreLine = coreMonitor.line()
-        coreText.text = if (coreLine != null) tr("Cores %/GHz: $coreLine", "Ядра %/ГГц: $coreLine") else tr("Cores: the system does not allow reading them", "Ядра: система не даёт читать")
         lastLoadWallMs = now
         lastCpuMs = cpuMs
         lastGpuBusyNs = gpuBusyNs
@@ -419,6 +417,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
             showShaderStubs(perfStats[5])
             updateStartupNote(frames)
+            updatePreferredDisplayMode()
             checkDisplayRate()
             // The saved presets of the game's graphics groups go in once the game can take them (its config system
             // exists and it draws); the runtime keeps them if the game applies its own settings later.
@@ -442,6 +441,50 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (kotlin.math.abs(hz - sentDisplayHz) < 0.5f) return
         sentDisplayHz = hz
         CyPortJni.nativeSetDisplayRate(hz)
+    }
+
+    /**
+     * While frame generation runs (the game's MetalFX or FSR 3 one, or LSFG), the window asks for the display's fastest
+     * mode at the current resolution (120 / 144 / 165 Hz ... whatever the panel has): generated frames are shown in
+     * addition to the real ones, and at 60 Hz the panel caps them (log 235340: FSR 3 FG at 60 Hz = 30 real frames).
+     * It is a request: the system's own limits win over it (the player's refresh-rate setting, battery saver, heat), and
+     * the rate the display really runs at reaches frame pacing through checkDisplayRate. Without frame generation for
+     * 5 s (loading screens and menus pause it) the request is withdrawn and the system chooses again.
+     */
+    private fun updatePreferredDisplayMode() {
+        val nowMs = SystemClock.elapsedRealtime()
+        if (CyPortJni.nativeIsFrameGenRunning()) frameGenSeenMs = nowMs
+        val want = frameGenSeenMs != 0L && nowMs - frameGenSeenMs < 5000L
+        val d = display ?: return
+        val cur = d.mode
+        val sameSize = d.supportedModes.filter {
+            it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight
+        }
+        val fastest = sameSize.maxByOrNull { it.refreshRate }
+        val modeId = if (want && fastest != null) fastest.modeId else 0
+        if (modeId == requestedModeId) return
+        requestedModeId = modeId
+        val lp = window.attributes
+        lp.preferredDisplayModeId = modeId
+        window.attributes = lp
+        val rates = sameSize.map { String.format(Locale.US, "%.0f", it.refreshRate) }.distinct().joinToString(" / ")
+        CyPortJni.nativeLogLine(
+            if (modeId != 0) {
+                String.format(
+                    Locale.US,
+                    "Display mode: frame generation runs, asking for the fastest mode %d (%.0f Hz, %dx%d; modes at " +
+                        "this size: %s Hz; now %.0f Hz) - the system may keep a lower rate (refresh-rate setting, " +
+                        "battery saver, heat)",
+                    modeId, fastest!!.refreshRate, cur.physicalWidth, cur.physicalHeight, rates, d.refreshRate,
+                )
+            } else {
+                String.format(
+                    Locale.US,
+                    "Display mode: no frame generation for 5 s, the request is withdrawn (the system chooses; now %.0f Hz)",
+                    d.refreshRate,
+                )
+            },
+        )
     }
 
     /** Last runtime log lines into the HUD rows; the newest line is always in the bottom row. */
@@ -518,8 +561,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         overlay.addView(stubText)
         loadText = makeRow(0xFF9CFF57.toInt(), 11f).apply { text = tr("Game CPU: — | GPU: — | RAM: —", "CPU игры: — | GPU: — | ОЗУ: —") }
         overlay.addView(loadText)
-        coreText = makeRow(0xFFB8E0FF.toInt(), 10f).apply { text = tr("Cores %/GHz: —", "Ядра %/ГГц: —") }
-        overlay.addView(coreText)
         repeat(LOG_ROWS) {
             val row = makeRow(0xFFB8C4D0.toInt(), 10f)
             logRows.add(row)
@@ -694,13 +735,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    /** HUD rows by mode: off / the FPS line / + temperatures, load and cores / + the last log lines. */
+    /**
+     * HUD rows by mode: off / the FPS line / + temperatures and the CPU / GPU / RAM load / + the last log lines. (The
+     * per-core load and clock row of FULL was removed in 0.1.246 at the player's request.)
+     */
     private fun applyHudMode() {
         val mode = hudMode
         hudBox.visibility = if (mode == LiveSettings.HUD_OFF) android.view.View.GONE else android.view.View.VISIBLE
         val full = if (mode >= LiveSettings.HUD_FULL) android.view.View.VISIBLE else android.view.View.GONE
         loadText.visibility = full
-        coreText.visibility = full
         val log = if (mode == LiveSettings.HUD_FULL_LOG) android.view.View.VISIBLE else android.view.View.GONE
         for (row in logRows) row.visibility = log
     }
@@ -807,6 +850,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         CyPortJni.nativeSetFpsLimit(if (psoWarmupOnly) 0 else live.fpsLimit)
         CyPortJni.nativeSetLowLatency(!psoWarmupOnly && live.lowLatency)
         CyPortJni.nativeSetGameFg(live.gameFgEngine)
+        CyPortJni.nativeSetMtlfxUpscaler(live.mtlfxUpscaler)
         CyPortJni.nativeSetAdpf(if (psoWarmupOnly) LiveSettings.ADPF_OFF else live.adpf)
         // Before the game reads hw.memsize: how much memory it is told the machine has (its pools scale with it).
         CyPortJni.nativeSetReportedMemoryMb(intent.getIntExtra(EXTRA_GAME_RAM_MB, 0))

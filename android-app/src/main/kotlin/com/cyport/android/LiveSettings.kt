@@ -19,12 +19,20 @@ class LiveSettings {
     var sharpFsr = 90
     var sharpSgsr = 100
     /**
+     * Implementation of the game's own MetalFX upscaler (its "MetalFX" resolution scaling; 0.1.237): MTLFX_OURS (the
+     * port's TAAU + RCAS) or MTLFX_SGSR2 (Snapdragon Game Super Resolution 2).
+     */
+    var mtlfxUpscaler = MTLFX_OURS
+    /**
      * Adreno GPU Turbo: TURBO_OFF, TURBO_MAX_CLOCK (KGSL power constraint, 0.1.236), TURBO_KEEP_AWAKE (KGSL PWRCTRL, the
      * on / off switch of 0.1.98-0.1.235). Values = gfx::vk::kGpuTurbo* of runtime/graphics/vulkan/gpu_turbo.hpp.
      */
     var gpuTurbo = TURBO_OFF
-    /** ADPF performance hint session: ADPF_OFF, ADPF_ON, ADPF_EFFICIENT (on + prefer power efficiency). */
-    var adpf = ADPF_OFF
+    /**
+     * ADPF performance hint session: ADPF_OFF, ADPF_ON, ADPF_EFFICIENT (on + prefer power efficiency). On by default
+     * since 0.1.246 (the player's wish); a saved value is kept.
+     */
+    var adpf = ADPF_ON
     /**
      * Low latency without frame generation. Off by default: when the GPU is the limit it costs fps (logs 204159 /
      * 204758: about 6 fps); up to 0.1.197 the runtime had it on unless the marker cyport_no_low_latency existed.
@@ -34,8 +42,8 @@ class LiveSettings {
     var padEnabled = true
     var padAutoHideSec = 5
     var padOpacity = 80
-    /** HUD rows over the game: HUD_OFF .. HUD_FULL_LOG. */
-    var hudMode = HUD_FULL_LOG
+    /** HUD rows over the game: HUD_OFF .. HUD_FULL_LOG. The FPS line by default since 0.1.246 (was FULL + LOG). */
+    var hudMode = HUD_FPS
     /**
      * Frame generation (LSFG, needs the player's Lossless.dll): 0 = off, 2 = x2, 3 = x3; LSFG's flow scale in percent;
      * the mode (true = LSFG's performance chain, false = its quality chain). (0.1.209-0.1.234 an engine choice offered
@@ -105,6 +113,7 @@ class LiveSettings {
         p.setProperty(K_UPSCALER, upscaler.toString())
         p.setProperty(K_SHARP_FSR, sharpFsr.toString())
         p.setProperty(K_SHARP_SGSR, sharpSgsr.toString())
+        p.setProperty(K_MTLFX_UPSCALER, mtlfxUpscaler.toString())
         p.setProperty(K_GPU_TURBO, gpuTurbo.toString())
         p.setProperty(K_ADPF, adpf.toString())
         p.setProperty(K_LOW_LATENCY, lowLatency.toString())
@@ -150,6 +159,9 @@ class LiveSettings {
         const val ADPF_ON = 1
         const val ADPF_EFFICIENT = 2
         val ADPF_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), tr("ON", "ВКЛ"), tr("ECO", "ЭКОНОМ"))
+        const val MTLFX_OURS = 0
+        const val MTLFX_SGSR2 = 1
+        val MTLFX_LABELS get() = listOf(tr("OURS", "НАШ"), "SGSR 2")
         const val TURBO_OFF = 0
         const val TURBO_MAX_CLOCK = 1
         const val TURBO_KEEP_AWAKE = 2
@@ -177,6 +189,7 @@ class LiveSettings {
         private const val K_UPSCALER = "upscaler"
         private const val K_SHARP_FSR = "sharp_fsr"
         private const val K_SHARP_SGSR = "sharp_sgsr"
+        private const val K_MTLFX_UPSCALER = "mtlfx_upscaler"
         private const val K_GPU_TURBO = "gpu_turbo"
         private const val K_ADPF = "adpf"
         private const val K_LOW_LATENCY = "low_latency"
@@ -272,6 +285,7 @@ class LiveSettings {
             s.upscaler = int(K_UPSCALER, old.getInt(LogStorage.KEY_UPSCALER, 0)).let { if (it in 1..2) it else 0 }
             s.sharpFsr = int(K_SHARP_FSR, 90).coerceIn(0, 100)
             s.sharpSgsr = int(K_SHARP_SGSR, 100).coerceIn(0, 100)
+            s.mtlfxUpscaler = int(K_MTLFX_UPSCALER, MTLFX_OURS).let { if (it == MTLFX_SGSR2) it else MTLFX_OURS }
             // Up to 0.1.235 the value was "true" / "false" (on = what is KEEP AWAKE now).
             s.gpuTurbo = when (val v = p.getProperty(K_GPU_TURBO)?.trim()) {
                 null -> if (old.getBoolean(LogStorage.KEY_GPU_TURBO, false)) TURBO_KEEP_AWAKE else TURBO_OFF
@@ -279,13 +293,19 @@ class LiveSettings {
                 "false" -> TURBO_OFF
                 else -> v.toIntOrNull()?.takeIf { it in TURBO_OFF..TURBO_KEEP_AWAKE } ?: TURBO_OFF
             }
-            s.adpf = int(K_ADPF, ADPF_OFF).coerceIn(ADPF_OFF, ADPF_EFFICIENT)
+            s.adpf = int(K_ADPF, ADPF_ON).coerceIn(ADPF_OFF, ADPF_EFFICIENT)
             s.lowLatency = bool(K_LOW_LATENCY, false)
             s.padEnabled = bool(K_PAD_ENABLED, true)
             s.padAutoHideSec = int(K_PAD_AUTOHIDE, 5).let { if (it in AUTO_HIDE_SECONDS) it else 5 }
             s.padOpacity = int(K_PAD_OPACITY, 80).coerceIn(20, 100)
-            s.hudMode = int(K_HUD_MODE, if (old.getBoolean(LogStorage.KEY_HUD_LOG, true)) HUD_FULL_LOG else HUD_FULL)
-                .coerceIn(HUD_OFF, HUD_FULL_LOG)
+            // Without a saved mode: the old HUD log switch of builds up to 0.1.97 if the launcher still has it,
+            // otherwise the FPS line.
+            val hudFallback = when {
+                !old.contains(LogStorage.KEY_HUD_LOG) -> HUD_FPS
+                old.getBoolean(LogStorage.KEY_HUD_LOG, true) -> HUD_FULL_LOG
+                else -> HUD_FULL
+            }
+            s.hudMode = int(K_HUD_MODE, hudFallback).coerceIn(HUD_OFF, HUD_FULL_LOG)
             s.frameGen = int(K_FRAME_GEN, 0).let { if (it in FRAME_GEN_VALUES) it else 0 }
             s.fgFlow = int(K_FG_FLOW, 50).let { if (it in FG_FLOW_VALUES) it else 50 }
             s.fgPerformance = bool(K_FG_PERF, true)
