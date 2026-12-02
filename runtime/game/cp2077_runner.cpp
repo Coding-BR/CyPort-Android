@@ -2,6 +2,7 @@
 #include "bink_trace.hpp"
 #include "cp2077_cvars.hpp"
 #include "cp2077_markers.hpp"
+#include "cp2077_memory_budget.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -17,6 +18,7 @@
 #include <fcntl.h>
 #include <iterator>
 #include <link.h>
+#include <memory>
 #include <mutex>
 #include <poll.h>
 #include <string>
@@ -703,8 +705,6 @@ std::atomic<bool> g_fsr3_upscaler_listed{false};
 // The served options.json has the FSR 3 quality list Auto / NativeAA / Quality / Balanced / Performance / Dynamic
 // (the first-run default "Quality" is position 2 of it).
 std::atomic<bool> g_fsr3_quality_list_known{false};
-// The game's FSR 3 frame generation presents (its GPU layer is enabled), from start_frame_generation_state_log.
-std::atomic<bool> g_fsr3_fg_running{false};
 constexpr char kMacOptionsSuffix[] = "/r6/config/settings/platform/mac/options.json";
 
 // The quoted strings of the JSON array whose '[' is at `open` (the names in it have no escapes); *close = its ']'.
@@ -1017,6 +1017,55 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
     }
 }
 
+// The launcher's "Memory for the game" as a floor on the game's texture mip skip (cp2077_memory_budget.hpp). The game
+// keeps one global, GlobalTextureSettings at 0x109d1cda0: +0x10 the number of top mips every texture it creates leaves
+// out, +0x11 "console variants" (adds the texture's own console mip offset). Both texture creation paths read it
+// (0x104589ac8 and 0x10458a198: skip = +0x10 [+ console offset], 0 for texture group 0xc) and clamp it themselves
+// (0x10458a8d8: at most mips - 1; block-compressed formats step back until both dimensions stay multiples of 4), so a
+// larger skip only drops more top mips. Its only writer is SelectTextureQualityLevel (0x1047d4660; called at start-up
+// and when Texture Quality changes in the menu, level = the menu's position + 2): Console 0x100, ConsoleSafe 0x101,
+// Low 2, Medium 1, High `strh wzr`, SafeMode 5, Auto by its memory figure (< 2 GiB 5, < 4 GiB 2, < 6 GiB 1, else 0).
+// Each constant below the floor becomes the floor: `mov w9, #F` (High: `adrp x9` -> `mov w9, #F` and its `strh wzr`
+// -> `b 0x1047d4750`, the store the other levels share; x9 is not read after it, x8 stays the global). The shared
+// store (`adrp x10 ; strh w9, [x10, #0xdb0]`), the `b` after High's store, the level compare and the Auto result's
+// store are compared as well. Applies only to textures created afterwards: before the first load at start-up.
+bool apply_texture_mip_floor(loader::LoadedImage* main_img, int floor) {
+    if (floor <= 0) return true;
+    const auto base = static_cast<uintptr_t>(main_img->base);
+    const auto word = [base](uint64_t off) { return *reinterpret_cast<const uint32_t*>(base + off); };
+    if (word(0x047d46bcULL) != 0x71000a7fu || word(0x047d46e4ULL) != 0x1400001du ||
+        word(0x047d4750ULL) != 0x9002aa4au || word(0x047d4754ULL) != 0x791b6149u ||
+        word(0x047d4794ULL) != 0x39004109u) {
+        CYP_LOGW(kTag, "Texture mip floor: SelectTextureQualityLevel at 0x1047d46bc..0x1047d4794 is not the expected "
+                 "code; not patched (the game's Texture Quality alone decides)");
+        return false;
+    }
+    const auto mov_w9 = [](uint32_t imm) { return 0x52800009u | (imm << 5); };
+    const uint32_t f = static_cast<uint32_t>(std::min(floor, 4));
+    std::vector<VerifiedInsnPatch> group = {
+        {"tex_mip_floor_high", 0x047d46dcULL, 0x9002aa49u, mov_w9(f)},
+        {"tex_mip_floor_high_store", 0x047d46e0ULL, 0x791b613fu, 0x1400001cu},  // b 0x1047d4750
+        {"tex_mip_floor_console", 0x047d472cULL, 0x52802009u, mov_w9(0x100 + f)},
+        {"tex_mip_floor_auto_6gib", 0x047d4784ULL, 0x1a9f27e9u, mov_w9(f)},     // was cset w9, lo (0 or 1)
+    };
+    if (f >= 2) {
+        group.push_back({"tex_mip_floor_medium", 0x047d4734ULL, 0x52800029u, mov_w9(f)});
+        group.push_back({"tex_mip_floor_console_safe", 0x047d474cULL, 0x52802029u, mov_w9(0x100 + f)});
+    }
+    if (f >= 3) {
+        group.push_back({"tex_mip_floor_low", 0x047d46fcULL, 0x52800049u, mov_w9(f)});
+        group.push_back({"tex_mip_floor_auto_4gib", 0x047d4778ULL, 0x52800049u, mov_w9(f)});
+    }
+    if (!apply_patch_group(base, group.data(), group.size(), "texture_mip_floor")) {
+        CYP_LOGW(kTag, "Texture mip floor: patch refused (see above); the game's Texture Quality alone decides");
+        return false;
+    }
+    CYP_LOGI(kTag, "Texture mip floor: every texture the game creates skips at least %u top mip(s) (%zu words in "
+             "SelectTextureQualityLevel; menu Texture Quality High / Medium / Low = %u / %u / %u)", f, group.size(), f,
+             std::max(1u, f), std::max(2u, f));
+    return true;
+}
+
 // The game's own frame generation (FSR 3) as its GPU layer sees it, logged whenever it changes. Read-only.
 // The state is an object inside the layer's device data: a pointer at vm 0x109a281a8, object at +0x10fea68. Its
 // layout comes from the disassembly of SetFrameGenerationConfig (0x103a96c4c: +0x16b enabled, +0xe4 switch
@@ -1043,6 +1092,138 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
 // upscaler. The upscaler list does offer FSR 3 (correction 2026-12-01); since 0.1.238 a verified code patch
 // (fsr3_fg_ignore_mode_at_start, always on since 0.1.243) fixes the check instead of writing the byte. This function
 // only reads. See "Исправлено (для истории)" in docs/workarounds.md.
+// FSR 3 frame generation over the MetalFX upscaler (ours or SGSR 2), 0.1.247. The generator's prepare pass
+// (PrepareFrameGeneration 0x1043977a4) takes four sizes from the FSR 3 manager (manager + 0x190000 + 0x2e0..0x2ec:
+// ldr w23/w26 [x24, #0x2e8/#0x2ec], ldr d1 [x24, #0x2e0]) and the output size Reset stored at +0x2b8; jitter, camera and
+// textures come from the frame. Only FSR 3's own upscaler pass (Upscale 0x104395adc) writes the four sizes: +0x2e0/+0x2e4
+// = the frame's render size (its largest one when the dynamic-resolution flag +0x2a8 is set), +0x2e8/+0x2ec = the size
+// rendered this frame (ldur d0 [frame, #0x2c]; str d0 [x24, #0x2e8]). With the MetalFX upscaler they stayed 0, the
+// generator worked on an empty frame and every generated frame was a copy (logs 232849, 233835). The MetalFX encode is
+// told the same two sizes (the scaler's input texture and its content size), so its hook stores them for the generator
+// whenever FSR 3 frame generation is on and FSR 3's upscaler is not the one in use. Logs 080326 / 080738 (FSR 3
+// upscaler): +0x2e0 = +0x2e8 = the render size without the flag; 235340 with it: 1280x720 / 640x360.
+namespace fsr3_fg_sizes {
+
+uintptr_t g_base = 0;
+int g_probe[2] = {-1, -1};  // its own pipe: the hook runs on the game's render thread, the state log on its own
+std::mutex g_mtx;
+uint32_t g_last_written[4] = {};  // under g_mtx
+uint64_t g_writes = 0;             // under g_mtx
+
+// Reads game heap memory that may have been freed: through the pipe, a stale pointer fails instead of faulting.
+bool peek(uintptr_t addr, void* out, size_t len) {
+    const ssize_t w = ::write(g_probe[1], reinterpret_cast<const void*>(addr), len);
+    if (w <= 0) return false;
+    const ssize_t r = ::read(g_probe[0], out, static_cast<size_t>(w));
+    return w == static_cast<ssize_t>(len) && r == w;
+}
+
+void on_mtlfx_temporal(uint32_t tex_w, uint32_t tex_h, uint32_t content_w, uint32_t content_h, uint32_t out_w,
+                       uint32_t out_h) {
+    std::lock_guard lk(g_mtx);
+    const auto renderer = *reinterpret_cast<const uintptr_t*>(g_base + 0x09d239a8ULL);
+    uintptr_t mgr = 0;
+    if (!renderer || !peek(renderer + 0x7678, &mgr, sizeof(mgr)) || !mgr) return;
+    uint8_t f[0x50] = {};  // manager + 0x190000 + 0x2a0 .. 0x2ef
+    const uintptr_t flags = mgr + 0x190000 + 0x2a0;
+    if (!peek(flags, f, sizeof(f))) return;
+    const bool fg_enabled = (f[0x2c1 - 0x2a0] & 1u) != 0;
+    const uint8_t upscaler_in_use = f[0x2b3 - 0x2a0];  // 3 = FSR 3's own upscaler: its Upscale writes the sizes
+    if (!fg_enabled || upscaler_in_use == 3 || content_w == 0 || content_h == 0) return;
+    const bool dynamic_res = f[0x2a8 - 0x2a0] != 0;
+    const uint32_t want[4] = {dynamic_res ? tex_w : content_w, dynamic_res ? tex_h : content_h, content_w, content_h};
+    uint32_t now[4];
+    std::memcpy(now, f + (0x2e0 - 0x2a0), sizeof(now));
+    if (std::memcmp(now, want, sizeof(want)) == 0) return;
+    std::memcpy(reinterpret_cast<void*>(flags + (0x2e0 - 0x2a0)), want, sizeof(want));
+    ++g_writes;
+    if (std::memcmp(g_last_written, want, sizeof(want)) != 0 || g_writes <= 3 || (g_writes & (g_writes - 1)) == 0) {
+        std::memcpy(g_last_written, want, sizeof(want));
+        CYP_LOGI(kTag, "FSR 3 frame generation over the MetalFX upscaler: generator sizes +0x2e0/+0x2e4 %ux%u, "
+                 "+0x2e8/+0x2ec %ux%u written (were %ux%u / %ux%u; MetalFX %ux%u of %ux%u -> %ux%u, dynamic resolution "
+                 "flag %u, upscaler in use %u; write #%llu)", want[0], want[1], want[2], want[3], now[0], now[1], now[2],
+                 now[3], content_w, content_h, tex_w, tex_h, out_w, out_h, dynamic_res ? 1u : 0u,
+                 static_cast<unsigned>(upscaler_in_use), static_cast<unsigned long long>(g_writes));
+    }
+}
+
+// The code that defines the four fields, word by word: Upscale's stores and PrepareFrameGeneration's loads.
+bool install(uintptr_t base) {
+    struct Word {
+        uint64_t off;
+        uint32_t word;
+    };
+    static const Word kWords[] = {
+        {0x04395b40ULL, 0x91464278u},  // Upscale: add x24, x19, #0x190, lsl #12
+        {0x04395b84ULL, 0xb902e308u},  //   str w8, [x24, #0x2e0]
+        {0x04395b8cULL, 0xb902e708u},  //   str w8, [x24, #0x2e4]
+        {0x04395b90ULL, 0xfc42c120u},  //   ldur d0, [x9, #0x2c]
+        {0x04395b94ULL, 0xfd017700u},  //   str d0, [x24, #0x2e8]
+        {0x04397800ULL, 0x91464018u},  // PrepareFrameGeneration: add x24, x0, #0x190, lsl #12
+        {0x04397830ULL, 0xb942eb17u},  //   ldr w23, [x24, #0x2e8]
+        {0x04397834ULL, 0xb942ef1au},  //   ldr w26, [x24, #0x2ec]
+        {0x04397858ULL, 0xfd417301u},  //   ldr d1, [x24, #0x2e0]
+    };
+    for (const Word& w : kWords) {
+        uint32_t v = 0;
+        std::memcpy(&v, reinterpret_cast<const void*>(base + w.off), 4);
+        if (v != w.word) {
+            CYP_LOGW(kTag, "FSR 3 frame generation over MetalFX: the code at 0x%llx is 0x%08x, expected 0x%08x; the "
+                     "generator sizes are not filled (its frames stay copies with the MetalFX upscaler)",
+                     static_cast<unsigned long long>(0x100000000ULL + w.off), v, w.word);
+            return false;
+        }
+    }
+    if (pipe2(g_probe, O_NONBLOCK | O_CLOEXEC) != 0) {
+        CYP_LOGW(kTag, "FSR 3 frame generation over MetalFX: pipe2 failed (errno %d), sizes not filled", errno);
+        return false;
+    }
+    g_base = base;
+    gfx::metal::set_mtlfx_temporal_hook(&on_mtlfx_temporal);
+    CYP_LOGI(kTag, "FSR 3 frame generation over the MetalFX upscaler (ours / SGSR 2): the generator's sizes are filled "
+             "at every MetalFX encode while FSR 3 frame generation is on and FSR 3's upscaler is not in use");
+    return true;
+}
+
+}  // namespace fsr3_fg_sizes
+
+// The frame rate limit counts game frames (gfx::metal pace_next_drawable). The game's FSR 3 frame generation shows two
+// drawables per game frame (the generated and the real one, each through its own nextDrawable); the Metal layer cannot
+// see that by itself, so it asks here: the GPU layer's "enabled" byte (object + 0x16b, the "GPU layer: enabled" of the
+// 2 s state log), read on demand through its own pipe. 0.1.249: before, a 30 fps limit held FSR 3
+// frame generation at 30 shown frames (15 of the game).
+namespace fsr3_fg_presenting {
+
+uintptr_t g_dev_ptr_addr = 0;  // the device pointer's address in the image's __DATA
+uint64_t g_object_off = 0;
+int g_probe[2] = {-1, -1};
+std::mutex g_mtx;
+
+bool query() {
+    std::lock_guard lk(g_mtx);
+    const auto dev = *reinterpret_cast<const uintptr_t*>(g_dev_ptr_addr);
+    if (!dev) return false;
+    const uintptr_t addr = dev + g_object_off + 0x16b;
+    uint8_t b = 0;
+    if (::write(g_probe[1], reinterpret_cast<const void*>(addr), 1) != 1) return false;  // EFAULT: freed meanwhile
+    return ::read(g_probe[0], &b, 1) == 1 && (b & 1u) != 0;
+}
+
+void install(uintptr_t dev_ptr_addr, uint64_t object_off) {
+    if (pipe2(g_probe, O_NONBLOCK | O_CLOEXEC) != 0) {
+        CYP_LOGW(kTag, "Frame rate limit: pipe2 failed (errno %d); with the game's FSR 3 frame generation the limit "
+                 "counts shown frames, not game frames", errno);
+        return;
+    }
+    g_dev_ptr_addr = dev_ptr_addr;
+    g_object_off = object_off;
+    gfx::metal::set_external_frame_gen_query(&query);
+    CYP_LOGI(kTag, "Frame rate limit: counts game frames with the game's FSR 3 frame generation too (two drawables "
+             "per game frame while its GPU layer is on)");
+}
+
+}  // namespace fsr3_fg_presenting
+
 void start_frame_generation_state_log(loader::LoadedImage* main_img) {
     static const uint32_t kAccessor[6] = {0xb002fda8u, 0xf940d508u, 0x529d7a49u, 0x72a021e9u, 0x38696900u, 0xd65f03c0u};
     constexpr uint64_t kAccessorOff = 0x03a73618ULL, kDevicePtrOff = 0x09a281a8ULL, kObjectOff = 0x10fea68ULL;
@@ -1053,6 +1234,7 @@ void start_frame_generation_state_log(loader::LoadedImage* main_img) {
                  "is not logged");
         return;
     }
+    fsr3_fg_presenting::install(base + kDevicePtrOff, kObjectOff);  // the accessor above reads the same pointer
     // mov w8, #0x7d74 ; ldrb w0, [x0, x8] ; ret | adrp x23, 0x109d23000 ; add x23, x23, #0x9a8 |
     // ldr x20, [x0, #0x7678] | add x8, x0, #0x190000 ; ldrb w9, [x8, #0x2c1]
     struct Expect {
@@ -1071,6 +1253,8 @@ void start_frame_generation_state_log(loader::LoadedImage* main_img) {
     if (!upper_known) {
         CYP_LOGW(kTag, "Game frame generation state: the renderer's code is not the expected one, only the GPU layer's "
                  "state is logged");
+    } else {
+        fsr3_fg_sizes::install(base);  // the renderer -> FSR 3 manager path above is verified
     }
     // The two root pointers live in the image's __DATA (mapped for the whole run); everything behind them is game heap
     // that the game frees and re-creates (settings changes, shutdown). Those reads go through a pipe (write(2)
@@ -1137,13 +1321,7 @@ void start_frame_generation_state_log(loader::LoadedImage* main_img) {
             const auto dev = *reinterpret_cast<const uintptr_t*>(base + kDevicePtrOff);
             // fg[x] = the GPU layer's object + x: only 0xe0..0x16f are read, in one read.
             uint8_t fg[0x170] = {};
-            if (!dev || !peek(dev + kObjectOff + 0xe0, fg + 0xe0, 0x90)) {
-                g_fsr3_fg_running.store(false, std::memory_order_relaxed);
-                continue;
-            }
-            // GPU layer enabled: the game's FSR 3 frame generation presents (fsr3_frame_gen_running, for the activity's
-            // display mode request).
-            g_fsr3_fg_running.store((fg[0x16b] & 1u) != 0, std::memory_order_relaxed);
+            if (!dev || !peek(dev + kObjectOff + 0xe0, fg + 0xe0, 0x90)) continue;
             int32_t queued = 0, in_flight = 0;
             float min_duration = 0;
             uintptr_t callback = 0;
@@ -1769,12 +1947,17 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
         return nullptr;
     }
     apply_cp2077_patches(main_img, vk_ctx.supports_ray_query());
+    // The launcher's "Memory for the game" as budgets (cp2077_memory_budget.hpp): the texture floor is a code patch,
+    // before the entry point; the rest is a config variable, applied once the game registers it.
+    const membudget::Budget mem_budget = membudget::compute();
+    const bool mip_floor_ok = apply_texture_mip_floor(main_img, mem_budget.texture_mip_floor);
     // docs/runtime-audit.md O2: Wwise renders stereo instead of 36-channel ambisonics (verified one-word patch of its
     // spatial gate; A/B bit "old spatial audio" leaves the binary as it is). Before the entry point.
     audio::apply_output_mode(*main_img);
     objc::register_macho_objc_metadata(*main_img);
     // In-game graphics presets: the game's config variables are found in this image (build checked there).
     cvars::attach(static_cast<uintptr_t>(main_img->base), main_img->span_size, m.cvar_commands.c_str());
+    membudget::apply(mem_budget, mip_floor_ok);
     start_frame_generation_state_log(main_img);
     return main_img;
 }
@@ -1816,10 +1999,6 @@ bool run_game(loader::LoadedImage* main_img, const std::string& exe_path, const 
 
 }  // namespace
 
-bool fsr3_frame_gen_running() {
-    return g_fsr3_fg_running.load(std::memory_order_relaxed);
-}
-
 int run_cp2077(const RunnerConfig& cfg) {
     const std::string log_dir = start_logging(cfg);
     const GamePaths paths = prepare_process(cfg);
@@ -1830,17 +2009,33 @@ int run_cp2077(const RunnerConfig& cfg) {
     const gfx::vk::VkDriverConfig vk_driver = configure_driver(cfg, markers);
     configure_frame_generation(cfg);
 
-    gfx::vk::VkContext vk_ctx;
+    // The game's world: the Vulkan context the Metal runtime draws with, the loaded images, their stubs and the
+    // symbol tables. Until the game's main() runs it is torn down with this function (start-up failures, the PSO
+    // warm-up). Once main() ran it is kept for the rest of the process, like a Darwin process keeps its executable and
+    // frameworks until it ends: code of the game still runs after main() returns (thread-local destructors of the
+    // game when this thread exits, threads of the game parked in its code) and must find it mapped (friend's log
+    // 2026-12-02: SIGSEGV at a game-code PC from the TLV destructors once the image had been unmapped).
+    struct GameWorld {
+        gfx::vk::VkContext vk_ctx;
+        TrampolinePool trampolines;
+        loader::SymbolResolver resolver;
+        loader::DyldRuntime dyld{resolver};
+    };
+    auto world = std::make_unique<GameWorld>();
+    gfx::vk::VkContext& vk_ctx = world->vk_ctx;
     if (!init_vulkan(cfg, markers, vk_driver, vk_ctx)) return 1;
 
-    TrampolinePool trampolines;
-    loader::SymbolResolver resolver;
-    loader::DyldRuntime dyld(resolver);
+    TrampolinePool& trampolines = world->trampolines;
+    loader::SymbolResolver& resolver = world->resolver;
+    loader::DyldRuntime& dyld = world->dyld;
     g_dyld_for_crash = &dyld;
-    // `dyld` ends with this function; a late crash report must not read it.
+    // When the world ends with this function, a late crash report must not read it.
     struct ClearDyld {
-        ~ClearDyld() { g_dyld_for_crash = nullptr; }
-    } clear_dyld;
+        const std::unique_ptr<GameWorld>& world;
+        ~ClearDyld() {
+            if (world) g_dyld_for_crash = nullptr;
+        }
+    } clear_dyld{world};
     // Stubs bound into an image become executable before its initializers run (TrampolinePool::seal).
     dyld.set_before_initializers_hook([&trampolines] { trampolines.seal(); });
     register_host_symbols(resolver, dyld, paths.exe_path, vk_ctx);
@@ -1856,8 +2051,11 @@ int run_cp2077(const RunnerConfig& cfg) {
     int ret = -1;
     if (!run_game(main_img, paths.exe_path, markers, dyld, trampolines, ret)) return 1;
 
-    CYP_LOGI(kTag, "Game main() returned %d (trampoline stubs: %zu)", ret, trampolines.stub_count());
-    gfx::metal::shutdown_flush();  // pipeline cache + log, while the Vulkan context still exists
+    CYP_LOGI(kTag, "Game main() returned %d (trampoline stubs: %zu); the game's images, stubs and the Vulkan context "
+             "stay until the process ends", ret, trampolines.stub_count());
+    // Deliberately never freed: see GameWorld above. The launcher ends the process right after this returns.
+    (void)world.release();
+    gfx::metal::shutdown_flush();  // pipeline cache + log
     gfx::vk::restore_gpu_power();
     std::fflush(stdout);
     std::fflush(stderr);

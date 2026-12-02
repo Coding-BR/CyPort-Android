@@ -34,7 +34,8 @@ import java.util.Locale
  * Launcher. Five tabs:
  *   GAME     — start, picture (render size, upscaler, sharpness), shader cache;
  *   GRAPHICS — Vulkan driver, GPU Turbo, frame generation (LSFG), a note on the in-game graphics presets;
- *   SYSTEM   — file access, game folder, log folder, in-game HUD / on-screen controller, about;
+ *   SYSTEM   — file access, game folder (its logs/ subfolder holds the logs) and the game file check, in-game HUD /
+ *              on-screen controller, about;
  *   DEBUG    — everything that exists for diagnosing a run (time-limited run, debug logs, Turnip / ir3 flags), behind
  *              one switch: off = the game starts as if none of it was set;
  *   LOGS     — the last log.
@@ -127,8 +128,15 @@ class MainActivity : Activity() {
     private lateinit var permStatusText: TextView
     private lateinit var permButton: Button
     private lateinit var pathEdit: EditText
-    private lateinit var logDirEdit: EditText
     private lateinit var gameStatusText: TextView
+    private lateinit var startButton: Button
+    // Above the start button: why the game cannot start (red), tap = details.
+    private lateinit var startBlockBox: LinearLayout
+    // The game file check (GameFiles): the last result, the folder it was for, a counter that drops stale results.
+    private var filesCheck: GameFiles.Result? = null
+    private var filesCheckRoot: String? = null
+    private var filesCheckGen = 0
+    private var filesCheckRunning = false
     private lateinit var logMetaText: TextView
     private lateinit var logPreviewText: TextView
     // Setters of the controls that mirror LiveSettings (the game may have changed the values meanwhile).
@@ -184,6 +192,8 @@ class MainActivity : Activity() {
         // The in-game panel may have changed these while the launcher was in the background.
         live = LiveSettings.load(this)
         liveSync.forEach { it() }
+        // Files may have been copied or removed meanwhile: check the game folder again (the old result shows until then).
+        checkGameFiles(force = true)
         refreshStatus()
         refreshDrivers()
         refreshLsfg()
@@ -234,7 +244,7 @@ class MainActivity : Activity() {
         if (!::pathEdit.isInitialized || !::tuDebugExtra.isInitialized) return
         prefs().edit()
             .putString(LogStorage.KEY_GAME_ROOT, pathEdit.text.toString().trim())
-            .putString(LogStorage.KEY_LOG_DIR, logDirEdit.text.toString().trim())
+            .remove(LogStorage.KEY_LOG_DIR)
             .putInt(LogStorage.KEY_ALARM_SEC, alarmSec)
             .putBoolean(LogStorage.KEY_DEBUG_MODE, debugMode)
             .putBoolean(LogStorage.KEY_DEBUG_LOG, debugLog)
@@ -427,7 +437,15 @@ class MainActivity : Activity() {
             setPadding(0, dp(8), 0, dp(4))
         }
         hero.addView(playStatusBox)
-        hero.addView(ui.primary(tr("Start", "Запустить")) { launchGame() }, ui.full(View(this), 12))
+        startBlockBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = CutCornerDrawable(0x33FF003C, Cyber.RED, dp(1).toFloat(), dp(10).toFloat())
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            visibility = View.GONE
+        }
+        hero.addView(startBlockBox, ui.full(View(this), 10))
+        startButton = ui.primary(tr("Start", "Запустить")) { launchGame() }
+        hero.addView(startButton, ui.full(View(this), 12))
         col.addView(hero, ui.panelLp())
 
         val pic = ui.panel(Cyber.CYAN)
@@ -1133,7 +1151,12 @@ class MainActivity : Activity() {
         game.addView(pathEdit)
         game.addView(ui.row(
             ui.ghost(tr("Choose folder", "Выбрать папку")) { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_TREE) },
-            ui.ghost(tr("Check", "Проверить"), Cyber.YELLOW) { savePrefs(); refreshStatus() },
+            ui.ghost(tr("Check", "Проверить"), Cyber.YELLOW) {
+                // Every game file, with the list of what is missing.
+                savePrefs()
+                refreshStatus()
+                checkGameFiles(force = true) { showFilesReport(it) }
+            },
         ))
         gameStatusText = TextView(this).apply {
             textSize = 11f
@@ -1141,19 +1164,8 @@ class MainActivity : Activity() {
             setPadding(0, dp(10), 0, 0)
         }
         game.addView(gameStatusText)
-        game.addView(ui.divider())
-        game.addView(ui.label(tr("Log folder", "Папка для логов"), top = 0))
-        logDirEdit = ui.input(p.getString(LogStorage.KEY_LOG_DIR, LogStorage.defaultRootLogDir().absolutePath) ?: "")
-        game.addView(logDirEdit)
-        game.addView(ui.row(
-            ui.ghost("/sdcard/cyport") {
-                logDirEdit.setText(LogStorage.defaultRootLogDir().absolutePath); savePrefs(); refreshStatus()
-            },
-            ui.ghost(tr("Next to the game", "Рядом с игрой")) {
-                logDirEdit.setText(LogStorage.projectSiblingLogDir(pathEdit.text.toString().trim()).absolutePath)
-                savePrefs(); refreshStatus()
-            },
-        ))
+        game.addView(ui.body(tr("Logs are written to the game folder, subfolder logs.",
+            "Логи пишутся в папку игры, подпапка logs."), Cyber.MUTED, 11f))
         col.addView(game, ui.panelLp())
 
         val ingame = ui.panel(Cyber.CYAN)
@@ -1210,16 +1222,20 @@ class MainActivity : Activity() {
         }
         ram.addView(ramSeg)
         ram.addView(ui.body(
-            tr("How much RAM the game \"sees\" on the device. Below 10 GB the game turns on its low-memory mode " +
-                "(less vegetation, fewer people and cars, more modest streaming); the exact figure also sizes the " +
-                "Metal heaps and the GPU memory estimate. Try 8 or 6 GB if the system closes the game for lack of " +
-                "memory (ColorOS does it at about 5 GB). 4 GB is experimental: its effect has not been measured. " +
-                "Applies when the game starts.",
-                "Сколько оперативной памяти игра «видит» у устройства. Меньше 10 ГБ — игра включает свой режим " +
-                "нехватки памяти (реже растительность, толпа и машины, скромнее стриминг); от точной цифры зависят " +
-                "ещё кучи Metal и оценка памяти GPU. Пробуйте 8 или 6 ГБ, если система закрывает игру из-за памяти " +
-                "(ColorOS делает это примерно на 5 ГБ). 4 ГБ — пробный: действие не измерено. Применяется при " +
-                "запуске игры."),
+            tr("How much memory the game may use. Below 10 GB the game turns on its low-memory mode (shorter " +
+                "resource cache, less vegetation, fewer people and cars). On top of that the texture detail is " +
+                "capped: 8 GB at most Medium, 6 GB at most Low, 4 GB one step below Low (each step needs about 4 " +
+                "times less memory for large textures; the in-game menu keeps showing your choice), and the ray " +
+                "tracing BLAS cache gets 700 / 525 / 350 MiB. Render targets, geometry and the game's CPU memory " +
+                "do not depend on it. AUTO: the phone's own RAM (below 10 GB the limits of the nearest value " +
+                "apply). Applies when the game starts.",
+                "Сколько памяти может занимать игра. Меньше 10 ГБ — игра включает свой режим нехватки памяти " +
+                "(короче кэш ресурсов, реже растительность, толпа и машины). Сверх этого ограничивается " +
+                "детализация текстур: 8 ГБ — не выше «Среднего», 6 ГБ — не выше «Низкого», 4 ГБ — ещё на ступень " +
+                "ниже «Низкого» (каждая ступень — примерно в 4 раза меньше памяти на крупные текстуры; меню игры " +
+                "по-прежнему показывает ваш выбор), а кэш BLAS трассировки лучей получает 700 / 525 / 350 МиБ. " +
+                "Рендер-таргеты, геометрия и память игры на CPU от настройки не зависят. АВТО — память телефона " +
+                "(меньше 10 ГБ — ограничения ближайшего значения). Применяется при запуске игры."),
             Cyber.DIM, 11f,
         ))
         col.addView(ram, ui.panelLp())
@@ -1556,29 +1572,57 @@ class MainActivity : Activity() {
         permStatusText.setTextColor(if (hasAllFiles) Cyber.GREEN else Cyber.RED)
         permButton.visibility = if (hasAllFiles) View.GONE else View.VISIBLE
 
-        val root = File(pathEdit.text.toString().trim())
-        val exe = File(root, "Cyberpunk2077.app/Contents/MacOS/Cyberpunk2077")
-        val shaderCache = File(root, "engine/shadermetal_final.cache")
-        val exeOk = exe.exists() && exe.canRead()
+        val rootPath = pathEdit.text.toString().trim()
+        val root = File(rootPath)
+        val exe = File(root, GameFiles.EXE)
+        val exeOk = exe.isFile && exe.canRead()
+        // The file check of this folder: started here when there is none yet (onResume and Check redo it).
+        val files = filesCheck?.takeIf { filesCheckRoot == rootPath }
+        if (hasAllFiles && exeOk && files == null && !filesCheckRunning) checkGameFiles()
         val exeStatus = when {
             !root.exists() -> tr("Folder not found: ${root.absolutePath}", "Папка не найдена: ${root.absolutePath}")
             !exe.exists() -> tr("Binary not found: ${exe.absolutePath}", "Бинарник не найден: ${exe.absolutePath}")
             !exe.canRead() -> tr("No read permission: ${exe.absolutePath}", "Нет прав чтения: ${exe.absolutePath}")
             else -> tr("Binary OK: ${exe.length() / (1024 * 1024)} MiB", "Бинарник OK: ${exe.length() / (1024 * 1024)} MiB")
         }
-        val cacheStatus = if (shaderCache.exists()) tr("Shader cache OK: ${shaderCache.length() / (1024 * 1024)} MiB",
-            "Шейдерный кэш OK: ${shaderCache.length() / (1024 * 1024)} MiB")
-        else tr("Shader cache: not found", "Шейдерный кэш: не найден")
-        gameStatusText.text = tr("$exeStatus\n$cacheStatus\nLog folder: ${logsDir().absolutePath}",
-            "$exeStatus\n$cacheStatus\nПапка логов: ${logsDir().absolutePath}")
-        gameStatusText.setTextColor(if (exeOk) Cyber.GREEN else Cyber.YELLOW)
+        val filesStatus = when {
+            !exeOk -> null
+            files == null -> tr("Game files: checking…", "Файлы игры: проверка…")
+            files.ok -> tr("Game files: OK (${files.checkedFiles})", "Файлы игры: OK (${files.checkedFiles})")
+            else -> tr("Game files: ${filesSummary(files)} — CHECK shows the list",
+                "Файлы игры: ${filesSummary(files)} — «Проверить» покажет список")
+        }
+        gameStatusText.text = listOfNotNull(exeStatus, filesStatus,
+            tr("Log folder: ${logsDir().absolutePath}", "Папка логов: ${logsDir().absolutePath}")).joinToString("\n")
+        gameStatusText.setTextColor(if (!exeOk || (files != null && !files.ok)) Cyber.YELLOW else Cyber.GREEN)
 
-        // The start panel: what is wrong first (red), then what the next launch will use.
+        // Above the start button: why the game cannot start; the button stays tappable and says the same.
+        val blocker = startBlocker(rootPath, files)
+        startBlockBox.removeAllViews()
+        startBlockBox.visibility = if (blocker != null) View.VISIBLE else View.GONE
+        startButton.alpha = if (blocker != null) 0.4f else 1f
+        if (blocker != null) {
+            startBlockBox.addView(ui.body(tr("CANNOT START: ", "ЗАПУСК НЕВОЗМОЖЕН: ") + blocker.title, Cyber.RED, 12.5f).apply {
+                typeface = Cyber.MONO_BOLD
+                setPadding(0, 0, 0, 0)
+            })
+            startBlockBox.addView(ui.body(blocker.detail, Cyber.TEXT, 11.5f))
+            startBlockBox.addView(ui.body(blocker.hint, Cyber.YELLOW, 11f).apply { typeface = Cyber.MONO })
+            startBlockBox.setOnClickListener { blocker.action() }
+        }
+
+        // The start panel: what the next launch will use.
         val driver = DriverStore.find(this, driverId)
         playStatusBox.removeAllViews()
-        if (!hasAllFiles) playStatusBox.addView(ui.stat(tr("File access", "Доступ к файлам"), tr("NO — SYSTEM tab", "НЕТ — вкладка «Система»"), Cyber.RED))
-        if (!exeOk) playStatusBox.addView(ui.stat(tr("Game", "Игра"), tr("NOT FOUND — SYSTEM tab", "НЕ НАЙДЕНА — вкладка «Система»"), Cyber.RED))
-        else if (!shaderCache.exists()) playStatusBox.addView(ui.stat(tr("Game shader cache", "Шейдерный кэш игры"), tr("NO", "НЕТ"), Cyber.YELLOW))
+        if (blocker == null && exeOk) {
+            val filesStat = when {
+                files == null -> ui.stat(tr("Game files", "Файлы игры"), tr("checking…", "проверка…"), Cyber.MUTED)
+                !files.ep1Installed -> ui.stat(tr("Game files", "Файлы игры"), tr("OK · no Phantom Liberty", "OK · без Phantom Liberty"), Cyber.YELLOW)
+                else -> ui.stat(tr("Game files", "Файлы игры"), "OK", Cyber.GREEN)
+            }
+            if (files != null) filesStat.setOnClickListener { showFilesReport(files) }
+            playStatusBox.addView(filesStat)
+        }
         playStatusBox.addView(ui.stat(tr("Render", "Рендер"), resolutionLabel(), Cyber.TEXT))
         playStatusBox.addView(ui.stat(tr("Upscaler", "Апскейлер"), upscalerLabel(), if (upscalerActive()) Cyber.CYAN else Cyber.MUTED))
         playStatusBox.addView(ui.stat(tr("Driver", "Драйвер"), driver?.name ?: tr("System", "Системный"), if (driver != null) Cyber.CYAN else Cyber.TEXT))
@@ -1601,12 +1645,121 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------------------------------------------------------------- game file check
+
+    /** Why a start is impossible: [title] after "CANNOT START:", [detail], [hint] = what a tap does. */
+    private class Blocker(val title: String, val detail: String, val hint: String, val action: () -> Unit)
+
+    /** The first reason a normal start cannot work, or null. [files] = the file check of [rootPath], if done. */
+    private fun startBlocker(rootPath: String, files: GameFiles.Result?): Blocker? {
+        val root = File(rootPath)
+        val exe = File(root, GameFiles.EXE)
+        val toSystem = tr("Tap: SYSTEM tab", "Нажмите — вкладка «Система»")
+        return when {
+            !Environment.isExternalStorageManager() -> Blocker(tr("no file access", "нет доступа к файлам"),
+                tr("All-files access is needed to read the game and write logs.",
+                    "Доступ ко всем файлам нужен, чтобы читать игру и писать логи."),
+                toSystem) { selectTab(TAB_SYSTEM) }
+            !root.isDirectory -> Blocker(tr("game folder not found", "папка игры не найдена"),
+                tr("$rootPath does not exist. Choose the folder that holds Cyberpunk2077.app.",
+                    "$rootPath не существует. Выберите папку, в которой лежит Cyberpunk2077.app."),
+                toSystem) { selectTab(TAB_SYSTEM) }
+            !exe.isFile -> Blocker(tr("no game in this folder", "в этой папке нет игры"),
+                tr("$rootPath has no ${GameFiles.EXE}. Choose the folder that holds Cyberpunk2077.app.",
+                    "В $rootPath нет ${GameFiles.EXE}. Выберите папку, в которой лежит Cyberpunk2077.app."),
+                toSystem) { selectTab(TAB_SYSTEM) }
+            !exe.canRead() -> Blocker(tr("the game cannot be read", "игру нельзя прочитать"),
+                tr("No read permission: ${exe.absolutePath}", "Нет прав чтения: ${exe.absolutePath}"),
+                toSystem) { selectTab(TAB_SYSTEM) }
+            files != null && !files.ok -> Blocker(
+                if (GameFiles.anotherVersion(files)) tr("another game version", "другая версия игры")
+                else tr("game files missing or damaged", "не хватает файлов игры или они повреждены"),
+                filesSummary(files) + tr(". The game would stop right after the start.",
+                    ". Игра остановится сразу после запуска."),
+                tr("Tap: the list of files", "Нажмите — список файлов")) { showFilesReport(files) }
+            else -> null
+        }
+    }
+
+    private fun filesSummary(r: GameFiles.Result): String = listOfNotNull(
+        r.missingCount.takeIf { it > 0 }?.let { tr("$it missing", "не хватает: $it") },
+        r.wrongSizeCount.takeIf { it > 0 }?.let { tr("$it with a wrong size", "неверный размер: $it") },
+    ).joinToString(", ")
+
+    /**
+     * Checks the game folder off the UI thread (about 90 stat calls) and refreshes the status; [then] gets the result
+     * on the UI thread. Without [force], a result for the same folder is reused. A newer check drops an older one.
+     */
+    private fun checkGameFiles(force: Boolean = false, then: ((GameFiles.Result) -> Unit)? = null) {
+        if (!::pathEdit.isInitialized) return
+        val rootPath = pathEdit.text.toString().trim()
+        val cached = filesCheck
+        if (!force && cached != null && filesCheckRoot == rootPath) { then?.invoke(cached); return }
+        val gen = ++filesCheckGen
+        filesCheckRunning = true
+        Thread {
+            val r = GameFiles.check(applicationContext, File(rootPath))
+            runOnUiThread {
+                if (isFinishing || isDestroyed || gen != filesCheckGen) return@runOnUiThread
+                filesCheckRunning = false
+                filesCheck = r
+                filesCheckRoot = rootPath
+                refreshStatus()
+                then?.invoke(r)
+            }
+        }.start()
+    }
+
+    /** The check's details: what is missing, what has a wrong size, what to do; the list can be copied. */
+    private fun showFilesReport(r: GameFiles.Result) {
+        if (isFinishing) return
+        val text = GameFiles.report(r)
+        val body = TextView(this).apply {
+            this.text = text
+            textSize = 11.5f  // the dialog theme's text colour (the other launcher dialogs use it too)
+            typeface = Cyber.MONO
+            setTextIsSelectable(true)
+            setPadding(dp(20), dp(10), dp(20), dp(10))
+        }
+        val title = when {
+            r.ok -> tr("Game files: OK", "Файлы игры: OK")
+            else -> tr("The game cannot start: ${filesSummary(r)}", "Игра не запустится: ${filesSummary(r)}")
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(ScrollView(this).apply { addView(body) })
+            .setPositiveButton("OK", null)
+            .setNeutralButton(tr("Copy", "Скопировать")) { _, _ ->
+                val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("CyPort-Android game files", text))
+                Toast.makeText(this, tr("Copied", "Скопировано"), Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
     // ---------------------------------------------------------------- launch
 
     private fun launchGame(psoWarmupOnly: Boolean = false) {
         savePrefs()
         val gameRoot = pathEdit.text.toString().trim()
-        val exe = File(gameRoot, "Cyberpunk2077.app/Contents/MacOS/Cyberpunk2077")
+        val exe = File(gameRoot, GameFiles.EXE)
+        if (!psoWarmupOnly) {
+            // A game with missing or cut-short files stops itself within a second; say what is wrong instead.
+            val files = filesCheck?.takeIf { filesCheckRoot == gameRoot }
+            val blocker = startBlocker(gameRoot, files)
+            if (blocker != null) {
+                if (files == null || files.ok) {
+                    Toast.makeText(this, tr("Cannot start: ", "Запуск невозможен: ") + blocker.title, Toast.LENGTH_LONG).show()
+                }
+                blocker.action()
+                return
+            }
+            if (files == null) {
+                // Not checked yet (a fraction of a second): check, then start or show the list.
+                checkGameFiles { launchGame() }
+                return
+            }
+        }
         if (!Environment.isExternalStorageManager()) {
             Toast.makeText(this, tr("Grant all-files access first (SYSTEM tab)", "Сначала выдайте доступ ко всем файлам (вкладка «Система»)"), Toast.LENGTH_LONG).show()
             selectTab(TAB_SYSTEM)

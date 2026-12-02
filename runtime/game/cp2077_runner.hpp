@@ -89,8 +89,4 @@ struct RunnerConfig {
 // Installs crash signal handlers that dump registers & Mach-O backtrace to the log file.
 int run_cp2077(const RunnerConfig& cfg);
 
-// The game's FSR 3 frame generation is presenting right now (its GPU layer is enabled; sampled every 2 s by the frame
-// generation state log, false before the game's device exists). Any thread.
-bool fsr3_frame_gen_running();
-
 }  // namespace cyport::game

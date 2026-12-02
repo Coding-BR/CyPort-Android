@@ -90,8 +90,15 @@ long first starts while shaders compile, and heat.
 4. Tap **Start** on the **GAME** tab. The first start compiles a large number of shaders. Later starts reuse the
    cache.
 
-Logs go to `/sdcard/cyport` by default. The **LOGS** tab shows the latest one and can share it. Please attach the log
-when you report a problem.
+Before a start, the launcher checks the game folder against the files of a complete 2.5.0 install: names and sizes,
+not contents. It also checks again each time you return to the launcher. If a file is missing or has the wrong size
+(a copy cut short, or another game version), a red box above **Start** says so, and the game does not start. Tap the
+box to see the list of files, grouped by folder. **Check** on the **SYSTEM** tab runs the same check. Phantom Liberty
+and the voice-over languages are optional: only those that are installed are checked, and the game needs at least
+one voice-over language. `tools/game_manifest.py` writes the list from a complete game folder.
+
+Logs go to the `logs` subfolder of the game folder, for example `/sdcard/cyport-android/game/logs`. The **LOGS** tab
+shows the latest one and can share it. Please attach the log when you report a problem.
 
 ## Building
 

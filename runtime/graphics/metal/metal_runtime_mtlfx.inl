@@ -98,6 +98,8 @@ std::atomic<uint32_t> g_impl{kImplOurs};
 std::atomic<int64_t> g_last_temporal_ns{0};
 std::atomic<uint32_t> g_last_impl{kImplOurs};
 std::atomic<uint64_t> g_last_sizes{0};  // content w << 48 | h << 32 | output w << 16 | h
+// set_mtlfx_temporal_hook: told the sizes of every temporal encode (the runner: FSR 3 frame generation sizes).
+std::atomic<MtlfxTemporalHook> g_temporal_hook{nullptr};
 
 std::mutex g_mtx;
 VkDevice g_pipe_dev = VK_NULL_HANDLE;
@@ -932,6 +934,15 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
 
     const float cw = static_cast<float>(s->content_w ? s->content_w : (s->desc.in_w ? s->desc.in_w : s->color->width));
     const float chh = static_cast<float>(s->content_h ? s->content_h : (s->desc.in_h ? s->desc.in_h : s->color->height));
+    if (s->temporal) {
+        // The game's FSR 3 frame generation over this upscaler (the runner's hook, 0.1.247): the sizes FSR 3's own
+        // upscaler pass would have stored for it.
+        if (const MtlfxTemporalHook hook = g_temporal_hook.load(std::memory_order_acquire)) {
+            hook(static_cast<uint32_t>(s->desc.in_w ? s->desc.in_w : s->color->width),
+                 static_cast<uint32_t>(s->desc.in_h ? s->desc.in_h : s->color->height), static_cast<uint32_t>(cw),
+                 static_cast<uint32_t>(chh), out_w, out_h);
+        }
+    }
 
     // The player's choice of implementation (set_mtlfx_upscaler). Each keeps its own history, valid only while it
     // runs without the other in between.
@@ -1126,6 +1137,10 @@ void set_mtlfx_upscaler(uint32_t impl) {
         CYP_LOGI(kTag, "MetalFX temporal upscaler: %s -> %s (from the next encode)", mtlfx::kImplNames[prev],
                  mtlfx::kImplNames[impl]);
     }
+}
+
+void set_mtlfx_temporal_hook(MtlfxTemporalHook hook) {
+    mtlfx::g_temporal_hook.store(hook, std::memory_order_release);
 }
 
 void get_mtlfx_upscale_state(MtlfxUpscaleState& out) {

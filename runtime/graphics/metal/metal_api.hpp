@@ -31,12 +31,6 @@ struct MetalPerfStats {
 
 void get_perf_stats(MetalPerfStats& out);
 
-// Frame generation of the Metal layer is running (any thread): the game's MetalFX Frame Interpolation encoded a frame in
-// the last 250 ms, or LSFG is asked for and able to run. The activity asks for the display's fastest mode meanwhile
-// (generated frames are presented in addition to the real ones, and a 60 Hz panel caps them). The game's FSR 3 frame
-// generation runs outside this layer: game::fsr3_frame_gen_running().
-bool frame_generation_running();
-
 // Android surface lifecycle (JNI). surface_lost(): the SurfaceView went away (app in the background); called from
 // surfaceDestroyed, it releases the swapchain before it returns (GPU idle first). Until surface_available() hands over
 // the new window (acquired by the caller, ownership passes to the Metal layer; it is swapped in on the render thread),
@@ -224,6 +218,21 @@ struct MtlfxUpscaleState {
     uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;  // its frame -> output size
 };
 void get_mtlfx_upscale_state(MtlfxUpscaleState& out);
+// Called on the encoding thread at every encode of a MetalFX temporal scaler, before our implementation runs:
+// tex_w / tex_h = its color input texture (the largest frame the scaler takes), content_w / content_h = the frame drawn
+// in it this time (inputContentWidth / Height), out_w / out_h = the output. The runner fills the game's FSR 3 frame
+// generation sizes from it when the MetalFX upscaler runs instead of FSR 3's (0.1.247). nullptr = none.
+using MtlfxTemporalHook = void (*)(uint32_t tex_w, uint32_t tex_h, uint32_t content_w, uint32_t content_h,
+                                   uint32_t out_w, uint32_t out_h);
+void set_mtlfx_temporal_hook(MtlfxTemporalHook hook);
+
+// Frame generation that runs outside this layer and presents two drawables per game frame: the game's own FSR 3 frame
+// generation (the runner reads whether its GPU layer is on). The frame rate limit counts game frames, so while this
+// answers true it allows two drawables per game frame, as it does for the game's MetalFX frame interpolation (0.1.249;
+// before, a 30 fps limit held FSR 3 frame generation at 30 shown frames, 15 of the game). Asked from nextDrawable at
+// most every 100 ms, only while a limit is set. nullptr = none.
+using ExternalFrameGenQuery = bool (*)();
+void set_external_frame_gen_query(ExternalFrameGenQuery query);
 
 // The app went to the background (Android onPause): pipelines compiled since the last save are written to the
 // VkPipelineCache file on a worker thread, because the process may be killed while it is not visible.

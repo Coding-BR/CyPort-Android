@@ -337,14 +337,6 @@ Java_com_cyport_android_CyPortJni_nativeSetDisplayRate(JNIEnv* /*env*/, jclass /
     cyport::gfx::framegen::set_display_hz(hz);
 }
 
-// Some frame generation runs right now: the game's MetalFX Frame Interpolation or LSFG (Metal layer) or the game's
-// FSR 3 frame generation (its GPU layer). The activity asks for the display's fastest mode meanwhile.
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_cyport_android_CyPortJni_nativeIsFrameGenRunning(JNIEnv* /*env*/, jclass /*clazz*/) {
-    return cyport::gfx::metal::frame_generation_running() || cyport::game::fsr3_frame_gen_running() ? JNI_TRUE
-                                                                                                    : JNI_FALSE;
-}
-
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_cyport_android_CyPortJni_nativeGetFrameGenStatus(JNIEnv* env, jclass /*clazz*/) {
     // Built from ASCII and Cyrillic literals plus the engine's ASCII reason: valid (modified) UTF-8.

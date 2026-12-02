@@ -54,14 +54,37 @@ std::atomic<uint64_t> g_stat_present_plain{0}, g_stat_present_min_duration{0}, g
 std::atomic<uint64_t> g_stat_present_replaced{0};
 std::atomic<uint64_t> g_stat_present_duration_max_us{0};  // largest afterMinimumDuration since the last log line
 
+// set_external_frame_gen_query: whether the game's FSR 3 frame generation presents (two drawables per game frame).
+// The answer is kept for 100 ms: the query reads game memory through a pipe (two system calls).
+namespace external_fg {
+std::atomic<ExternalFrameGenQuery> g_query{nullptr};
+std::atomic<int64_t> g_checked_ns{0};
+std::atomic<bool> g_on{false};
+
+bool active(int64_t now) {
+    const ExternalFrameGenQuery q = g_query.load(std::memory_order_acquire);
+    if (!q) return false;
+    const int64_t checked = g_checked_ns.load(std::memory_order_relaxed);
+    if (checked == 0 || now - checked >= 100'000'000) {
+        g_checked_ns.store(now, std::memory_order_relaxed);
+        g_on.store(q(), std::memory_order_relaxed);
+    }
+    return g_on.load(std::memory_order_relaxed);
+}
+}  // namespace external_fg
+
 void pace_next_drawable() {
     static std::mutex s_mtx;      // nextDrawable comes from one thread; the lock only keeps the statics honest
     static int64_t s_target_ns = 0;
     static int64_t s_period_seen = 0;
     const uint32_t limit = g_fps_limit.load(std::memory_order_relaxed);
     const int64_t now0 = mono_now_ns();
-    const bool fg = game_fg::active(now0);
-    const int64_t eco_period = fg ? fg_eco::game_period_ns(now0) : 0;
+    // Two drawables per game frame: the game's MetalFX frame interpolation (seen in this layer) or its FSR 3 frame
+    // generation (asked from the runner, only when a limit needs it).
+    const bool mtlfx_fg = game_fg::active(now0);
+    const bool fsr3_fg = limit != 0 && !mtlfx_fg && external_fg::active(now0);
+    const bool fg = mtlfx_fg || fsr3_fg;
+    const int64_t eco_period = mtlfx_fg ? fg_eco::game_period_ns(now0) : 0;
     int64_t sleep_ns = 0;
     {
         std::lock_guard lock(s_mtx);
@@ -79,6 +102,17 @@ void pace_next_drawable() {
                 }
                 s_logged = limit;
                 s_logged_ns = t;
+            }
+            // Which frame generation the limit counts with (one line per change while a limit is set).
+            static int s_fg_kind = 0;  // 0 none, 1 MetalFX frame interpolation, 2 FSR 3 frame generation
+            const int kind = mtlfx_fg ? 1 : fsr3_fg ? 2 : 0;
+            if (limit && kind != s_fg_kind) {
+                CYP_LOGI(kTag, "Frame rate limit %u fps: %s -> %u presents per second", limit,
+                         kind == 1   ? "the game's MetalFX frame interpolation shows two drawables per game frame"
+                         : kind == 2 ? "the game's FSR 3 frame generation shows two drawables per game frame"
+                                     : "no frame generation, one drawable per game frame",
+                         kind ? 2 * limit : limit);
+                s_fg_kind = kind;
             }
         }
         if (limit == 0 && eco_period == 0) {

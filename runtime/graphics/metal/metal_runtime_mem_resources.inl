@@ -18,8 +18,17 @@ struct ImageOwner {
     VkDeviceSize alloc_bytes = 0;  // size of `memory`, returned to VkContext's statistics with it
     uint64_t suballoc = 0;         // VkAllocatedImage::suballoc: a range of the GPU allocator's blocks (phase 3 M1)
     uint32_t refs = 0;
+    uint8_t kind = 0;              // g_img_bytes_by_kind index: 1 render target, 2 texture; 0 = not counted there
     std::vector<VkImageView> views;
 };
+// "GPU memory: images" split by what the game made them for (the log line's "render targets ... textures ..."):
+// [1] textures with MTLTextureUsageRenderTarget (G-buffer, shadow maps, post-processing targets), [2] the rest -
+// the game's streamed textures, which its texture quality and the launcher's "Memory for the game" (mip floor,
+// cp2077_memory_budget.cpp) shrink. Only images whose memory VkContext counts (dedicated or the allocator's blocks;
+// MTLHeap-placed ones are in the heap figure). The dimension cannot come from the Vulkan usage: dev_new_texture gives
+// attachment usage to every format that can be one.
+std::atomic<uint64_t> g_img_bytes_by_kind[3]{};
+std::atomic<uint64_t> g_img_count_by_kind[3]{};
 struct DeferredRelease {
     RetireTicket ticket{};
     vk::VkAllocatedBuffer buf{};
@@ -72,6 +81,12 @@ void image_owner_create(CypMTLTexture* tex, std::initializer_list<VkImageView> v
     o.alloc_bytes = tex->vk_img.alloc_bytes;
     o.suballoc = tex->vk_img.suballoc;
     o.refs = 1;
+    o.kind = 0;
+    if (o.alloc_bytes != 0 && (o.memory != VK_NULL_HANDLE || o.suballoc != 0)) {
+        o.kind = (tex->usage & 0x4 /* MTLTextureUsageRenderTarget */) ? 1 : 2;
+        g_img_bytes_by_kind[o.kind].fetch_add(o.alloc_bytes, std::memory_order_relaxed);
+        g_img_count_by_kind[o.kind].fetch_add(1, std::memory_order_relaxed);
+    }
     for (VkImageView v : views) {
         if (v != VK_NULL_HANDLE) o.views.push_back(v);
     }
@@ -305,6 +320,10 @@ void reap_released_resources() CYP_EXCLUDES(g_init_mtx, g_submit_mtx) {
             gone.memory = d.owner.memory;
             gone.alloc_bytes = d.owner.alloc_bytes;
             gone.suballoc = d.owner.suballoc;
+            if (d.owner.kind != 0) {
+                g_img_bytes_by_kind[d.owner.kind].fetch_sub(d.owner.alloc_bytes, std::memory_order_relaxed);
+                g_img_count_by_kind[d.owner.kind].fetch_sub(1, std::memory_order_relaxed);
+            }
             heapmem::Placed placed = heapmem::take(heapmem::handle_of(d.image));  // before the handle can be reused
             const texmem::Placed pooled = texmem::take(heapmem::handle_of(d.image));
             g_vk->destroy_image(gone);

@@ -7,7 +7,7 @@ import java.io.File
 object LogStorage {
     const val PREFS_NAME = "cyport_prefs"
     const val KEY_GAME_ROOT = "game_root"
-    const val KEY_LOG_DIR = "log_dir"
+    const val KEY_LOG_DIR = "log_dir"                 // until 0.1.252: the log folder setting; removed from prefs on save
     const val KEY_ALARM_SEC = "alarm_sec"
     const val KEY_DEBUG_LOG = "debug_log"
     const val KEY_SHADER_DEBUG = "shader_debug"
@@ -33,23 +33,24 @@ object LogStorage {
 
     const val DEFAULT_GAME_ROOT = "/sdcard/cyport-android/game"
 
-    fun defaultRootLogDir(): File = File(Environment.getExternalStorageDirectory(), "cyport")
+    /** Logs live in the game folder's "logs" subfolder (0.1.253): one path to choose on the SYSTEM tab. */
+    const val LOG_SUBDIR = "logs"
 
-    fun projectSiblingLogDir(gameRootPath: String): File {
-        val gameDir = File(gameRootPath.ifBlank { DEFAULT_GAME_ROOT })
-        val parent = gameDir.parentFile ?: Environment.getExternalStorageDirectory()
-        return File(parent, "cyport")
-    }
+    fun gameRoot(ctx: Context): String =
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_GAME_ROOT, null)?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: DEFAULT_GAME_ROOT
 
+    /**
+     * <game folder>/logs. Before 0.1.253 the folder was a setting of its own (KEY_LOG_DIR, default /sdcard/cyport);
+     * that value is no longer read, and logs written there stay where they are. Without all-files access, or while
+     * the folder holds no Cyberpunk2077.app (a wrong path must not get a logs folder), logs go to the app's own folder.
+     */
     fun getLogsDir(ctx: Context): File {
-        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val configured = prefs.getString(KEY_LOG_DIR, null)?.trim().orEmpty()
-        val chosen = if (configured.isNotEmpty()) File(configured) else defaultRootLogDir()
-        if (Environment.isExternalStorageManager()) {
+        val root = File(gameRoot(ctx))
+        if (Environment.isExternalStorageManager() && File(root, "Cyberpunk2077.app").isDirectory) {
+            val chosen = File(root, LOG_SUBDIR)
             chosen.mkdirs()
-            if (chosen.exists() && chosen.isDirectory) {
-                return chosen
-            }
+            if (chosen.isDirectory) return chosen
         }
         return File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "logs").apply { mkdirs() }
     }

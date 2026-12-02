@@ -321,6 +321,30 @@ bool ascii_ieq(const char* a, const char* b) {
     return *a == *b;
 }
 
+// One line per folder entry whose letter case differed from the game's request (e.g. archive/mac -> archive/Mac).
+void log_case_resolved_once(const std::string& dir, const std::string& asked, const std::string& found) {
+    static std::mutex s_mutex;
+    static std::vector<std::string> s_seen;
+    const std::string key = dir + "/" + found;
+    {
+        std::lock_guard lock(s_mutex);
+        if (std::find(s_seen.begin(), s_seen.end(), key) != s_seen.end()) return;
+        if (s_seen.size() >= 64) return;
+        s_seen.push_back(key);
+    }
+    CYP_LOGW(kTag, "Path case: '%s' found as '%s' in '%s' (this storage tells letter case apart; macOS does not, "
+             "and the game relies on that)", asked.c_str(), found.c_str(), dir.c_str());
+}
+
+// macOS volumes are case-insensitive by default and the game relies on it: it opens archive/mac/... while the install
+// copied from a PC or a GOG download has archive/Mac. Android shared storage is case-insensitive on most phones but not
+// on all (friend's Xiaomi, Android 16, log cyport_20261202_213057: archive/Mac with all 61 files present, yet
+// archive/mac/content -> ENOENT and the game stopped itself 0.8 s after start).
+//
+// A path that does not exist as written is resolved one component at a time. A component that exists as written is kept
+// without listing its folder; only a missing one is looked up, case-insensitively, among its folder's entries. Until
+// 0.1.256 every folder from "/" down was listed, and an app may not list /storage/emulated, so the walk gave up there,
+// long before the game folder, and returned the path unchanged.
 std::string resolve_ci_path(const std::string& path) {
     if (path.empty() || ::access(path.c_str(), F_OK) == 0) {
         return path;
@@ -340,31 +364,33 @@ std::string resolve_ci_path(const std::string& path) {
         std::string tok = path.substr(i, j - i);
         i = j;
 
+        if (!out.empty() && out.back() != '/') out.push_back('/');
         std::string matched = tok;
         if (still_exists && tok != "." && tok != "..") {
-            const char* dir_path = out.empty() ? "." : out.c_str();
-            DIR* dir = ::opendir(dir_path);
-            if (dir) {
+            struct stat st {};
+            if (::lstat((out + tok).c_str(), &st) != 0) {
+                // Not there as written: the folder's entry with the same name in another letter case, if any.
+                const std::string dir_path = out.empty() ? std::string(".") : out;
                 bool found = false;
-                struct dirent* de = nullptr;
-                while ((de = ::readdir(dir)) != nullptr) {
-                    if (std::strcmp(de->d_name, tok.c_str()) == 0) {
-                        matched = de->d_name;
-                        found = true;
-                        break;
+                if (DIR* dir = ::opendir(dir_path.c_str())) {
+                    while (struct dirent* de = ::readdir(dir)) {
+                        if (ascii_ieq(de->d_name, tok.c_str())) {
+                            matched = de->d_name;
+                            found = true;
+                            break;
+                        }
                     }
-                    if (!found && ascii_ieq(de->d_name, tok.c_str())) {
-                        matched = de->d_name;
-                        found = true;
-                    }
+                    ::closedir(dir);
                 }
-                ::closedir(dir);
-                if (!found) still_exists = false;
-            } else {
-                still_exists = false;
+                if (found) {
+                    std::string shown = dir_path;
+                    if (shown.size() > 1 && shown.back() == '/') shown.pop_back();
+                    log_case_resolved_once(shown, tok, matched);
+                } else {
+                    still_exists = false;
+                }
             }
         }
-        if (!out.empty() && out.back() != '/') out.push_back('/');
         out += matched;
     }
     return out.empty() ? path : out;

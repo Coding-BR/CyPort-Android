@@ -1019,14 +1019,24 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                 std::lock_guard block(g_bindless_mtx);
                 args_chunks = g_args_chunks.empty() ? 1 : g_args_chunks.size();
             }
-            CYP_LOGI(kTag, "GPU memory: buffers %llu MiB (%llu MiB of them mapped; args ring %zu MiB) + images %llu MiB + "
+            // Images by what the game made them for (g_img_bytes_by_kind): render targets vs the streamed textures that
+            // the launcher's "Memory for the game" mip floor shrinks. The rest of "images" is the runtime's own
+            // (MetalFX / SGSR 2 / frame generation targets, the present path).
+            const auto kind_mib = [](int k) {
+                return static_cast<unsigned long long>(g_img_bytes_by_kind[k].load(std::memory_order_relaxed) >> 20);
+            };
+            const auto kind_n = [](int k) {
+                return static_cast<unsigned long long>(g_img_count_by_kind[k].load(std::memory_order_relaxed));
+            };
+            CYP_LOGI(kTag, "GPU memory: buffers %llu MiB (%llu MiB of them mapped; args ring %zu MiB) + images %llu MiB "
+                     "(game render targets %llu MiB in %llu, game textures %llu MiB in %llu) + "
                      "MTLHeap + texture pool blocks %llu MiB (%llu MiB mapped) + free space in GPU allocator blocks "
                      "%llu MiB (blocks %llu MiB, used %llu MiB) = %llu MiB allocated by the runtime | system "
                      "MemAvailable %ld MiB",
                      static_cast<unsigned long long>(ms.buffers >> 20),
                      static_cast<unsigned long long>(ms.buffers_mapped >> 20),
                      args_chunks * static_cast<size_t>(kArgsRingBytes >> 20),
-                     static_cast<unsigned long long>(ms.images >> 20),
+                     static_cast<unsigned long long>(ms.images >> 20), kind_mib(1), kind_n(1), kind_mib(2), kind_n(2),
                      static_cast<unsigned long long>(ms.heaps >> 20),
                      static_cast<unsigned long long>(ms.heaps_mapped >> 20),
                      static_cast<unsigned long long>((ms.device_total() - ms.buffers - ms.images - ms.heaps) >> 20),

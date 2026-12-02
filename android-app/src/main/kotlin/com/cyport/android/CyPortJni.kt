@@ -186,11 +186,6 @@ object CyPortJni {
     @JvmStatic
     external fun nativeSetDisplayRate(hz: Float)
 
-    // Some frame generation runs right now (the game's MetalFX or FSR 3 one, or LSFG): the activity asks for the
-    // display's fastest mode meanwhile. Any time.
-    @JvmStatic
-    external fun nativeIsFrameGenRunning(): Boolean
-
     // One line for the panel: what frame generation is doing or why it is not running ("!" first = a failure).
     @JvmStatic
     external fun nativeGetFrameGenStatus(): String

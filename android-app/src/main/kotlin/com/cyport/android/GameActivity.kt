@@ -24,6 +24,7 @@ import android.hardware.input.InputManager
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -102,6 +103,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
         fun resolutionForHeight(h: Int): Triple<String, Int, Int> =
             RESOLUTIONS.firstOrNull { it.third == h } ?: RESOLUTIONS.first { it.third == DEFAULT_RENDER_HEIGHT }
+
+        /**
+         * Parts of thermal zone names that mark a zone which is not a temperature reading: stepped throttling levels,
+         * cooling devices, limits-management and hotplug / isolation zones, trip set points, virtual (skin-model)
+         * zones. Matched against the lower-case zone type.
+         */
+        private val NOT_A_SENSOR = listOf("step", "cdev", "cooling", "lmh", "limit", "hotplug", "isolat", "trip", "throttl", "virt")
     }
 
     // The size the game renders at (runtime DisplayConfig: the NSScreen / CGDisplay size it sees).
@@ -168,10 +176,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     // Refresh rate last handed to the runtime. Android switches the display's rate on its own while the game runs
     // (log 204159 started at 120 Hz, SurfaceFlinger showed the game at 60 Hz): the HUD loop re-reads it.
     private var sentDisplayHz = 0f
-    // Display mode asked for while frame generation runs (0 = none asked: the system's own choice), and when frame
-    // generation was last seen running (elapsedRealtime ms, 0 = not yet).
+    // Display mode asked for while the game runs (0 = none asked yet), and the surface whose frame-rate vote was set
+    // (updatePreferredDisplayMode).
     private var requestedModeId = 0
-    private var frameGenSeenMs = 0L
+    private var votedSurface: Surface? = null
+    private var votedSurfaceHz = 0f
     // Runtime GPU timestamps (the HUD GPU-load fallback needs them).
     private var perfDiag = true
     private var abFlags = 0  // CyPortJni.AB_*: A/B switches of the runtime audit (launcher debug mode)
@@ -201,29 +210,80 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         return null
     }
 
-    /** Finds the readable CPU / GPU sensors under /sys/class/thermal (empty when SELinux denies the reads). */
+    /**
+     * Finds the readable CPU / GPU sensors under /sys/class/thermal (empty when SELinux denies the reads) and writes
+     * what it found to the log once.
+     *
+     * Besides the real sensors, vendors expose zones with "cpu" / "gpu" in the name that are not readings: stepped
+     * throttling levels, cooling devices, limits and set points (friend's log 2026-12-02, Motorola edge 70 max / SM8845:
+     * "CPU 105.0 C" at start with the GPU at 32 C, the battery at 21 C and thermal status none - the hottest "cpu" zone
+     * was one of those). They are left out by name, and by value at start: a chip sensor far above the other sensors of
+     * its kind, or one that would be throttling hard while the phone is cool, holds something else. A real sensor that
+     * heats up later keeps being read; the check only runs once, when the HUD starts.
+     */
     private fun findTempZones() {
-        val cpu = ArrayList<File>()
-        val gpu = ArrayList<File>()
+        class Zone(val type: String, val file: File, val c: Double)
+        val cpu = ArrayList<Zone>()
+        val gpu = ArrayList<Zone>()
+        val left = ArrayList<String>()
+        val fmt = { c: Double -> String.format(Locale.US, "%.1f", c) }
         try {
-            File("/sys/class/thermal").listFiles()?.forEach { zone ->
-                if (!zone.name.startsWith("thermal_zone")) return@forEach
-                val type = try { File(zone, "type").readText().trim().lowercase(Locale.US) } catch (_: Exception) { return@forEach }
-                val temp = File(zone, "temp")
-                if (readTempC(temp) == null) return@forEach
-                // Sensor names differ by SoC vendor: Qualcomm cpu-0-0-0 / cpuss-0 / gpuss-0, MediaTek mtktscpu /
-                // cpu-big-core0 / soc_max / gpu1, Samsung Exynos and Google Tensor BIG / MID / LITTLE / G3D.
-                when {
-                    type.contains("cpu") || type == "big" || type == "mid" || type == "little" -> cpu.add(temp)
-                    type.contains("gpu") || type == "g3d" -> gpu.add(temp)
+            File("/sys/class/thermal").listFiles()?.sortedBy { it.name.removePrefix("thermal_zone").toIntOrNull() ?: 0 }
+                ?.forEach { zone ->
+                    if (!zone.name.startsWith("thermal_zone")) return@forEach
+                    val type = try { File(zone, "type").readText().trim().lowercase(Locale.US) } catch (_: Exception) { return@forEach }
+                    val temp = File(zone, "temp")
+                    val c = readTempC(temp) ?: return@forEach
+                    // Sensor names differ by SoC vendor: Qualcomm cpu-0-0-0 / cpuss-0 / gpuss-0, MediaTek mtktscpu /
+                    // cpu-big-core0 / soc_max / gpu1, Samsung Exynos and Google Tensor BIG / MID / LITTLE / G3D.
+                    val list = when {
+                        type.contains("cpu") || type == "big" || type == "mid" || type == "little" -> cpu
+                        type.contains("gpu") || type == "g3d" -> gpu
+                        else -> return@forEach
+                    }
+                    if (NOT_A_SENSOR.any { type.contains(it) }) {
+                        left.add("${type} ${fmt(c)} (name: not a sensor)")
+                        return@forEach
+                    }
+                    list.add(Zone(type, temp, c))
                 }
-            }
         } catch (_: Exception) {
         }
+        val battTenths = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            ?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
+        val batt = if (battTenths != Int.MIN_VALUE) battTenths / 10.0 else null
+        val cool = (getSystemService(Context.POWER_SERVICE) as PowerManager).currentThermalStatus <=
+            PowerManager.THERMAL_STATUS_LIGHT
+        // At start the sensors of one kind sit close together (cores under load differ by ~10-20 C): one far above
+        // the middle of the others is not a reading. With too few sensors to compare, a chip sensor at a level where
+        // it would be throttling hard while the phone is cool and the battery cold is not one either.
+        fun plausible(list: ArrayList<Zone>): List<File> {
+            val median = list.map { it.c }.sorted().let { if (it.isEmpty()) 0.0 else it[it.size / 2] }
+            return list.filter { z ->
+                val why = when {
+                    list.size >= 3 && z.c > median + 25.0 -> "far above the other sensors of its kind (middle ${fmt(median)})"
+                    cool && z.c >= 95.0 && batt != null && batt < 40.0 && z.c > batt + 55.0 ->
+                        "too hot for a cool phone (battery ${fmt(batt)})"
+                    else -> null
+                }
+                if (why != null) left.add("${z.type} ${fmt(z.c)} ($why)")
+                why == null
+            }.map { it.file }
+        }
+        val cpuFiles = plausible(cpu)
+        val gpuFiles = plausible(gpu).toMutableList()
         val kgsl = File("/sys/class/kgsl/kgsl-3d0/temp")
-        if (gpu.isEmpty() && readTempC(kgsl) != null) gpu.add(kgsl)
-        cpuTempZones = cpu
-        gpuTempZones = gpu
+        val kgslC = if (gpuFiles.isEmpty()) readTempC(kgsl) else null
+        if (kgslC != null) gpuFiles.add(kgsl)
+        cpuTempZones = cpuFiles
+        gpuTempZones = gpuFiles
+        fun names(list: ArrayList<Zone>, kept: List<File>) =
+            list.filter { kept.contains(it.file) }.joinToString(", ") { "${it.type} ${fmt(it.c)}" }.ifEmpty { "none" }
+        CyPortJni.nativeLogLine(
+            "Temperature sensors: CPU = max of ${cpuFiles.size} (${names(cpu, cpuFiles)}) | GPU = max of ${gpuFiles.size} (" +
+                (if (kgslC != null) "kgsl-3d0 ${fmt(kgslC)}" else names(gpu, gpuFiles)) + ")" +
+                (if (left.isNotEmpty()) " | left out: ${left.joinToString(", ")}" else ""),
+        )
     }
 
     /** Sensor value in degrees C (sysfs reports millidegrees on Qualcomm, degrees on some sensors). */
@@ -444,47 +504,60 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /**
-     * While frame generation runs (the game's MetalFX or FSR 3 one, or LSFG), the window asks for the display's fastest
-     * mode at the current resolution (120 / 144 / 165 Hz ... whatever the panel has): generated frames are shown in
-     * addition to the real ones, and at 60 Hz the panel caps them (log 235340: FSR 3 FG at 60 Hz = 30 real frames).
-     * It is a request: the system's own limits win over it (the player's refresh-rate setting, battery saver, heat), and
-     * the rate the display really runs at reaches frame pacing through checkDisplayRate. Without frame generation for
-     * 5 s (loading screens and menus pause it) the request is withdrawn and the system chooses again.
+     * While the game runs, the display stays at its fastest mode at the current resolution (120 / 144 / 165 Hz ...
+     * whatever the panel has), asked for twice:
+     *  - the window's preferredDisplayModeId (the mode itself), and
+     *  - a frame-rate vote on the game's surface (Surface.setFrameRate, FIXED_SOURCE, change always). The vote replaces
+     *    the system's guess of the content's frame rate: without it adaptive-refresh panels follow the game's fps down
+     *    and up (friend's log 2026-12-02, Motorola edge 70 max: 241 switches between 120 / 60 / 30 / 24 Hz in 17 min,
+     *    30 Hz with a 30 fps limit, 24 Hz when the game fell to 24 fps), and every switch is a frame shown late or
+     *    twice. A frame that misses a 30 Hz refresh waits 33 ms; at 120 Hz it waits 8 ms.
+     * Frame generation needs the fast mode anyway (log 235340: FSR 3 FG at 60 Hz = 30 real frames). Both are
+     * requests: the system's own limits win (the player's refresh-rate setting, battery saver, heat), and the rate the
+     * display really runs at reaches frame pacing through checkDisplayRate. Not on the PSO compile screen.
      */
     private fun updatePreferredDisplayMode() {
-        val nowMs = SystemClock.elapsedRealtime()
-        if (CyPortJni.nativeIsFrameGenRunning()) frameGenSeenMs = nowMs
-        val want = frameGenSeenMs != 0L && nowMs - frameGenSeenMs < 5000L
+        if (psoWarmupOnly || gameReturned) return
         val d = display ?: return
         val cur = d.mode
         val sameSize = d.supportedModes.filter {
             it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight
         }
-        val fastest = sameSize.maxByOrNull { it.refreshRate }
-        val modeId = if (want && fastest != null) fastest.modeId else 0
-        if (modeId == requestedModeId) return
-        requestedModeId = modeId
-        val lp = window.attributes
-        lp.preferredDisplayModeId = modeId
-        window.attributes = lp
-        val rates = sameSize.map { String.format(Locale.US, "%.0f", it.refreshRate) }.distinct().joinToString(" / ")
-        CyPortJni.nativeLogLine(
-            if (modeId != 0) {
+        val fastest = sameSize.maxByOrNull { it.refreshRate } ?: return
+        if (fastest.modeId != requestedModeId) {
+            requestedModeId = fastest.modeId
+            val lp = window.attributes
+            lp.preferredDisplayModeId = fastest.modeId
+            window.attributes = lp
+            val rates = sameSize.map { String.format(Locale.US, "%.0f", it.refreshRate) }.distinct().joinToString(" / ")
+            CyPortJni.nativeLogLine(
                 String.format(
                     Locale.US,
-                    "Display mode: frame generation runs, asking for the fastest mode %d (%.0f Hz, %dx%d; modes at " +
-                        "this size: %s Hz; now %.0f Hz) - the system may keep a lower rate (refresh-rate setting, " +
-                        "battery saver, heat)",
-                    modeId, fastest!!.refreshRate, cur.physicalWidth, cur.physicalHeight, rates, d.refreshRate,
-                )
-            } else {
-                String.format(
-                    Locale.US,
-                    "Display mode: no frame generation for 5 s, the request is withdrawn (the system chooses; now %.0f Hz)",
-                    d.refreshRate,
-                )
-            },
-        )
+                    "Display mode: the game runs at the fastest mode %d (%.0f Hz, %dx%d; modes at this size: %s Hz; " +
+                        "now %.0f Hz), the game's surface votes for the same rate - the system may keep a lower rate " +
+                        "(refresh-rate setting, battery saver, heat)",
+                    fastest.modeId, fastest.refreshRate, cur.physicalWidth, cur.physicalHeight, rates, d.refreshRate,
+                ),
+            )
+        }
+        voteSurfaceFrameRate(fastest.refreshRate)
+    }
+
+    /** Frame-rate vote of the game's surface (see updatePreferredDisplayMode); again for every new surface. */
+    private fun voteSurfaceFrameRate(hz: Float) {
+        if (!::surfaceView.isInitialized) return
+        val surface = surfaceView.holder.surface
+        if (!surface.isValid) return
+        if (surface === votedSurface && hz == votedSurfaceHz) return
+        try {
+            surface.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, Surface.CHANGE_FRAME_RATE_ALWAYS)
+            votedSurface = surface
+            votedSurfaceHz = hz
+        } catch (e: Exception) {
+            votedSurface = surface  // no retry every tick
+            votedSurfaceHz = hz
+            CyPortJni.nativeLogLine("Display mode: the surface's frame-rate vote failed: $e")
+        }
     }
 
     /** Last runtime log lines into the HUD rows; the newest line is always in the bottom row. */
@@ -814,6 +887,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        // A new layer behind the same Surface object: its frame-rate vote is set again on the next HUD tick.
+        votedSurface = null
         if (launched) {
             // Back from the background (possibly in a recreated activity): hand the new surface to the running game.
             CyPortJni.nativeSurfaceAvailable(holder.surface)

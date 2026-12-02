@@ -64,6 +64,7 @@ add_library(cyport SHARED
     "${RUNTIME_DIR}/game/cp2077_markers.cpp"
     "${RUNTIME_DIR}/game/bink_trace.cpp"
     "${RUNTIME_DIR}/game/cp2077_cvars.cpp"
+    "${RUNTIME_DIR}/game/cp2077_memory_budget.cpp"
 )
 
 target_include_directories(cyport PRIVATE "${RUNTIME_DIR}")

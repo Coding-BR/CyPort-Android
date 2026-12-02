@@ -312,10 +312,6 @@ void get_perf_stats(MetalPerfStats& out) {
     out.gpu_fault_stubs = gpu_fault_stub_count();
 }
 
-bool frame_generation_running() {
-    return game_fg::active(mono_now_ns()) || framegen::wanted();
-}
-
 void set_debug_options(const MetalDebugOptions& opts) {
     {
         std::lock_guard lock(g_dump_mtx);
@@ -446,6 +442,10 @@ void set_low_latency(bool on) {
     }
     const bool prev = low_latency::g_on.exchange(on, std::memory_order_relaxed);
     if (prev != on) CYP_LOGI(kTag, "Low latency (no frame generation): %s", on ? "on" : "off");
+}
+
+void set_external_frame_gen_query(ExternalFrameGenQuery query) {
+    external_fg::g_query.store(query, std::memory_order_release);
 }
 
 void set_game_fg(uint32_t engine) {
