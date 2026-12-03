@@ -901,6 +901,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     })
     private var physicalConnected = false
     private var physicalNames: List<String> = emptyList()
+    private var lastControllerReport = ""
 
     private val inputListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) = refreshControllers(announce = true)
@@ -910,6 +911,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     /** Looks at the connected input devices; hides / restores the on-screen controller when a real one comes or goes. */
     private fun refreshControllers(announce: Boolean) {
+        val report = PhysicalGamepad.report()
+        if (report != lastControllerReport) {
+            lastControllerReport = report
+            CyPortJni.nativeLogLine(report)
+        }
         val names = PhysicalGamepad.connected()
         val now = names.isNotEmpty()
         val changed = now != physicalConnected || names != physicalNames

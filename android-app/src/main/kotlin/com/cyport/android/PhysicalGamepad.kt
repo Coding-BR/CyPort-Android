@@ -37,18 +37,50 @@ class PhysicalGamepad(
         private const val HAT_MASK = (1 shl BTN_UP) or (1 shl BTN_DOWN) or (1 shl BTN_LEFT) or (1 shl BTN_RIGHT)
         private const val DEAD_ZONE = 0.12f
 
-        /** A device with a gamepad's buttons or a joystick's axes that is real hardware (not an on-screen source). */
-        fun isController(d: InputDevice?): Boolean {
-            if (d == null || d.isVirtual) return false
+        private fun hasPadSources(d: InputDevice): Boolean {
             val s = d.sources
             return (s and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
                 (s and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
         }
 
+        /**
+         * Why a device with gamepad / joystick sources is still not a controller, or null when it is one.
+         *
+         * Kernel uinput devices are made by system services, not plugged in. HyperOS keeps "uinput-xiaomi"
+         * (VID 0x0666, PID 0x0888, KEYBOARD | GAMEPAD) on every Xiaomi / Redmi / POCO phone; it lives under
+         * /sys/devices/virtual, yet InputDevice.isVirtual() is false for it. Counted as a controller it hid the
+         * touch controls for good (github.com/K1rAQu/CyPort-Android/issues/3; the same filter as
+         * github.com/Droid-Deck/DroidDeck/issues/925). A real controller never carries a uinput name.
+         */
+        private fun rejectReason(d: InputDevice): String? {
+            if (d.isVirtual) return "virtual"
+            val n = d.name ?: ""
+            if (n.equals("uinput", ignoreCase = true) || n.startsWith("uinput-", ignoreCase = true) ||
+                n.startsWith("uinput_", ignoreCase = true)
+            ) return "system uinput device"
+            if (d.vendorId == 0x0666 && d.productId == 0x0888) return "HyperOS uinput device id"
+            return null
+        }
+
+        /** A device with a gamepad's buttons or a joystick's axes that is real hardware (not an on-screen source). */
+        fun isController(d: InputDevice?): Boolean = d != null && hasPadSources(d) && rejectReason(d) == null
+
         /** Names of the controllers connected right now. */
         fun connected(): List<String> =
             InputDevice.getDeviceIds().toList().mapNotNull { InputDevice.getDevice(it) }.filter { isController(it) }
                 .map { it.name ?: "controller" }
+
+        /** Every device with gamepad / joystick sources and what was decided about it, for the log. */
+        fun report(): String {
+            val rows = InputDevice.getDeviceIds().toList().mapNotNull { InputDevice.getDevice(it) }
+                .filter { hasPadSources(it) }
+                .map { d ->
+                    val id = d.vendorId.toString(16).padStart(4, '0') + ":" + d.productId.toString(16).padStart(4, '0')
+                    val why = rejectReason(d)
+                    "'${d.name}' ($id) " + (if (why == null) "used" else "ignored: $why")
+                }
+            return "Input devices with controller sources: " + rows.ifEmpty { listOf("none") }.joinToString("; ")
+        }
 
         private fun buttonBit(keyCode: Int): Int = when (keyCode) {
             KeyEvent.KEYCODE_BUTTON_A -> BTN_A
