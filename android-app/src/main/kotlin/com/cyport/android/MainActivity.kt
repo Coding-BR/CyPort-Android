@@ -240,6 +240,18 @@ class MainActivity : Activity() {
         else p.contains(LogStorage.KEY_PERF_DIAG) || p.contains(LogStorage.KEY_TU_DEBUG)
     }
 
+    /** Back to the built-in layout for one scheme of on-screen controls (the editor itself lives in the game). */
+    private fun resetControlLayout(scheme: String) {
+        val layout = ControlLayout.load(this)
+        if (!layout.hasChanges(scheme)) {
+            Toast.makeText(this, tr("This layout is already the built-in one", "Эта раскладка и так стандартная"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        layout.resetScheme(scheme)
+        layout.save(this)
+        Toast.makeText(this, tr("Layout reset", "Раскладка сброшена"), Toast.LENGTH_SHORT).show()
+    }
+
     private fun savePrefs() {
         if (!::pathEdit.isInitialized || !::tuDebugExtra.isInitialized) return
         prefs().edit()
@@ -1188,6 +1200,35 @@ class MainActivity : Activity() {
                 "Экранный геймпад. Контроллер по USB / Bluetooth подхватывается сам и скрывает экранный."),
             live.padEnabled) { live.padEnabled = it; live.save(this) }
         ingame.addView(padRow)
+        ingame.addView(ui.label(tr("Control scheme", "Схема управления"), top = 4))
+        val (schemeSeg, setScheme) = ui.segmented(LiveSettings.SCHEME_LABELS, live.controlScheme) { i ->
+            live.controlScheme = i
+            live.save(this)
+        }
+        ingame.addView(schemeSeg)
+        ingame.addView(ui.body(tr("GAMEPAD: a virtual Xbox controller. TOUCH: touches act as the game's mouse and keyboard " +
+            "(stick = WASD, a free swipe = look, buttons = keys; in menus a tap clicks, two fingers scroll). The buttons " +
+            "follow the game's default PC key bindings. Move and resize the buttons of either scheme in the game: gear → " +
+            "Edit layout.",
+            "ГЕЙМПАД — виртуальный контроллер Xbox. КАСАНИЯ — касания работают как мышь и клавиатура игры (стик = WASD, " +
+            "свободный свайп = обзор, кнопки = клавиши; в меню касание = щелчок, два пальца = прокрутка). Кнопки " +
+            "соответствуют стандартным клавишам ПК-версии. Положение и размер кнопок обеих схем меняются в игре: " +
+            "шестерёнка → «Изменить раскладку»."), Cyber.DIM, 11f))
+        val (sens, sensBar) = ui.slider(tr("Look sensitivity (touch)", "Чувствительность обзора (касания)"),
+            LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, live.lookSens, { "$it %" },
+            onChange = { live.lookSens = it },
+            onDone = { live.save(this) },
+            step = 10,
+        )
+        ingame.addView(sens)
+        ingame.addView(ui.row(
+            ui.ghost(tr("Reset gamepad layout", "Сбросить раскладку геймпада"), Cyber.RED) {
+                resetControlLayout(ControlLayout.SCHEME_PAD)
+            },
+            ui.ghost(tr("Reset touch layout", "Сбросить раскладку касаний"), Cyber.RED) {
+                resetControlLayout(ControlLayout.SCHEME_TOUCH)
+            },
+        ))
         ingame.addView(ui.label(tr("Auto-hide when not touched", "Автоскрытие без касаний"), top = 4))
         val (hide, setHide) = ui.segmented(LiveSettings.AUTO_HIDE_LABELS,
             LiveSettings.AUTO_HIDE_SECONDS.indexOf(live.padAutoHideSec).coerceAtLeast(0)) { i ->
@@ -1208,6 +1249,8 @@ class MainActivity : Activity() {
         liveSync += {
             setHud(live.hudMode)
             if (padSw.isChecked != live.padEnabled) padSw.isChecked = live.padEnabled
+            setScheme(live.controlScheme)
+            syncBar(sensBar, ui.sliderProgress(live.lookSens, LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, 10))
             setHide(LiveSettings.AUTO_HIDE_SECONDS.indexOf(live.padAutoHideSec).coerceAtLeast(0))
             syncBar(opacityBar, ui.sliderProgress(live.padOpacity, 20, 100, 5))
         }

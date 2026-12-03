@@ -1334,6 +1334,14 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                     root->skin_draws += sub->skin_draws;
                     lrz_stats::merge(root, sub);
                 }
+                if (sub->bc_draws) {  // per-draw breadcrumbs, in the order vkCmdExecuteCommands runs the sub-encoders
+                    if (root) {
+                        if (!root->bc_draws) root->bc_draws = new std::vector<uint32_t>();
+                        root->bc_draws->insert(root->bc_draws->end(), sub->bc_draws->begin(), sub->bc_draws->end());
+                    }
+                    delete sub->bc_draws;
+                    sub->bc_draws = nullptr;
+                }
                 CypMTLCommandBuffer* rec = sub->rec;
                 if (!rec) continue;
                 {
@@ -2463,6 +2471,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             apply_raster_state_locked(enc);
             bind_vertex_buffers_locked(enc);
             vkCmdDrawIndirect(enc->rec->cmd, ibuf->vk_buf.buffer, ioff, 1, 16);
+            draw_breadcrumb_locked(enc, "drawIndirect", 0, 0, 0, 0, nullptr, 0, 0);
             ++enc->prof_draws;
         }));
     objc::register_method(g_cls_render_enc, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
@@ -2496,6 +2505,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             bind_index_buffer_locked(enc, ibuf->vk_buf.buffer, ioff, vk_it);
             bind_vertex_buffers_locked(enc);
             vkCmdDrawIndexedIndirect(enc->rec->cmd, indbuf->vk_buf.buffer, indoff, 1, 20);
+            // Count 0: the index count is in the indirect arguments; the dump still checks the index buffer is live.
+            draw_breadcrumb_locked(enc, "drawIndexedIndirect", 0, 0, 0, 0, ibuf, ioff,
+                                   vk_it == VK_INDEX_TYPE_UINT16 ? 2u : 4u);
             ++enc->prof_draws;
         }));
     objc::register_method(g_cls_render_enc, "pushDebugGroup:", reinterpret_cast<objc::IMP>(+[](CypMTLRenderCommandEncoder*, objc::SEL, void*) {}));

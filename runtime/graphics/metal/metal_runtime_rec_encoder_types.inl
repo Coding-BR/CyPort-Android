@@ -85,6 +85,10 @@ struct CypMTLRenderCommandEncoder : objc::ObjcObject {
     // recorded in this pass, reported with its timing as "{d=<draws> v=<vertices>}".
     uint32_t prof_draws = 0;
     uint64_t prof_verts = 0;
+    // Per-draw breadcrumbs (forensic mode with VK_AMD_buffer_marker, draw_breadcrumb_locked): this encoder's draws in
+    // recording order. A sub-encoder's list joins its root's when the parallel encoder ends; the root's (or a plain
+    // encoder's) goes to its render-pass breadcrumb at endEncoding. Null until the first marked draw.
+    std::vector<uint32_t>* bc_draws = nullptr;
     // Skinning statistics (skin_stats): vertex invocations of draws whose vertex shader skins (CypMTLFunction::skinned)
     // and of the others, and the pass kind (0 other, 1 G-buffer, 2 depth only).
     uint64_t skin_verts = 0, static_verts = 0;

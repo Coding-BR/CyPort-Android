@@ -347,6 +347,7 @@ VkPipeline compile_graphics_pipeline_for_rp(
             s.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
             s.module = fs_fn->module;
             s.pName = "main";
+            s.pNext = g_vk->wave64_stage_pnext(VK_SHADER_STAGE_FRAGMENT_BIT);  // 64-lane waves (Adreno 6xx / 7xx)
             if (null_fs) {
                 const std::vector<uint32_t> words = build_null_fs_spirv(null_vs_used ? nullptr : fs_fn, sig);
                 VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -663,10 +664,15 @@ const ComputeLimits& compute_limits() {
         vkGetPhysicalDeviceProperties2(g_vk->physical_device(), &pp2);
         for (int i = 0; i < 3; ++i) l.max_size[i] = pp2.properties.limits.maxComputeWorkGroupSize[i];
         l.max_invocations = pp2.properties.limits.maxComputeWorkGroupInvocations;
+        // With the wave pinned to 64 a workgroup holds at most maxComputeWorkgroupSubgroups waves (Turnip on
+        // Adreno 6xx / 7xx reports invocations for 128-lane waves).
+        if (const uint32_t w64 = g_vk->wave64_max_invocations()) l.max_invocations = std::min(l.max_invocations, w64);
         for (int i = 0; i < 3; ++i) {
+            l.max_size[i] = std::min(l.max_size[i], l.max_invocations);
             if (pp2.properties.limits.maxComputeWorkGroupCount[i]) l.max_groups[i] = pp2.properties.limits.maxComputeWorkGroupCount[i];
         }
-        if (sgp.subgroupSize) l.subgroup_size = sgp.subgroupSize;
+        l.subgroup_size = g_vk->translated_subgroup_size();
+        if (!l.subgroup_size && sgp.subgroupSize) l.subgroup_size = sgp.subgroupSize;
         CYP_LOGI(kTag, "Compute limits: workgroup %ux%ux%u, %u invocations, subgroup %u, group count %ux%ux%u",
                  l.max_size[0], l.max_size[1], l.max_size[2], l.max_invocations, l.subgroup_size, l.max_groups[0],
                  l.max_groups[1], l.max_groups[2]);
@@ -686,6 +692,9 @@ VkPipeline create_compute_pipeline(CypMTLFunction* fn, uint32_t x, uint32_t y, u
     cpci.stage.module = fn->module;
     cpci.stage.pName = "main";
     cpci.stage.pSpecializationInfo = &spec;
+    // 64-lane waves on GPUs that could run 128 (Adreno 6xx / 7xx; vk_context.hpp kTranslatorWave). compute_variant
+    // keeps the workgroup within maxComputeWorkgroupSubgroups * 64.
+    cpci.stage.pNext = g_vk->wave64_stage_pnext(VK_SHADER_STAGE_COMPUTE_BIT);
     // A kernel translated with its linked ray tracing functions reads the set of top-level structures.
     cpci.layout = fn->rt_linked ? rt::pipeline_layout() : g_shared_pipeline_layout;
     if (g_perf_diag && g_vk->supports_executable_stats()) cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;

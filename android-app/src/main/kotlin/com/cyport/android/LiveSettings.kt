@@ -42,6 +42,13 @@ class LiveSettings {
     var padEnabled = true
     var padAutoHideSec = 5
     var padOpacity = 80
+    /**
+     * On-screen control scheme (0.1.257): SCHEME_PAD (the virtual gamepad) or SCHEME_TOUCH (touches as the game's mouse
+     * and keyboard, TouchControlsView). The settings above apply to both.
+     */
+    var controlScheme = SCHEME_PAD
+    /** Look sensitivity of the touch scheme's swipe, percent. */
+    var lookSens = 100
     /** HUD rows over the game: HUD_OFF .. HUD_FULL_LOG. The FPS line by default since 0.1.246 (was FULL + LOG). */
     var hudMode = HUD_FPS
     /**
@@ -120,6 +127,8 @@ class LiveSettings {
         p.setProperty(K_PAD_ENABLED, padEnabled.toString())
         p.setProperty(K_PAD_AUTOHIDE, padAutoHideSec.toString())
         p.setProperty(K_PAD_OPACITY, padOpacity.toString())
+        p.setProperty(K_CONTROL_SCHEME, controlScheme.toString())
+        p.setProperty(K_LOOK_SENS, lookSens.toString())
         p.setProperty(K_HUD_MODE, hudMode.toString())
         p.setProperty(K_FRAME_GEN, frameGen.toString())
         p.setProperty(K_FG_FLOW, fgFlow.toString())
@@ -150,6 +159,11 @@ class LiveSettings {
         const val HUD_FULL_LOG = 3
         // Label lists are getters: they follow the interface language (L10n).
         val HUD_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), "FPS", tr("FULL", "ПОЛНЫЙ"), tr("+ LOG", "+ ЛОГ"))
+        const val SCHEME_PAD = 0
+        const val SCHEME_TOUCH = 1
+        val SCHEME_LABELS get() = listOf(tr("GAMEPAD", "ГЕЙМПАД"), tr("TOUCH", "КАСАНИЯ"))
+        const val LOOK_SENS_MIN = 20
+        const val LOOK_SENS_MAX = 300
         val AUTO_HIDE_SECONDS = listOf(0, 3, 5, 10)
         val AUTO_HIDE_LABELS get() = listOf(tr("NEVER", "НЕТ"), tr("3 S", "3 С"), tr("5 S", "5 С"), tr("10 S", "10 С"))
         val FRAME_GEN_VALUES = listOf(0, 2, 3)
@@ -196,6 +210,8 @@ class LiveSettings {
         private const val K_PAD_ENABLED = "pad_enabled"
         private const val K_PAD_AUTOHIDE = "pad_autohide_sec"
         private const val K_PAD_OPACITY = "pad_opacity"
+        private const val K_CONTROL_SCHEME = "control_scheme"
+        private const val K_LOOK_SENS = "look_sens"
         private const val K_HUD_MODE = "hud_mode"
         private const val K_FRAME_GEN = "frame_gen"
         private const val K_FG_FLOW = "fg_flow"
@@ -298,6 +314,8 @@ class LiveSettings {
             s.padEnabled = bool(K_PAD_ENABLED, true)
             s.padAutoHideSec = int(K_PAD_AUTOHIDE, 5).let { if (it in AUTO_HIDE_SECONDS) it else 5 }
             s.padOpacity = int(K_PAD_OPACITY, 80).coerceIn(20, 100)
+            s.controlScheme = int(K_CONTROL_SCHEME, SCHEME_PAD).let { if (it == SCHEME_TOUCH) it else SCHEME_PAD }
+            s.lookSens = int(K_LOOK_SENS, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
             // Without a saved mode: the old HUD log switch of builds up to 0.1.97 if the launcher still has it,
             // otherwise the FPS line.
             val hudFallback = when {

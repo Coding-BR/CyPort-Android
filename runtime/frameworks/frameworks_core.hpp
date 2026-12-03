@@ -52,6 +52,25 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st);
 // game frame generation (metal_runtime_mtlfx.inl), which must not continue a camera turn the player has let go of.
 VirtualGamepadState current_virtual_gamepad_state();
 
+// Mouse and keyboard (the Android touch scheme, docs/touch_controls.md) -> AppKit events. The game pumps them itself
+// (-nextEventMatchingMask: then -sendEvent:, 0x104eb974c) and its GameView reads deltaX / deltaY (camera),
+// locationInWindow (menu cursor), scrollingDeltaX / Y, keyCode and modifierFlags. All calls are thread-safe; the
+// events reach the game on its main thread.
+enum MouseButton : int { kMouseLeft = 0, kMouseRight = 1, kMouseOther = 2 };
+// Relative motion in view points, +dy = down (NSEvent deltaY). Moves the cursor too while the game has not locked it.
+void push_mouse_move_relative(float dx, float dy);
+// Cursor to a point of the game view: 0..1, origin top-left (Android); sent as a mouse move with that delta.
+void push_mouse_move_absolute(float nx, float ny);
+void push_mouse_button(int button, bool down);
+// Wheel: +dy = scroll up (NSEvent scrollingDeltaY).
+void push_mouse_scroll(float dx, float dy);
+// macOS virtual key code (kVK_*). Shift / Control / Option / Command / Caps Lock become flagsChanged: events.
+void push_key(uint16_t mac_key_code, bool down);
+// What the game did with the cursor last: kCursorUnknown (no CGAssociateMouseAndMouseCursorPosition call yet),
+// kCursorFree (menus: the cursor follows the mouse) or kCursorLocked (gameplay: the mouse turns the camera).
+enum CursorMode : int { kCursorUnknown = 0, kCursorFree = 1, kCursorLocked = 2 };
+int cursor_mode();
+
 // --- CoreFoundation object helpers (also used by frameworks_ext.cpp) ---------------------------------------------
 // String objects are host NSStrings (UTF-8 inside) and constant CFStrings in Apple's layout (8-bit or UTF-16, the
 // game's __cfstring literals and the runtime's own constants). CFString counts lengths and ranges in UTF-16 units.

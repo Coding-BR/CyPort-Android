@@ -146,6 +146,37 @@ Java_com_cyport_android_CyPortJni_nativeSetGamepadState(
     cyport::frameworks::set_virtual_gamepad_state(st);
 }
 
+// Touch scheme (TouchControlsView) -> AppKit mouse / keyboard events for the game's GameView (runtime/frameworks).
+extern "C" JNIEXPORT void JNICALL
+Java_com_cyport_android_CyPortJni_nativeMouseMove(JNIEnv* /*env*/, jclass /*clazz*/, jfloat dx, jfloat dy) {
+    cyport::frameworks::push_mouse_move_relative(dx, dy);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_cyport_android_CyPortJni_nativeMouseMoveTo(JNIEnv* /*env*/, jclass /*clazz*/, jfloat nx, jfloat ny) {
+    cyport::frameworks::push_mouse_move_absolute(nx, ny);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_cyport_android_CyPortJni_nativeMouseButton(JNIEnv* /*env*/, jclass /*clazz*/, jint button, jboolean down) {
+    cyport::frameworks::push_mouse_button(static_cast<int>(button), down == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_cyport_android_CyPortJni_nativeMouseScroll(JNIEnv* /*env*/, jclass /*clazz*/, jfloat dx, jfloat dy) {
+    cyport::frameworks::push_mouse_scroll(dx, dy);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_cyport_android_CyPortJni_nativeKey(JNIEnv* /*env*/, jclass /*clazz*/, jint mac_key_code, jboolean down) {
+    cyport::frameworks::push_key(static_cast<uint16_t>(mac_key_code), down == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_cyport_android_CyPortJni_nativeGetCursorMode(JNIEnv* /*env*/, jclass /*clazz*/) {
+    return static_cast<jint>(cyport::frameworks::cursor_mode());
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_cyport_android_CyPortJni_nativeSetAppFocused(JNIEnv* /*env*/, jclass /*clazz*/, jboolean focused) {
     cyport::frameworks::set_app_focused(focused == JNI_TRUE);

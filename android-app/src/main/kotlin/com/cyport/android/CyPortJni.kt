@@ -81,6 +81,31 @@ object CyPortJni {
     @JvmStatic
     external fun nativeSetGamepadState(buttons: Int, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float)
 
+    // Touch scheme -> the game's mouse and keyboard (AppKit events, docs/touch_controls.md).
+    // Relative move in game view points, +dy = down (turns the camera while the game has locked the cursor).
+    @JvmStatic
+    external fun nativeMouseMove(dx: Float, dy: Float)
+
+    // Cursor to a point of the game picture: 0..1, origin top-left.
+    @JvmStatic
+    external fun nativeMouseMoveTo(nx: Float, ny: Float)
+
+    // button: 0 left, 1 right, 2 middle.
+    @JvmStatic
+    external fun nativeMouseButton(button: Int, down: Boolean)
+
+    // Wheel steps, +dy = scroll up.
+    @JvmStatic
+    external fun nativeMouseScroll(dx: Float, dy: Float)
+
+    // macOS virtual key code (MacKeys); Shift / Control / Option are sent as modifier changes.
+    @JvmStatic
+    external fun nativeKey(macKeyCode: Int, down: Boolean)
+
+    // 0 = unknown yet, 1 = cursor free (menus), 2 = cursor locked by the game (gameplay).
+    @JvmStatic
+    external fun nativeGetCursorMode(): Int
+
     // Activity resumed / paused -> game window becomes / resigns key (the game mutes audio in background).
     @JvmStatic
     external fun nativeSetAppFocused(focused: Boolean)

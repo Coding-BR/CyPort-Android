@@ -37,6 +37,8 @@ class GameSettingsPanel(
      *  warm-up run. */
     private val frameGenLaunched: Boolean,
     private val onPadChanged: () -> Unit,
+    /** Opens the on-screen layout editor of the scheme in use (the panel closes). */
+    private val onEditLayout: () -> Unit,
     private val onHudChanged: () -> Unit,
     private val onExit: () -> Unit,
     private val onClosed: () -> Unit,
@@ -387,6 +389,34 @@ class GameSettingsPanel(
 
     private fun buildPad(parent: LinearLayout) {
         section(parent, tr("Touch controls", "Сенсорное управление"))
+        parent.addView(ui.label(tr("Scheme", "Схема"), top = 4))
+        val schemeHint = ui.body("", Cyber.MUTED, 11f)
+        fun hint() {
+            schemeHint.text = if (live.controlScheme == LiveSettings.SCHEME_TOUCH)
+                tr("Touches act as mouse and keyboard: stick = WASD, swipe = look, in menus a tap clicks.",
+                    "Касания работают как мышь и клавиатура: стик = WASD, свайп = обзор, в меню касание = щелчок.")
+            else tr("A virtual Xbox controller.", "Виртуальный геймпад Xbox.")
+        }
+        hint()
+        val (scheme, _) = ui.segmented(LiveSettings.SCHEME_LABELS, live.controlScheme) { i ->
+            live.controlScheme = i
+            live.save(activity)
+            hint()
+            onPadChanged()
+        }
+        parent.addView(scheme)
+        parent.addView(schemeHint)
+        parent.addView(ui.slider(tr("Look sensitivity (touch)", "Чувствительность обзора (касания)"),
+            LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, live.lookSens, { "$it %" },
+            onChange = { v ->
+                live.lookSens = v
+                onPadChanged()
+            },
+            onDone = { live.save(activity) },
+            step = 10,
+        ).first)
+        parent.addView(ui.ghost(tr("Edit layout", "Изменить раскладку"), Cyber.YELLOW) { onEditLayout() },
+            ui.full(View(activity), top = 8))
         parent.addView(ui.toggle(tr("Show", "Показывать"), tr("Off: only the gear button stays on screen.", "Выкл — на экране остаётся только шестерёнка."), live.padEnabled) { on ->
             live.padEnabled = on
             live.save(activity)

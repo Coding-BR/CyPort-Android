@@ -266,6 +266,211 @@ NSNotificationObj* make_notification(void* name, void* object, void* user_info) 
     return n;
 }
 
+// --- AppKit mouse / keyboard events (touch scheme, docs/touch_controls.md) ---
+// The game pumps events itself (0x104eb974c): [NSApp nextEventMatchingMask:~0 untilDate:distantPast ...] until nil,
+// [NSApp sendEvent:] for each. Its GameView (first responder, content view of the GameWindow) implements the
+// handlers and reads only these NSEvent fields (disassembly, 2026-12-03): mouse* / *MouseDragged: locationInWindow,
+// deltaX, deltaY; scrollWheel: scrollingDeltaX / Y; keyDown: / keyUp: keyCode, modifierFlags; flagsChanged: type
+// (== 12), keyCode, modifierFlags (Shift 1<<17 = keys 56 / 60, Control 1<<18 = 59 / 62, Option 1<<19 = 58 / 61,
+// Command 1<<20 = 55, Caps Lock 1<<16 = 57). Coordinates are view points with the origin bottom-left; the view and
+// the window cover the screen the game sees (g_display), and screen = window coordinates.
+enum NSEventType : uint64_t {
+    kEvLeftMouseDown = 1, kEvLeftMouseUp = 2, kEvRightMouseDown = 3, kEvRightMouseUp = 4, kEvMouseMoved = 5,
+    kEvLeftMouseDragged = 6, kEvRightMouseDragged = 7, kEvKeyDown = 10, kEvKeyUp = 11, kEvFlagsChanged = 12,
+    kEvScrollWheel = 22, kEvOtherMouseDown = 25, kEvOtherMouseUp = 26, kEvOtherMouseDragged = 27,
+};
+
+struct NSEventObj : objc::ObjcObject {
+    uint64_t type;
+    double x, y;      // locationInWindow
+    double dx, dy;    // deltaX / deltaY
+    double sdx, sdy;  // scrollingDeltaX / Y
+    uint64_t flags;   // modifierFlags
+    uint16_t key_code;
+    int64_t button;   // buttonNumber
+    double timestamp;
+};
+
+struct PendingInputEvent {
+    uint64_t type = 0;
+    double x = 0.0, y = 0.0, dx = 0.0, dy = 0.0, sdx = 0.0, sdy = 0.0;
+    uint64_t flags = 0;
+    uint16_t key_code = 0;
+    int64_t button = 0;
+};
+
+objc::ObjcClass* g_cls_nsevent = nullptr;
+std::atomic<void*> g_event_view{nullptr};       // -[NSWindow setContentView:]: mouse events go here
+std::atomic<void*> g_first_responder{nullptr};  // -[NSWindow makeFirstResponder:]: key events go here
+std::atomic<int> g_cursor_mode{kCursorUnknown};
+
+std::mutex g_input_mtx;
+std::vector<PendingInputEvent> g_input_queue;  // FIFO, popped from the front (short: coalesced, capped)
+size_t g_input_head = 0;
+double g_cursor_x = -1.0, g_cursor_y = -1.0;   // < 0: not placed yet (centre)
+uint32_t g_mouse_buttons = 0;                  // bit MouseButton
+uint64_t g_modifier_flags = 0;
+constexpr size_t kInputQueueCap = 512;
+std::atomic<uint64_t> g_input_pushed{0}, g_input_delivered{0}, g_input_dropped{0};
+
+double view_w() { return static_cast<double>(g_display.width); }
+double view_h() { return static_cast<double>(g_display.height); }
+
+// Caller holds g_input_mtx.
+void cursor_place_default_locked() {
+    if (g_cursor_x < 0.0) {
+        g_cursor_x = view_w() * 0.5;
+        g_cursor_y = view_h() * 0.5;
+    }
+}
+
+NSPoint current_mouse_location() {
+    std::lock_guard lock(g_input_mtx);
+    cursor_place_default_locked();
+    return {g_cursor_x, g_cursor_y};
+}
+
+double event_timestamp() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Caller holds g_input_mtx. Consecutive moves / scrolls of one kind merge (AppKit coalesces mouse moves too).
+void input_enqueue_locked(const PendingInputEvent& e, bool coalesce) {
+    if (coalesce && g_input_queue.size() > g_input_head) {
+        PendingInputEvent& last = g_input_queue.back();
+        if (last.type == e.type) {
+            last.dx += e.dx;
+            last.dy += e.dy;
+            last.sdx += e.sdx;
+            last.sdy += e.sdy;
+            last.x = e.x;
+            last.y = e.y;
+            last.flags = e.flags;
+            return;
+        }
+    }
+    if (g_input_queue.size() - g_input_head >= kInputQueueCap) {
+        g_input_dropped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (g_input_head > 0 && g_input_head == g_input_queue.size()) {
+        g_input_queue.clear();
+        g_input_head = 0;
+    }
+    g_input_queue.push_back(e);
+    g_input_pushed.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t move_type_locked() {
+    if (g_mouse_buttons & (1u << kMouseLeft)) return kEvLeftMouseDragged;
+    if (g_mouse_buttons & (1u << kMouseRight)) return kEvRightMouseDragged;
+    if (g_mouse_buttons & (1u << kMouseOther)) return kEvOtherMouseDragged;
+    return kEvMouseMoved;
+}
+
+void enqueue_move_locked(double dx, double dy) {
+    PendingInputEvent e;
+    e.type = move_type_locked();
+    e.x = g_cursor_x;
+    e.y = g_cursor_y;
+    e.dx = dx;
+    e.dy = dy;
+    e.flags = g_modifier_flags;
+    e.button = (e.type == kEvRightMouseDragged) ? 1 : (e.type == kEvOtherMouseDragged ? 2 : 0);
+    input_enqueue_locked(e, true);
+}
+
+// The modifier bit of a modifier key code, 0 for any other key.
+uint64_t modifier_bit(uint16_t key) {
+    switch (key) {
+        case 56: case 60: return 1ull << 17;  // Shift (left / right)
+        case 59: case 62: return 1ull << 18;  // Control
+        case 58: case 61: return 1ull << 19;  // Option
+        case 55: case 54: return 1ull << 20;  // Command
+        case 57: return 1ull << 16;           // Caps Lock
+        default: return 0;
+    }
+}
+
+const char* event_selector(uint64_t type) {
+    switch (type) {
+        case kEvLeftMouseDown: return "mouseDown:";
+        case kEvLeftMouseUp: return "mouseUp:";
+        case kEvRightMouseDown: return "rightMouseDown:";
+        case kEvRightMouseUp: return "rightMouseUp:";
+        case kEvMouseMoved: return "mouseMoved:";
+        case kEvLeftMouseDragged: return "mouseDragged:";
+        case kEvRightMouseDragged: return "rightMouseDragged:";
+        case kEvKeyDown: return "keyDown:";
+        case kEvKeyUp: return "keyUp:";
+        case kEvFlagsChanged: return "flagsChanged:";
+        case kEvScrollWheel: return "scrollWheel:";
+        case kEvOtherMouseDown: return "otherMouseDown:";
+        case kEvOtherMouseUp: return "otherMouseUp:";
+        case kEvOtherMouseDragged: return "otherMouseDragged:";
+        default: return nullptr;
+    }
+}
+
+// Next queued event as an NSEvent, nullptr when none matches `mask`. Objects come from a ring that is never freed:
+// the game handles each event inside -sendEvent: and keeps none, so a slot is free again long before it comes round.
+void* input_next_event(uint64_t mask, bool dequeue) {
+    if (!g_cls_nsevent) return nullptr;
+    PendingInputEvent e;
+    {
+        std::lock_guard lock(g_input_mtx);
+        if (g_input_head >= g_input_queue.size()) return nullptr;
+        e = g_input_queue[g_input_head];
+        if (e.type < 64 && !(mask & (1ull << e.type))) return nullptr;
+        if (dequeue) ++g_input_head;
+    }
+    constexpr size_t kRing = 128;
+    static NSEventObj* s_ring[kRing] = {};
+    static size_t s_next = 0;  // main thread only (the game's event pump)
+    NSEventObj*& slot = s_ring[s_next++ % kRing];
+    if (!slot) slot = static_cast<NSEventObj*>(objc::alloc_object(g_cls_nsevent, sizeof(NSEventObj)));
+    slot->type = e.type;
+    slot->x = e.x;
+    slot->y = e.y;
+    slot->dx = e.dx;
+    slot->dy = e.dy;
+    slot->sdx = e.sdx;
+    slot->sdy = e.sdy;
+    slot->flags = e.flags;
+    slot->key_code = e.key_code;
+    slot->button = e.button;
+    slot->timestamp = event_timestamp();
+    return slot;
+}
+
+// -[NSApplication sendEvent:]: what AppKit's window would do with it. Mouse events go to the content view (the
+// GameView fills the window), key events and flagsChanged: to the first responder.
+void nsapp_sendEvent(objc::ObjcObject*, objc::SEL, void* ev) {
+    if (!ev || !g_cls_nsevent || static_cast<objc::ObjcObject*>(ev)->isa != g_cls_nsevent) return;
+    auto* e = static_cast<NSEventObj*>(ev);
+    const char* sel = event_selector(e->type);
+    const bool key = e->type == kEvKeyDown || e->type == kEvKeyUp || e->type == kEvFlagsChanged;
+    void* target = nullptr;
+    if (key) target = g_first_responder.load(std::memory_order_acquire);
+    if (!target || (sel && !object_responds(target, sel))) target = g_event_view.load(std::memory_order_acquire);
+    if (!sel || !target || !object_responds(target, sel)) {
+        static std::atomic<uint32_t> s_logs{0};
+        if (s_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+            CYP_LOGW(kTag, "AppKit sendEvent: type %llu (%s) dropped: no view that implements it (view=%p)",
+                     static_cast<unsigned long long>(e->type), sel ? sel : "?", target);
+        }
+        return;
+    }
+    g_input_delivered.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 40) {
+        CYP_LOGI(kTag, "AppKit event -> %p %s loc=(%.0f,%.0f) d=(%.1f,%.1f) scroll=(%.1f,%.1f) key=%u flags=0x%llx",
+                 target, sel, e->x, e->y, e->dx, e->dy, e->sdx, e->sdy, e->key_code,
+                 static_cast<unsigned long long>(e->flags));
+    }
+    objc::cyp_objc_msgSend(target, objc::register_selector(sel), ev);
+}
+
 // Deliver a notification to NSNotificationCenter observers whose name/object filter matches
 // (empty name / nil object = any). Observers are called on the posting thread, outside the lock.
 size_t post_notification(NSNotificationObj* n) {
@@ -758,9 +963,14 @@ void nsapp_terminate(objc::ObjcObject*, objc::SEL sel, void*) {
     g_should_quit.store(true, std::memory_order_relaxed);
     wake_main_run_loop();
 }
-void* nsapp_nextEventMatchingMask(objc::ObjcObject*, objc::SEL, uint64_t, void*, void*, bool) {
-    tick_run_loop_timers();
-    return nullptr;  // No pending AppKit event yet
+// The game calls this in a loop until nil (0x104eb974c) with untilDate = distantPast: never waits. The run loop
+// sources are serviced once per pump, on the first call (no event handed out since the last nil).
+void* nsapp_nextEventMatchingMask(objc::ObjcObject*, objc::SEL, uint64_t mask, void*, void*, bool dequeue) {
+    static bool s_mid_pump = false;  // main thread only
+    if (!s_mid_pump) tick_run_loop_timers();
+    void* ev = input_next_event(mask, dequeue);
+    s_mid_pump = ev != nullptr;
+    return ev;
 }
 
 // The one screen, its +[NSScreen screens] array and its -deviceDescription are made once and live for ever, as AppKit
@@ -830,8 +1040,23 @@ size_t cg_mode_get_width(void*) { return g_display.width; }
 size_t cg_mode_get_height(void*) { return g_display.height; }
 double cg_mode_get_refresh(void*) { return g_display.refresh_hz; }
 void cg_mode_release(void*) {}
-int cg_associate_mouse(bool) { return 0; }
-int cg_warp_mouse(NSPoint) { return 0; }
+// The GameView's ClipCursor / UnLockCursor: (0x10458ebcc) disassociate the mouse in gameplay (the mouse turns the
+// camera, the cursor stays put) and associate it in menus. The touch scheme reads this to pick its layout.
+int cg_associate_mouse(bool connected) {
+    const int mode = connected ? kCursorFree : kCursorLocked;
+    if (g_cursor_mode.exchange(mode, std::memory_order_acq_rel) != mode) {
+        CYP_LOGI(kTag, "CGAssociateMouseAndMouseCursorPosition(%d): cursor %s", connected ? 1 : 0,
+                 connected ? "free (menu)" : "locked (gameplay)");
+    }
+    return 0;
+}
+// Quartz global display coordinates: origin top-left. The game warps the cursor to the window centre when it locks it.
+int cg_warp_mouse(NSPoint p) {
+    std::lock_guard lock(g_input_mtx);
+    g_cursor_x = std::clamp(p.x, 0.0, view_w());
+    g_cursor_y = std::clamp(view_h() - p.y, 0.0, view_h());
+    return 0;
+}
 
 // --- IOKit / NSLog / Globals ---
 uint32_t g_io_main_port = 0;
@@ -1449,6 +1674,99 @@ VirtualGamepadState current_virtual_gamepad_state() {
     return g_gp_pending;
 }
 
+void push_mouse_move_relative(float dx, float dy) {
+    // A zero move is allowed: the touch scheme sends one now and then so the game re-checks its cursor lock.
+    if (!std::isfinite(dx) || !std::isfinite(dy)) return;
+    {
+        std::lock_guard lock(g_input_mtx);
+        cursor_place_default_locked();
+        // Locked (gameplay): the cursor stays where the game warped it, only the deltas count.
+        if (g_cursor_mode.load(std::memory_order_relaxed) != kCursorLocked) {
+            g_cursor_x = std::clamp(g_cursor_x + dx, 0.0, view_w());
+            g_cursor_y = std::clamp(g_cursor_y - dy, 0.0, view_h());
+        }
+        enqueue_move_locked(dx, dy);
+    }
+    wake_main_run_loop();
+}
+
+void push_mouse_move_absolute(float nx, float ny) {
+    if (!std::isfinite(nx) || !std::isfinite(ny)) return;
+    {
+        std::lock_guard lock(g_input_mtx);
+        cursor_place_default_locked();
+        const double x = std::clamp(static_cast<double>(nx), 0.0, 1.0) * view_w();
+        const double y = (1.0 - std::clamp(static_cast<double>(ny), 0.0, 1.0)) * view_h();
+        const double dx = x - g_cursor_x, dy = g_cursor_y - y;  // deltaY: + = down
+        g_cursor_x = x;
+        g_cursor_y = y;
+        enqueue_move_locked(dx, dy);
+    }
+    wake_main_run_loop();
+}
+
+void push_mouse_button(int button, bool down) {
+    if (button < kMouseLeft || button > kMouseOther) return;
+    {
+        std::lock_guard lock(g_input_mtx);
+        cursor_place_default_locked();
+        const uint32_t bit = 1u << button;
+        if (((g_mouse_buttons & bit) != 0) == down) return;
+        g_mouse_buttons = down ? (g_mouse_buttons | bit) : (g_mouse_buttons & ~bit);
+        PendingInputEvent e;
+        static constexpr uint64_t kDown[3] = {kEvLeftMouseDown, kEvRightMouseDown, kEvOtherMouseDown};
+        static constexpr uint64_t kUp[3] = {kEvLeftMouseUp, kEvRightMouseUp, kEvOtherMouseUp};
+        e.type = down ? kDown[button] : kUp[button];
+        e.x = g_cursor_x;
+        e.y = g_cursor_y;
+        e.flags = g_modifier_flags;
+        e.button = button;
+        input_enqueue_locked(e, false);
+    }
+    wake_main_run_loop();
+}
+
+void push_mouse_scroll(float dx, float dy) {
+    if (!std::isfinite(dx) || !std::isfinite(dy) || (dx == 0.0f && dy == 0.0f)) return;
+    {
+        std::lock_guard lock(g_input_mtx);
+        cursor_place_default_locked();
+        PendingInputEvent e;
+        e.type = kEvScrollWheel;
+        e.x = g_cursor_x;
+        e.y = g_cursor_y;
+        e.sdx = dx;
+        e.sdy = dy;
+        e.flags = g_modifier_flags;
+        input_enqueue_locked(e, true);
+    }
+    wake_main_run_loop();
+}
+
+void push_key(uint16_t key, bool down) {
+    {
+        std::lock_guard lock(g_input_mtx);
+        cursor_place_default_locked();
+        PendingInputEvent e;
+        e.x = g_cursor_x;
+        e.y = g_cursor_y;
+        e.key_code = key;
+        if (const uint64_t bit = modifier_bit(key)) {
+            const uint64_t flags = down ? (g_modifier_flags | bit) : (g_modifier_flags & ~bit);
+            if (flags == g_modifier_flags) return;
+            g_modifier_flags = flags;
+            e.type = kEvFlagsChanged;
+        } else {
+            e.type = down ? kEvKeyDown : kEvKeyUp;
+        }
+        e.flags = g_modifier_flags;
+        input_enqueue_locked(e, false);
+    }
+    wake_main_run_loop();
+}
+
+int cursor_mode() { return g_cursor_mode.load(std::memory_order_acquire); }
+
 void set_display_config(const DisplayConfig& cfg) { g_display = cfg; }
 DisplayConfig get_display_config() { return g_display; }
 void set_app_paths(const std::string& bundle_dir, const std::string& docs_dir) {
@@ -1664,7 +1982,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(g_cls_nsapp, "mainWindow", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return s_main_win; }));
         objc::register_method(g_cls_nsapp, "keyWindow", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return s_main_win; }));
         objc::register_method(g_cls_nsapp, "setMainMenu:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
-        objc::register_method(g_cls_nsapp, "sendEvent:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*) {}));
+        objc::register_method(g_cls_nsapp, "sendEvent:", reinterpret_cast<objc::IMP>(&nsapp_sendEvent));
     }
     g_shared_app = objc::alloc_object(g_cls_nsapp, sizeof(objc::ObjcObject));
 
@@ -1754,6 +2072,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         std::lock_guard lock(AppKitState::mtx());
         AppKitState::windows()[w].content_view = v;
         if (v) AppKitState::views()[v].window = w;
+        if (v) g_event_view.store(v, std::memory_order_release);
     }));
     objc::register_method(g_cls_nswindow, "contentView", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> void* {
         if (!w) return nullptr;
@@ -1810,6 +2129,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
     objc::register_method(g_cls_nswindow, "makeFirstResponder:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void* r) -> bool {
         if (w) { std::lock_guard lock(AppKitState::mtx()); AppKitState::windows()[w].first_responder = r; }
+        g_first_responder.store(r, std::memory_order_release);
         return true;
     }));
     objc::register_method(g_cls_nswindow, "firstResponder", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> void* {
@@ -2331,11 +2651,66 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }
     objc::register_method(g_cls_nscursor, "initWithImage:hotSpot:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void*, NSPoint) -> void* { return self; }));
     if (auto* cls_ev = objc::lookup_class("NSEvent")) {
+        // Screen coordinates = window coordinates here (the window covers the screen); centre until a touch moves it.
         objc::register_class_method(cls_ev, "mouseLocation", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) -> NSPoint {
-            return {g_display.width * 0.5, g_display.height * 0.5};
+            return current_mouse_location();
         }));
         objc::register_class_method(cls_ev, "setMouseCoalescingEnabled:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, bool) {}));
+        // Events made by input_next_event (touch scheme). The game's handlers read type, locationInWindow, deltaX / Y,
+        // scrollingDeltaX / Y, modifierFlags and keyCode; the rest is what AppKit reports for a plain mouse / key.
+        g_cls_nsevent = cls_ev;
+        objc::register_method(cls_ev, "type", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> uint64_t { return e ? e->type : 0; }));
+        objc::register_method(cls_ev, "locationInWindow", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> NSPoint {
+            return e ? NSPoint{e->x, e->y} : NSPoint{0.0, 0.0};
+        }));
+        objc::register_method(cls_ev, "deltaX", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->dx : 0.0; }));
+        objc::register_method(cls_ev, "deltaY", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->dy : 0.0; }));
+        objc::register_method(cls_ev, "deltaZ", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> double { return 0.0; }));
+        objc::register_method(cls_ev, "scrollingDeltaX", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->sdx : 0.0; }));
+        objc::register_method(cls_ev, "scrollingDeltaY", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->sdy : 0.0; }));
+        // A wheel mouse (line steps), not a trackpad.
+        objc::register_method(cls_ev, "hasPreciseScrollingDeltas", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> bool { return false; }));
+        objc::register_method(cls_ev, "isDirectionInvertedFromDevice", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> bool { return false; }));
+        objc::register_method(cls_ev, "phase", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> uint64_t { return 0; }));
+        objc::register_method(cls_ev, "momentumPhase", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> uint64_t { return 0; }));
+        objc::register_method(cls_ev, "modifierFlags", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> uint64_t { return e ? e->flags : 0; }));
+        objc::register_method(cls_ev, "keyCode", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> uint16_t { return e ? e->key_code : 0; }));
+        objc::register_method(cls_ev, "isARepeat", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> bool { return false; }));
+        objc::register_method(cls_ev, "buttonNumber", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> int64_t { return e ? e->button : 0; }));
+        objc::register_method(cls_ev, "clickCount", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> int64_t { return 1; }));
+        objc::register_method(cls_ev, "pressure", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> float { return 1.0f; }));
+        objc::register_method(cls_ev, "subtype", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> int16_t { return 0; }));
+        objc::register_method(cls_ev, "timestamp", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> double { return e ? e->timestamp : 0.0; }));
+        objc::register_method(cls_ev, "windowNumber", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> int64_t { return 1; }));
+        objc::register_method(cls_ev, "window", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> void* {
+            return g_key_window.load(std::memory_order_acquire);
+        }));
+        // Text is not typed through these events (no IME): -characters is an empty string.
+        objc::register_method(cls_ev, "characters", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> void* {
+            static void* const s_empty = make_nsstring("");
+            return s_empty;
+        }));
+        objc::register_method(cls_ev, "charactersIgnoringModifiers", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> void* {
+            static void* const s_empty = make_nsstring("");
+            return s_empty;
+        }));
     }
+    // NSCursor: the game sets its own cursor images (initWithImage:hotSpot: + -set); there is no system cursor on
+    // Android, so they are accepted and not drawn. +currentCursor is one constant object.
+    objc::register_class_method(g_cls_nscursor, "currentCursor", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        static objc::ObjcObject* const s_cursor = objc::alloc_object(c, sizeof(objc::ObjcObject));
+        return s_cursor;
+    }));
+    objc::register_class_method(g_cls_nscursor, "arrowCursor", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+        static objc::ObjcObject* const s_cursor = objc::alloc_object(c, sizeof(objc::ObjcObject));
+        return s_cursor;
+    }));
+    objc::register_method(g_cls_nscursor, "set", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) {}));
+    objc::register_class_method(g_cls_nscursor, "hide", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) {}));
+    objc::register_class_method(g_cls_nscursor, "unhide", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) {}));
+    // -[GameView keyDown:] hands text-input keys to [self inputContext] handleEvent:. No IME here: nil (the
+    // message to nil does nothing), keys still reach the engine through keyDown: itself.
+    objc::register_method(g_cls_nsview, "inputContext", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return nullptr; }));
     if (auto* cls_mx = objc::lookup_class("MXMetricManager")) {
         objc::register_class_method(cls_mx, "sharedManager", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             static objc::ObjcObject* mgr = objc::alloc_object(c, sizeof(objc::ObjcObject));

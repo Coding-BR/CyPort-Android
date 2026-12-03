@@ -123,6 +123,42 @@ struct SubmittedBreadcrumbs {
 std::array<SubmittedBreadcrumbs, 64> g_submit_bc;  // guarded by g_trace_mtx, indexed by submit_no
 std::unordered_map<const void*, std::string> g_pass_trace;  // render encoder -> PSOs bound in the pass
 
+// Per-draw breadcrumbs (forensic mode, drivers with VK_AMD_buffer_marker; 2026-12-03). vkCmdFillBuffer is not allowed
+// inside a render pass, so the unit breadcrumbs above end at the pass: they name a pass, not the draw. The friend's
+// AYN Odin3 (Adreno 830) lost the device in a cascaded shadow pass of 177-528 draws on both drivers, and the pass
+// binds too many pipelines to blame one. vkCmdWriteBufferMarkerAMD is allowed inside a render pass: after every draw
+// the GPU writes the draw's sequence number into its slot once all earlier work has finished (BOTTOM_OF_PIPE; Turnip
+// waits for RB_DONE_TS). Each render-pass breadcrumb keeps its draws in recording order (a parallel encoder's
+// sub-encoders in creation order, which is how vkCmdExecuteCommands runs them). After DEVICE_LOST the dump names the
+// first draw of the suspect pass whose marker never landed, with the buffers it was given and whether they still
+// exist (a freed buffer = use after free). Turnip renders in sysmem by default; in GMEM a pass replays its draws per
+// tile, so a landed marker would only mean "done in some tile".
+constexpr uint32_t kDrawBcSlots = 65536;
+bool g_draw_bc_on = false;  // set with g_draw_bc_buf (ensure_bindless_infra): forensic mode + VK_AMD_buffer_marker
+vk::VkAllocatedBuffer g_draw_bc_buf{};
+std::atomic<uint32_t> g_draw_bc_seq{0};
+struct DrawBcBuf {
+    uint8_t stage = 0;  // 0 vertex, 1 fragment
+    uint8_t slot = 0;   // [[buffer(n)]]
+    uint64_t base = 0;  // device address of the bound MTLBuffer (args ring for set*Bytes)
+    uint64_t addr = 0;  // address the shader gets (base + offset)
+};
+struct DrawBcInfo {
+    std::string desc;  // kind, pipeline, counts
+    uint64_t frame = 0;
+    std::vector<DrawBcBuf> bufs;
+    uint64_t ib_base = 0, ib_size = 0, ib_off = 0, ib_count = 0;  // indexed draws: index buffer and range
+    uint32_t ib_type_bytes = 0;
+    int64_t base_vertex = 0;
+};
+std::mutex g_draw_bc_mtx;
+std::vector<DrawBcInfo>* g_draw_bc_info = nullptr;           // kDrawBcSlots entries, guarded by g_draw_bc_mtx
+std::array<std::vector<uint32_t>, kBcSlots> g_bc_pass_draws;  // render-pass breadcrumb -> its draws (g_trace_mtx)
+// Defined with the buffer-range registry (metal_runtime_core_state.inl).
+std::string describe_draw_buffer(uint64_t base, uint64_t addr);
+std::string describe_index_range(uint64_t ib_base, uint64_t ib_off, uint64_t count, uint32_t type_bytes,
+                                 int64_t base_vertex);
+
 void trace_submit(CypMTLCommandBuffer* cb, uint64_t frame) {
     std::string own = take_cb_trace(cb);
     std::lock_guard lock(g_trace_mtx);
@@ -782,7 +818,9 @@ bool bc_wanted(const CypMTLCommandBuffer* cb) {
 
 // Caller holds g_vk_cmd_mtx. In forensic mode it has recorded a barrier ordering the previous work before TRANSFER
 // (bc_barrier_needed()). `owner` is the CypMTLCommandBuffer that `cmd` belongs to (the key trace_submit uses).
-uint32_t breadcrumb(const void* owner, VkCommandBuffer cmd, std::string desc, uint64_t indirect_addr = 0) {
+// `draws`: a render pass's per-draw breadcrumbs (taken; null for other units).
+uint32_t breadcrumb(const void* owner, VkCommandBuffer cmd, std::string desc, uint64_t indirect_addr = 0,
+                    std::vector<uint32_t>* draws = nullptr) {
     if (cmd == VK_NULL_HANDLE || !bc_wanted(static_cast<const CypMTLCommandBuffer*>(owner))) return 0;
     uint32_t seq = g_bc_seq.fetch_add(1, std::memory_order_relaxed) + 1;
     if (seq == 0) seq = g_bc_seq.fetch_add(1, std::memory_order_relaxed) + 1;  // 0 means "never written"
@@ -791,6 +829,11 @@ uint32_t breadcrumb(const void* owner, VkCommandBuffer cmd, std::string desc, ui
         g_bc_desc[seq % kBcSlots] = std::move(desc);
         g_bc_indirect_addr[seq % kBcSlots] = indirect_addr;
         g_cb_bc[owner].push_back(seq);
+        if (draws) {
+            g_bc_pass_draws[seq % kBcSlots] = std::move(*draws);
+        } else if (g_draw_bc_on) {
+            g_bc_pass_draws[seq % kBcSlots].clear();  // the slot's previous owner was another unit
+        }
     }
     if (g_bc_forensic) {
         vkCmdFillBuffer(cmd, g_breadcrumb_buf.buffer, static_cast<VkDeviceSize>(seq % kBcSlots) * 4, 4, seq);
@@ -828,6 +871,55 @@ std::string breadcrumb_stage_tag(const std::string& tok, const char* stage) {
 // Set once a suspect was picked while the GPU was still stuck (5 s watchdog). The DEVICE_LOST dump that usually
 // follows seconds later sees a window of newer submissions that never started and must not blame those.
 std::atomic<bool> g_bc_hang_dumped{false};
+
+// Per-draw breadcrumbs of the suspect render pass `pass_seq` (caller holds g_trace_mtx): which draw did not finish,
+// and the buffers that draw and the next one were given.
+void dump_pass_draws(uint32_t pass_seq) {
+    if (!g_draw_bc_on || !g_draw_bc_buf.mapped || !g_draw_bc_info) return;
+    const std::vector<uint32_t>& draws = g_bc_pass_draws[pass_seq % kBcSlots];
+    if (draws.empty()) {
+        CYP_LOGE("CYP_MTL", "  per-draw breadcrumbs: none recorded for #%u", pass_seq);
+        return;
+    }
+    const auto* slots = static_cast<const uint32_t*>(g_draw_bc_buf.mapped);
+    const uint32_t issued = g_draw_bc_seq.load(std::memory_order_relaxed);
+    auto landed = [&](uint32_t s) {
+        return issued - s >= kDrawBcSlots || __atomic_load_n(&slots[s % kDrawBcSlots], __ATOMIC_ACQUIRE) == s;
+    };
+    size_t done = 0, first_open = draws.size();
+    for (size_t k = 0; k < draws.size(); ++k) {
+        if (landed(draws[k])) {
+            ++done;
+        } else if (first_open == draws.size()) {
+            first_open = k;
+        }
+    }
+    CYP_LOGE("CYP_MTL", "  per-draw breadcrumbs of #%u: %zu draws, %zu finished", pass_seq, draws.size(), done);
+    if (first_open == draws.size()) {
+        CYP_LOGE("CYP_MTL", "  every draw of the pass finished: the fault is in the end of the pass (attachment store, "
+                 "layout change) or in work overlapping it");
+        return;
+    }
+    std::lock_guard dlock(g_draw_bc_mtx);
+    const size_t from = first_open > 3 ? first_open - 3 : 0;
+    const size_t to = std::min(draws.size(), first_open + 4);
+    for (size_t k = from; k < to; ++k) {
+        const uint32_t s = draws[k];
+        const DrawBcInfo& in = (*g_draw_bc_info)[s % kDrawBcSlots];
+        CYP_LOGE("CYP_MTL", "  %s draw %zu of %zu (#%u, frame %llu): %s",
+                 k == first_open ? "FIRST UNFINISHED" : (landed(s) ? "finished        " : "not finished    "), k + 1,
+                 draws.size(), s, static_cast<unsigned long long>(in.frame), in.desc.c_str());
+        if (k < first_open || k > first_open + 1) continue;  // buffers: the first unfinished draw and the one after it
+        if (in.ib_type_bytes) {
+            CYP_LOGE("CYP_MTL", "      index buffer: %s",
+                     describe_index_range(in.ib_base, in.ib_off, in.ib_count, in.ib_type_bytes, in.base_vertex).c_str());
+        }
+        for (const DrawBcBuf& b : in.bufs) {
+            CYP_LOGE("CYP_MTL", "      %s buffer(%u): %s", b.stage ? "fragment" : "vertex", b.slot,
+                     describe_draw_buffer(b.base, b.addr).c_str());
+        }
+    }
+}
 
 void dump_breadcrumbs(bool from_hang_watchdog = false) {
     if (!g_breadcrumb_buf.mapped) return;
@@ -894,6 +986,12 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
         const uint64_t ia = g_bc_indirect_addr[s % kBcSlots];
         CYP_LOGE("CYP_MTL", "  %s #%u: %s%s", k == sus_idx ? "SUSPECT  " : (landed(s) ? "completed" : "pending  "), s,
                  g_bc_desc[s % kBcSlots].c_str(), ia ? (" " + describe_indirect_args(ia)).c_str() : "");
+    }
+    if (g_bc_desc[seqs[sus_idx] % kBcSlots].rfind("render pass", 0) == 0) {
+        dump_pass_draws(seqs[sus_idx]);
+    } else if (g_draw_bc_on && sus_idx + 1 < seqs.size() &&
+               g_bc_desc[seqs[sus_idx + 1] % kBcSlots].rfind("render pass", 0) == 0) {
+        dump_pass_draws(seqs[sus_idx + 1]);  // a pass right after an unfinished non-draw unit
     }
     if (window_untouched) {
         CYP_LOGE("CYP_MTL", "  none of these %llu command buffers started: the stuck work is older than the breadcrumb "

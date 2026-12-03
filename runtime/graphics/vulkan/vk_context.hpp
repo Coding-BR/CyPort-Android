@@ -311,9 +311,27 @@ public:
     // VK_KHR_pipeline_executable_properties enabled: pipelines created with
     // VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR report the driver's compile statistics.
     bool supports_executable_stats() const { return has_exec_props_; }
+    // VK_AMD_buffer_marker enabled: vkCmdWriteBufferMarkerAMD, allowed inside a render pass (null when not enabled).
+    PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker() const { return write_buffer_marker_; }
     // The driver the runtime was developed against (Mesa Turnip). Used only to leave its shaders exactly as they
     // are where another driver needs something requested explicitly.
     bool is_mesa_turnip() const { return driver_is_turnip_; }
+
+    // Wave width of translated shaders. The translator models Metal's 32-lane SIMD-groups as the two halves of a
+    // 64-lane wave (air_lower_builtins.cpp, var_sg_lane: ballot words x / y, cluster reads of lanes 0-31 / 32-63).
+    // Adreno 8xx runs only 64-lane waves; Adreno 6xx / 7xx can also run 128 (Turnip then reports subgroupSize 128
+    // and compiles every fragment / compute shader for SubgroupSize 128), which breaks that model on lanes 64-127.
+    static constexpr uint32_t kTranslatorWave = 64;
+    // VkPipelineShaderStageRequiredSubgroupSizeCreateInfo (requiredSubgroupSize 64) for a translated shader of
+    // `stage`, or nullptr when the stage already runs 64-lane waves only or the device cannot be asked.
+    const void* wave64_stage_pnext(VkShaderStageFlagBits stage) const {
+        return (wave64_pinned_stages_ & stage) ? &wave64_info_ : nullptr;
+    }
+    // Most invocations of a compute workgroup with the wave pinned to 64 (maxComputeWorkgroupSubgroups * 64), 0 = no
+    // extra limit.
+    uint32_t wave64_max_invocations() const { return wave64_max_invocations_; }
+    // Subgroup size the translated fragment / compute shaders see: 64 when native or pinned, else the device's.
+    uint32_t translated_subgroup_size() const { return translated_subgroup_size_; }
     // "VS[mwpc=4 ic=2310 ...] Binning VS[...] FS[...]": every executable of `pipe` with its statistics, names
     // shortened to the initials of their words (the full names are logged once, as a legend). Empty when the
     // extension is off or the pipeline has no statistics.
@@ -394,10 +412,17 @@ private:
     bool has_headless_ = false;
     bool has_device_fault_ = false;
     bool has_exec_props_ = false;
+    bool has_buffer_marker_ = false;
+    PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker_ = nullptr;
     bool ray_query_requested_ = false;
     bool has_ray_query_ = false;
     uint32_t accel_scratch_align_ = 1;
     bool driver_is_turnip_ = false;
+    VkShaderStageFlags wave64_pinned_stages_ = 0;
+    uint32_t wave64_max_invocations_ = 0;
+    uint32_t translated_subgroup_size_ = kTranslatorWave;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave64_info_{
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, kTranslatorWave};
     std::atomic<bool> exec_legend_logged_{false};
     std::atomic<uint64_t> mem_buffers_{0}, mem_buffers_mapped_{0}, mem_images_{0}, mem_heaps_{0}, mem_heaps_mapped_{0};
     std::atomic<uint64_t> mem_pool_blocks_{0}, mem_pool_used_{0}, img_dedicated_pref_{0};

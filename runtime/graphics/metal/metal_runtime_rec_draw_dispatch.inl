@@ -4,6 +4,54 @@
 // so everything above in metal_runtime.cpp and its earlier parts is visible here (docs/runtime-audit.md,
 // phase 5: split without changing the compiled code).
 
+// Per-draw breadcrumb (g_draw_bc_on, see metal_runtime_diag_gpu.inl): right after the draw command, under the
+// recording lock of enc->rec. Records what the dump needs to name the draw (pipeline, counts, the vertex / fragment
+// buffer arguments and the index range) and has the GPU write the draw's number once everything before it finished.
+// `ib` null for non-indexed draws.
+void draw_breadcrumb_locked(CypMTLRenderCommandEncoder* enc, const char* kind, uint64_t count, uint64_t inst,
+                            int64_t base_vertex, uint64_t first, const CypMTLBuffer* ib, uint64_t ib_off,
+                            uint32_t ib_type_bytes) {
+    if (!g_draw_bc_on || !enc->cmd_buf || !bc_wanted(enc->cmd_buf)) return;
+    const PFN_vkCmdWriteBufferMarkerAMD mark = g_vk->write_buffer_marker();
+    if (!mark) return;
+    uint32_t seq = g_draw_bc_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (seq == 0) seq = g_draw_bc_seq.fetch_add(1, std::memory_order_relaxed) + 1;  // 0 means "never written"
+    DrawBcInfo info;
+    {
+        const CypMTLRenderPipelineState* pso = enc->active_pso;
+        char d[224];
+        std::snprintf(d, sizeof(d), "%s %s+%s count=%llu inst=%llu %s=%lld%s", kind,
+                      pso ? trace_fn_tag(pso->vertex_fn).c_str() : "-", pso ? trace_fn_tag(pso->fragment_fn).c_str() : "-",
+                      static_cast<unsigned long long>(count), static_cast<unsigned long long>(inst),
+                      ib ? "baseVertex" : "vertexStart", static_cast<long long>(ib ? base_vertex : static_cast<int64_t>(first)),
+                      pso && !pso->rasterization_enabled ? " (no raster)" : "");
+        info.desc = d;
+    }
+    info.frame = g_present_count.load(std::memory_order_relaxed);
+    for (uint8_t i = 0; i < 32; ++i) {
+        if (enc->vs_args.buffers[i]) info.bufs.push_back({0, i, enc->vs_buf_base[i], enc->vs_args.buffers[i]});
+    }
+    for (uint8_t i = 0; i < 32; ++i) {
+        if (enc->fs_args.buffers[i]) info.bufs.push_back({1, i, enc->fs_buf_base[i], enc->fs_args.buffers[i]});
+    }
+    if (ib) {
+        info.ib_base = ib->vk_buf.device_address;
+        info.ib_size = ib->vk_buf.size;
+        info.ib_off = ib_off;
+        info.ib_count = count;
+        info.ib_type_bytes = ib_type_bytes;
+        info.base_vertex = base_vertex;
+    }
+    {
+        std::lock_guard lock(g_draw_bc_mtx);
+        (*g_draw_bc_info)[seq % kDrawBcSlots] = std::move(info);
+    }
+    mark(enc->rec->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_draw_bc_buf.buffer,
+         static_cast<VkDeviceSize>(seq % kDrawBcSlots) * 4, seq);
+    if (!enc->bc_draws) enc->bc_draws = new std::vector<uint32_t>();
+    enc->bc_draws->push_back(seq);
+}
+
 void enc_draw_primitives_impl(
     CypMTLRenderCommandEncoder* enc,
     uint64_t prim,
@@ -31,6 +79,7 @@ void enc_draw_primitives_impl(
         vkCmdDraw(enc->rec->cmd, static_cast<uint32_t>(vcount),
                   static_cast<uint32_t>(std::max<uint64_t>(1, inst_count)),
                   static_cast<uint32_t>(vstart), static_cast<uint32_t>(base_inst));
+        draw_breadcrumb_locked(enc, "draw", vcount, std::max<uint64_t>(1, inst_count), 0, vstart, nullptr, 0, 0);
     }
     ++enc->prof_draws;  // added to g_total_draw_count when the pass ends (enc_end_encoding)
     enc->prof_verts += vcount * std::max<uint64_t>(1, inst_count);
@@ -98,6 +147,8 @@ void enc_draw_indexed_impl(
         vkCmdDrawIndexed(enc->rec->cmd, static_cast<uint32_t>(idx_count),
                          static_cast<uint32_t>(std::max<uint64_t>(1, inst_count)),
                          0, static_cast<int32_t>(base_vertex), static_cast<uint32_t>(base_inst));
+        draw_breadcrumb_locked(enc, "drawIndexed", idx_count, std::max<uint64_t>(1, inst_count), base_vertex, 0, idx_buf,
+                               idx_off, vk_it == VK_INDEX_TYPE_UINT16 ? 2u : 4u);
     }
     ++enc->prof_draws;  // added to g_total_draw_count when the pass ends (enc_end_encoding)
     enc->prof_verts += idx_count * std::max<uint64_t>(1, inst_count);
@@ -178,7 +229,8 @@ void enc_end_encoding(CypMTLRenderCommandEncoder* enc, objc::SEL) {
                     pass_desc.insert(rb == std::string::npos ? pass_desc.size() : rb + 1, st);
                 }
                 breadcrumb(enc->cmd_buf, enc->cmd_buf->cmd,
-                           "render pass: " + (pass_desc.empty() ? std::string("(no draws)") : pass_desc));
+                           "render pass: " + (pass_desc.empty() ? std::string("(no draws)") : pass_desc), 0,
+                           enc->bc_draws);
             }
         };
         // Frame-probe pass, after end_pass: the probe's shared staging / readback state needs the exclusive lock.
@@ -216,6 +268,12 @@ void enc_end_encoding(CypMTLRenderCommandEncoder* enc, objc::SEL) {
                 RecGuard rg(enc->cmd_buf);
                 end_pass();
             }
+        }
+        // Per-draw breadcrumbs: the pass breadcrumb took the list's contents. A sub-encoder keeps its list until the
+        // parallel encoder ends and appends it to the root's.
+        if (!enc->parallel_child) {
+            delete enc->bc_draws;
+            enc->bc_draws = nullptr;
         }
         enc->in_render_pass = false;
     }

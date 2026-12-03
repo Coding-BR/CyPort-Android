@@ -153,11 +153,13 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     vkGetPhysicalDeviceMemoryProperties(physical_device_, &mem_props_);
     max_sampler_aniso_ = props.limits.maxSamplerAnisotropy;
     buffer_image_granularity_ = std::max<VkDeviceSize>(1, props.limits.bufferImageGranularity);
-    CYP_LOGI(kTag, "Selected GPU: %s (api %u.%u.%u)",
+    // vendorID / deviceID: on Turnip the deviceID carries the chip id (0x44030000 Adreno 825 = A8xx gen1;
+    // 0x44030a20 829 / 0x44050a31 840 = gen2; docs/device_compat.md), which tells the GPU generation apart.
+    CYP_LOGI(kTag, "Selected GPU: %s (api %u.%u.%u) vendorID 0x%x deviceID 0x%x",
              props.deviceName,
              VK_VERSION_MAJOR(props.apiVersion),
              VK_VERSION_MINOR(props.apiVersion),
-             VK_VERSION_PATCH(props.apiVersion));
+             VK_VERSION_PATCH(props.apiVersion), props.vendorID, props.deviceID);
     device::set_gpu_identity(props.vendorID, props.deviceID, props.deviceName);
     {
         // Which memory a CPU-visible buffer gets (find_memory_type takes the first type that has the flags). Turnip
@@ -262,6 +264,13 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     if (avail_set.count(VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME)) {
         dev_exts.push_back(VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME);
     }
+    // VK_AMD_buffer_marker (Turnip has it, the Qualcomm driver does not): the only buffer write a command buffer may
+    // record INSIDE a render pass. Forensic GPU breadcrumbs use it to mark every draw (draw_breadcrumb, metal
+    // runtime); enabling it changes nothing else.
+    if (avail_set.count(VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) {
+        dev_exts.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+        has_buffer_marker_ = true;
+    }
 
     VkPhysicalDeviceVulkan12Features vk12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan13Features vk13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
@@ -309,6 +318,46 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
 
     has_dynamic_rendering_ = (vk13.dynamicRendering == VK_TRUE);
     has_bda_ = (vk12.bufferDeviceAddress == VK_TRUE);
+
+    {
+        // Wave width of translated shaders (kTranslatorWave, vk_context.hpp). Adreno 8xx: 64 only (min == max ==
+        // 64), nothing to do. Adreno 6xx / 7xx: 64 or 128; Turnip reports subgroupSize 128 and, without a required
+        // size, compiles fragment / compute shaders for SubgroupSize 128 (Mesa tu_shader_key_subgroup_size: api
+        // wavesize DOUBLE_ONLY), so the two-cluster SIMD-group model reads the wrong lanes (artifacts, garbage per
+        // pixel). VK_EXT_subgroup_size_control (core in 1.3) pins those stages to 64 per pipeline.
+        const bool has13 = props.apiVersion >= VK_API_VERSION_1_3;
+        VkPhysicalDeviceSubgroupProperties sgp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+        VkPhysicalDeviceProperties2 sp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        sp2.pNext = &sgp;
+        if (has13) sgp.pNext = &p13;
+        vkGetPhysicalDeviceProperties2(physical_device_, &sp2);
+        const uint32_t min_sg = has13 ? p13.minSubgroupSize : sgp.subgroupSize;
+        const uint32_t max_sg = has13 ? p13.maxSubgroupSize : sgp.subgroupSize;
+        constexpr VkShaderStageFlags kNeed = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+        // SPIR-V 1.5 without ALLOW_VARYING_SUBGROUP_SIZE: SubgroupSize equals the reported subgroupSize, so a
+        // device reporting 64 already gives the translator its 64-lane wave.
+        const bool native64 = sgp.subgroupSize == kTranslatorWave;
+        const bool can_pin = has13 && vk13.subgroupSizeControl && min_sg <= kTranslatorWave &&
+                             kTranslatorWave <= max_sg;
+        if (!native64 && can_pin) wave64_pinned_stages_ = p13.requiredSubgroupSizeStages & kNeed;
+        if ((wave64_pinned_stages_ & VK_SHADER_STAGE_COMPUTE_BIT) && p13.maxComputeWorkgroupSubgroups) {
+            wave64_max_invocations_ = p13.maxComputeWorkgroupSubgroups * kTranslatorWave;
+        }
+        const bool all64 = native64 || (wave64_pinned_stages_ & kNeed) == kNeed;
+        translated_subgroup_size_ = all64 ? kTranslatorWave : sgp.subgroupSize;
+        CYP_LOGI(kTag, "Wave size: subgroupSize %u (min %u, max %u, required-size stages 0x%x, %u subgroups per "
+                 "workgroup) -> translated shaders %s", sgp.subgroupSize, min_sg, max_sg,
+                 has13 ? p13.requiredSubgroupSizeStages : 0u, has13 ? p13.maxComputeWorkgroupSubgroups : 0u,
+                 native64 ? "run 64-lane waves natively"
+                          : (all64 ? "pinned to 64 lanes (fragment + compute)" : "NOT at 64 lanes"));
+        if (!all64) {
+            CYP_LOGE(kTag, "Wave size: fragment / compute shaders run %u-lane waves here (pinned stages 0x%x, "
+                     "subgroupSizeControl %u); SIMD-group operations of translated shaders assume 64 and will read "
+                     "wrong lanes (artifacts)", sgp.subgroupSize, wave64_pinned_stages_,
+                     has13 ? vk13.subgroupSizeControl : 0u);
+        }
+    }
 
     // Enable supported subset cleanly
     VkPhysicalDeviceFeatures2 enable_feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -382,6 +431,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     VkPhysicalDeviceVulkan13Features en13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     en13.dynamicRendering = vk13.dynamicRendering;
     en13.synchronization2 = vk13.synchronization2;
+    en13.subgroupSizeControl = wave64_pinned_stages_ ? VK_TRUE : VK_FALSE;  // wave size pin (see above)
     // Out-of-bounds image reads/writes (e.g. a shader writing a full-size grid into a 1x1 fallback
     // descriptor) become well defined instead of faulting the GPU.
     en13.robustImageAccess = vk13.robustImageAccess;
@@ -421,9 +471,10 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         dev_exts.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
         has_exec_props_ = true;
     }
-    CYP_LOGI(kTag, "VK_EXT_device_fault: available=%u deviceFault=%u | dynDepthClamp=%u | pipelineExecutableInfo=%u",
+    CYP_LOGI(kTag, "VK_EXT_device_fault: available=%u deviceFault=%u | dynDepthClamp=%u | pipelineExecutableInfo=%u | "
+             "bufferMarker=%u (per-draw breadcrumbs)",
              fault_ext ? 1u : 0u, fault_ext ? fault_feat.deviceFault : 0u, has_dyn_depth_clamp_ ? 1u : 0u,
-             has_exec_props_ ? 1u : 0u);
+             has_exec_props_ ? 1u : 0u, has_buffer_marker_ ? 1u : 0u);
     VkPhysicalDeviceAccelerationStructureFeaturesKHR en_as{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
     VkPhysicalDeviceRayQueryFeaturesKHR en_rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
@@ -485,6 +536,15 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
                      get_refresh_cycle_ ? "vkGetRefreshCycleDurationGOOGLE" : "null",
                      get_past_timing_ ? "vkGetPastPresentationTimingGOOGLE" : "null");
             has_display_timing_ = false;
+        }
+    }
+    if (has_buffer_marker_) {
+        write_buffer_marker_ = reinterpret_cast<PFN_vkCmdWriteBufferMarkerAMD>(
+            vkGetDeviceProcAddr(device_, "vkCmdWriteBufferMarkerAMD"));
+        if (!write_buffer_marker_) {
+            CYP_LOGW(kTag, "VK_AMD_buffer_marker enabled, but vkGetDeviceProcAddr(vkCmdWriteBufferMarkerAMD) = NULL: "
+                           "no per-draw GPU breadcrumbs");
+            has_buffer_marker_ = false;
         }
     }
     if (has_ray_query_) {

@@ -599,6 +599,88 @@ std::string describe_gpu_address(uint64_t addr) {
     std::snprintf(o, sizeof(o), " +0x%llx", static_cast<unsigned long long>(addr - it->first));
     return it->second.label + o;
 }
+// Per-draw breadcrumbs (dump_pass_draws): one buffer argument of the unfinished draw, at DEVICE_LOST time. Names the
+// live buffer that starts at `base` (size, and whether `addr` lies past its end), else the live buffer holding `addr`,
+// and every destroyed buffer that held `addr` (released / destroyed frame: a buffer destroyed while the draw was still
+// queued means the GPU read freed memory).
+std::string describe_draw_buffer(uint64_t base, uint64_t addr) {
+    char o[192];
+    std::snprintf(o, sizeof(o), "0x%llx (bound 0x%llx +0x%llx)", static_cast<unsigned long long>(addr),
+                  static_cast<unsigned long long>(base), static_cast<unsigned long long>(addr - base));
+    std::string s = o;
+    std::lock_guard lock(g_buf_range_mtx);
+    if (auto it = g_buf_ranges.find(base); it != g_buf_ranges.end()) {
+        std::snprintf(o, sizeof(o), " | live %s, size 0x%llx%s", it->second.label.c_str(),
+                      static_cast<unsigned long long>(it->second.size),
+                      addr - base >= it->second.size ? " -> OFFSET PAST THE END" : "");
+        s += o;
+    } else {
+        auto it2 = g_buf_ranges.upper_bound(addr);
+        if (it2 != g_buf_ranges.begin() && addr < std::prev(it2)->first + std::prev(it2)->second.size) {
+            --it2;
+            std::snprintf(o, sizeof(o), " | bound base is no live buffer start; addr is inside live %s [0x%llx, +0x%llx)",
+                          it2->second.label.c_str(), static_cast<unsigned long long>(it2->first),
+                          static_cast<unsigned long long>(it2->second.size));
+            s += o;
+        } else {
+            s += " | NOT IN ANY LIVE BUFFER";
+        }
+    }
+    uint32_t freed = 0;
+    for (const FreedRange& f : g_freed_ranges) {
+        if (f.base == 0 || addr < f.base || addr >= f.base + f.size) continue;
+        if (++freed > 3) continue;
+        std::snprintf(o, sizeof(o), " | was in FREED %s [0x%llx, +0x%llx): released at frame %llu, destroyed at frame %llu",
+                      f.label.c_str(), static_cast<unsigned long long>(f.base), static_cast<unsigned long long>(f.size),
+                      static_cast<unsigned long long>(f.released_frame),
+                      static_cast<unsigned long long>(f.destroyed_frame));
+        s += o;
+    }
+    if (freed > 3) s += " | (" + std::to_string(freed - 3) + " more freed ranges held it)";
+    return s;
+}
+// Per-draw breadcrumbs: the index range of an indexed draw against its index buffer, and the largest index (+ base
+// vertex) when the buffer is host-mapped: a vertex-pulling shader reads vertex buffer + index * stride, so an index
+// beyond the vertex data reads past the vertex buffer.
+std::string describe_index_range(uint64_t ib_base, uint64_t ib_off, uint64_t count, uint32_t type_bytes,
+                                 int64_t base_vertex) {
+    char o[224];
+    const uint64_t end = ib_off + count * type_bytes;
+    std::lock_guard lock(g_buf_range_mtx);
+    auto it = g_buf_ranges.find(ib_base);
+    if (it == g_buf_ranges.end()) {
+        std::snprintf(o, sizeof(o), "0x%llx +0x%llx, %llu x u%u: the index buffer is NOT A LIVE BUFFER any more",
+                      static_cast<unsigned long long>(ib_base), static_cast<unsigned long long>(ib_off),
+                      static_cast<unsigned long long>(count), type_bytes * 8);
+        return o;
+    }
+    const BufRange& r = it->second;
+    std::snprintf(o, sizeof(o), "0x%llx +0x%llx, %llu x u%u in live %s size 0x%llx%s", static_cast<unsigned long long>(ib_base),
+                  static_cast<unsigned long long>(ib_off), static_cast<unsigned long long>(count), type_bytes * 8,
+                  r.label.c_str(), static_cast<unsigned long long>(r.size), end > r.size ? " -> RANGE PAST THE END" : "");
+    std::string s = o;
+    if (!r.mapped || end > r.size || (type_bytes != 2 && type_bytes != 4)) {
+        if (!r.mapped) s += " | indices not readable (GPU-only buffer)";
+        return s;
+    }
+    uint32_t max_idx = 0;
+    const auto* p = static_cast<const uint8_t*>(r.mapped) + ib_off;
+    for (uint64_t i = 0; i < count; ++i) {
+        uint32_t v = 0;
+        if (type_bytes == 2) {
+            uint16_t h;
+            std::memcpy(&h, p + i * 2, 2);
+            v = h;
+        } else {
+            std::memcpy(&v, p + i * 4, 4);
+        }
+        if (v != (type_bytes == 2 ? 0xFFFFu : 0xFFFFFFFFu)) max_idx = std::max(max_idx, v);  // restart index
+    }
+    std::snprintf(o, sizeof(o), " | largest index %u, + base vertex %lld = vertex %lld", max_idx,
+                  static_cast<long long>(base_vertex), static_cast<long long>(max_idx) + base_vertex);
+    s += o;
+    return s;
+}
 // Returns true when addr is inside a known buffer.
 bool describe_fault_address(uint64_t addr) {
     std::lock_guard lock(g_buf_range_mtx);

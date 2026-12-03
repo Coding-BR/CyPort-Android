@@ -274,12 +274,16 @@ bool ensure_bindless_infra() {
         CYP_LOGI(kTag, "Subgroups: size %u, stages 0x%x, operations 0x%x; clustered reductions %s",
                  sgp.subgroupSize, sgp.supportedStages, sgp.supportedOperations,
                  clustered ? "native" : "emulated with two whole-wave reductions (the device has none)");
+        // The size translated shaders run at: the device's subgroupSize, or 64 where the pipelines pin it (Adreno
+        // 6xx / 7xx report 128; vk_context.cpp "Wave size" line).
+        const uint32_t wave = g_vk->translated_subgroup_size();
         if ((sgp.supportedOperations & kUsed) != kUsed || (sgp.supportedStages & kStages) != kStages ||
-            sgp.subgroupSize != 64) {
+            wave != vk::VkContext::kTranslatorWave) {
             // The translation models a 64-lane wave as two 32-lane SIMD-groups and uses these operations in
             // fragment and compute shaders; nothing replaces them yet.
-            CYP_LOGE(kTag, "Subgroups: the translator needs size 64, operations 0x%x and stages 0x%x; shaders with "
-                     "SIMD-group operations may be miscompiled or rejected on this driver", kUsed, kStages);
+            CYP_LOGE(kTag, "Subgroups: the translator needs size 64 (shaders run %u), operations 0x%x and stages "
+                     "0x%x; shaders with SIMD-group operations may be miscompiled or rejected on this driver", wave,
+                     kUsed, kStages);
         }
     }
 
@@ -339,6 +343,25 @@ bool ensure_bindless_infra() {
             init_gpu_timestamps(dev);
         } else {
             CYP_LOGI(kTag, "GPU timestamps off (launcher: performance diagnostics disabled): no GPU profile in the log");
+        }
+        // Per-draw breadcrumbs (metal_runtime_diag_gpu.inl): forensic runs on drivers with VK_AMD_buffer_marker.
+        if (g_bc_forensic) {
+            if (!g_vk->write_buffer_marker()) {
+                CYP_LOGI(kTag, "Per-draw GPU breadcrumbs: unavailable (the driver has no VK_AMD_buffer_marker): a "
+                               "DEVICE_LOST report names the render pass, not the draw");
+            } else if (!g_vk->create_buffer(kDrawBcSlots * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                            g_draw_bc_buf) || !g_draw_bc_buf.mapped) {
+                CYP_LOGW(kTag, "Per-draw GPU breadcrumbs: buffer unavailable");
+                g_draw_bc_buf = {};
+            } else {
+                std::memset(g_draw_bc_buf.mapped, 0, kDrawBcSlots * 4);
+                g_draw_bc_info = new std::vector<DrawBcInfo>(kDrawBcSlots);
+                g_draw_bc_on = true;
+                CYP_LOGI(kTag, "Per-draw GPU breadcrumbs: on (VK_AMD_buffer_marker after every draw, %u slots): a "
+                               "DEVICE_LOST report names the first unfinished draw of the suspect render pass and its "
+                               "buffers", kDrawBcSlots);
+            }
         }
     }
 

@@ -472,9 +472,46 @@ uint64_t dev_cur_alloc(CypMTLDevice*, objc::SEL) {
     if (!g_vk) return 0;
     return g_vk->memory_stats().device_total();  // resources + the GPU allocator's free block space (M1)
 }
-uint64_t dev_max_buf_len(CypMTLDevice*, objc::SEL) { return 1024ULL * 1024 * 1024; }
-uint64_t dev_max_tg_mem(CypMTLDevice*, objc::SEL) { return 32768; }
-MTLSize dev_max_threads_tg(CypMTLDevice*, objc::SEL) { return {1024, 1024, 64}; }
+// MTLDevice limits from the Vulkan device instead of the Adreno 825's values: never above what Apple GPUs report
+// (the game is tuned for those: 1 GiB buffers here, 32 KiB threadgroup memory, 1024 threads), lower where the GPU
+// is smaller (Adreno 6xx low tier: 16 KiB shared memory; maxComputeWorkgroupSubgroups * 64 with the wave pinned).
+struct MtlDeviceLimits {
+    uint64_t max_buffer = 1024ULL * 1024 * 1024;
+    uint64_t tg_mem = 32768;
+    MTLSize threads_tg{1024, 1024, 64};
+};
+const MtlDeviceLimits& mtl_device_limits() {
+    static const MtlDeviceLimits lim = [] {
+        MtlDeviceLimits l;
+        if (!g_vk || g_vk->physical_device() == VK_NULL_HANDLE) return l;
+        VkPhysicalDeviceMaintenance3Properties m3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &m3;
+        vkGetPhysicalDeviceProperties2(g_vk->physical_device(), &p2);
+        const VkPhysicalDeviceLimits& vl = p2.properties.limits;
+        if (m3.maxMemoryAllocationSize) l.max_buffer = std::min<uint64_t>(l.max_buffer, m3.maxMemoryAllocationSize);
+        if (vl.maxComputeSharedMemorySize) l.tg_mem = std::min<uint64_t>(l.tg_mem, vl.maxComputeSharedMemorySize);
+        uint64_t inv = std::min<uint64_t>(1024, vl.maxComputeWorkGroupInvocations ? vl.maxComputeWorkGroupInvocations
+                                                                                  : 1024);
+        if (const uint32_t w64 = g_vk->wave64_max_invocations()) inv = std::min<uint64_t>(inv, w64);
+        l.threads_tg.width = std::min<uint64_t>(inv, vl.maxComputeWorkGroupSize[0]);
+        l.threads_tg.height = std::min<uint64_t>(inv, vl.maxComputeWorkGroupSize[1]);
+        l.threads_tg.depth = std::min<uint64_t>(std::min<uint64_t>(64, inv), vl.maxComputeWorkGroupSize[2]);
+        CYP_LOGI(kTag, "MTLDevice limits from the GPU: maxBufferLength %llu MiB, maxThreadgroupMemoryLength %llu, "
+                 "maxThreadsPerThreadgroup %llux%llux%llu (maxMemoryAllocationSize %llu MiB, shared memory %u, "
+                 "invocations %u)", static_cast<unsigned long long>(l.max_buffer >> 20),
+                 static_cast<unsigned long long>(l.tg_mem), static_cast<unsigned long long>(l.threads_tg.width),
+                 static_cast<unsigned long long>(l.threads_tg.height),
+                 static_cast<unsigned long long>(l.threads_tg.depth),
+                 static_cast<unsigned long long>(m3.maxMemoryAllocationSize >> 20), vl.maxComputeSharedMemorySize,
+                 vl.maxComputeWorkGroupInvocations);
+        return l;
+    }();
+    return lim;
+}
+uint64_t dev_max_buf_len(CypMTLDevice*, objc::SEL) { return mtl_device_limits().max_buffer; }
+uint64_t dev_max_tg_mem(CypMTLDevice*, objc::SEL) { return mtl_device_limits().tg_mem; }
+MTLSize dev_max_threads_tg(CypMTLDevice*, objc::SEL) { return mtl_device_limits().threads_tg; }
 bool dev_ret_false(CypMTLDevice*, objc::SEL) { return false; }
 bool dev_ret_true(CypMTLDevice*, objc::SEL) { return true; }
 uint64_t dev_arg_buf_tier(CypMTLDevice*, objc::SEL) { return 1; }  // Tier 2 = 1
