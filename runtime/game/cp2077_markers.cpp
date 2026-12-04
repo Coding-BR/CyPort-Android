@@ -117,6 +117,23 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         CYP_LOGW(kTag, "%s exists: shader modules stay in memory (not rebuilt from the SPIR-V cache per compile)",
                  p.c_str());
     }
+    // Experiment (0.1.267, off by default since 0.1.269): render PSOs compiled by the compile pool. The game creates
+    // PSOs on its loader thread ahead of use and waits for each; returning at once let it hand a PSO to the render
+    // thread before the pool was done, so that thread waited instead (user: hitches while driving).
+    if (const std::string p = marker("cyport_async_pso_compile"); file_exists(p)) {
+        m.async_render_pso = true;
+        CYP_LOGW(kTag, "%s exists: render PSOs compiled by the background pool (experiment)", p.c_str());
+    }
+    // 0.1.270: rollbacks of the pipeline-library fast link and of the background compute pipeline compiles.
+    if (const std::string p = marker("cyport_no_pipeline_library"); file_exists(p)) {
+        m.pipeline_library = false;
+        CYP_LOGW(kTag, "%s exists: no pipeline libraries, every render PSO is compiled in full inside the game's call",
+                 p.c_str());
+    }
+    if (const std::string p = marker("cyport_no_compute_precompile"); file_exists(p)) {
+        m.compute_precompile = false;
+        CYP_LOGW(kTag, "%s exists: compute pipelines are compiled only at their first dispatch", p.c_str());
+    }
     // Experiment (0.1.195): RelaxedPrecision on float math of fragment / compute shaders (fp16 on Turnip); words
     // choose the shaders: "fs", "cs" or tag prefixes such as "fs:7249". By default (0.1.219) on for the hottest
     // register-bound G-buffer material fragment shaders. docs/optimization-audit-4.md P3; the list was checked

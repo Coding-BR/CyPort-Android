@@ -52,7 +52,6 @@ Java_com_cyport_android_CyPortJni_nativeRunGame(
     jint gpu_turbo,
     jboolean pso_warmup,
     jboolean perf_diagnostics,
-    jint output_upscaler,
     jstring tu_autotune_algo,
     jstring ir3_shader_debug,
     jstring lsfg_dll,
@@ -88,7 +87,6 @@ Java_com_cyport_android_CyPortJni_nativeRunGame(
     cfg.pso_warmup = (pso_warmup == JNI_TRUE);
     cfg.perf_diagnostics = (perf_diagnostics == JNI_TRUE);
     cfg.gpu_breadcrumbs = (gpu_breadcrumbs == JNI_TRUE);
-    cfg.output_upscaler = (output_upscaler == 1 || output_upscaler == 2) ? static_cast<uint32_t>(output_upscaler) : 0;
     cfg.lsfg_dll = jstring_to_std(env, lsfg_dll);
     cfg.frame_gen = (frame_gen == 2 || frame_gen == 3) ? static_cast<uint32_t>(frame_gen) : 0;
     cfg.fg_flow_percent = fg_flow_percent >= 25 && fg_flow_percent <= 100 ? static_cast<uint32_t>(fg_flow_percent) : 50;
@@ -201,30 +199,6 @@ Java_com_cyport_android_CyPortJni_nativeShutdown(JNIEnv* /*env*/, jclass /*clazz
 
 // --- In-game settings panel: values changed while the game runs ---------------------------------------------------
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_cyport_android_CyPortJni_nativeSetPresentUpscaler(JNIEnv* /*env*/, jclass /*clazz*/, jint mode) {
-    cyport::gfx::metal::set_present_upscaler(mode == 1 || mode == 2 ? static_cast<uint32_t>(mode) : 0);
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_cyport_android_CyPortJni_nativeSetPresentSharpness(JNIEnv* /*env*/, jclass /*clazz*/, jint mode,
-                                                                   jfloat amount) {
-    cyport::gfx::metal::set_present_sharpness(static_cast<uint32_t>(mode), amount);
-}
-
-// out[0] = 1 when the last present scaled the frame up (the upscaler choice has an effect), out[1] = upscaler in use,
-// out[2..5] = game frame width, height -> width, height of its rectangle in the swapchain.
-extern "C" JNIEXPORT void JNICALL
-Java_com_cyport_android_CyPortJni_nativeGetPresentState(JNIEnv* env, jclass /*clazz*/, jintArray out) {
-    if (!out || env->GetArrayLength(out) < 6) return;
-    cyport::gfx::metal::PresentUpscaleState st;
-    cyport::gfx::metal::get_present_upscale_state(st);
-    const jint vals[6] = {
-        st.upscaling ? 1 : 0,       static_cast<jint>(st.mode),  static_cast<jint>(st.src_w),
-        static_cast<jint>(st.src_h), static_cast<jint>(st.dst_w), static_cast<jint>(st.dst_h),
-    };
-    env->SetIntArrayRegion(out, 0, 6, vals);
-}
 
 // Implementation of the game's MetalFX temporal upscaler: 0 = ours, 1 = SGSR 2. Before or while the game runs.
 extern "C" JNIEXPORT void JNICALL
@@ -277,6 +251,11 @@ Java_com_cyport_android_CyPortJni_nativeSetFpsLimit(JNIEnv* /*env*/, jclass /*cl
 extern "C" JNIEXPORT void JNICALL
 Java_com_cyport_android_CyPortJni_nativeSetLowLatency(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {
     cyport::gfx::metal::set_low_latency(on == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_cyport_android_CyPortJni_nativeSetPresentUnlocked(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {
+    cyport::gfx::metal::set_present_unlocked(on == JNI_TRUE);
 }
 
 // The game's own frame generation (gfx::metal::set_game_fg): generator 0 auto, 1 camera, 2 motion vectors, 3 LSFG.

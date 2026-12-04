@@ -1,0 +1,12 @@
+#version 460
+// docs/dxvk-vkd3d-review.md item 3: constants read through a buffer pointer, as the translator reads every cbuffer.
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer CB { vec4 v[]; };
+layout(push_constant) uniform PC { CB cb; } pc;
+layout(set = 0, binding = 0) writeonly buffer Out { vec4 o[]; };
+void main() {
+    vec4 acc = vec4(float(gl_GlobalInvocationID.x & 255u) * 1e-3);
+    for (uint i = 0u; i < 128u; ++i) acc = acc * pc.cb.v[i] + pc.cb.v[i + 128u];
+    o[gl_GlobalInvocationID.x] = acc;
+}

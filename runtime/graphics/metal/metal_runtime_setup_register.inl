@@ -2286,6 +2286,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             enc->vs_buf_base[idx] = bda;
             enc->vs_args.buffers[idx] = bda;
             if (stage_args_slot_in_table(idx)) enc->vs_args_dirty = true;
+            ubo_slot_set_ring(enc->vs_ubo, idx, vb, bda, vo, kArgsRingBytes);
             enc->vb_buf[idx] = vb;
             enc->vb_off[idx] = vo;
             enc->vb_base_off[idx] = vo;
@@ -2307,6 +2308,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             enc->vs_buf_base[idx] = bda;
             enc->vs_args.buffers[idx] = bda;
             if (stage_args_slot_in_table(idx)) enc->vs_args_dirty = true;
+            ubo_slot_set_ring(enc->vs_ubo, idx, vb, bda, vo, kArgsRingBytes);
             enc->vb_buf[idx] = vb;
             enc->vb_off[idx] = vo;
             enc->vb_base_off[idx] = vo;
@@ -2360,6 +2362,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             uint64_t base = buf ? buf->vk_buf.device_address : 0;
             uint64_t bda = base ? (base + off) : 0;
             enc->fs_buf_base[idx] = base;
+            ubo_slot_set_buffer(enc->fs_ubo, idx, buf);
             if (enc->fs_args.buffers[idx] != bda) {
                 enc->fs_args.buffers[idx] = bda;
                 if (stage_args_slot_in_table(idx)) enc->fs_args_dirty = true;
@@ -2384,6 +2387,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 uint64_t base = b ? b->vk_buf.device_address : 0;
                 uint64_t bda = base ? (base + off) : 0;
                 enc->fs_buf_base[idx] = base;
+                ubo_slot_set_buffer(enc->fs_ubo, idx, b);
                 if (enc->fs_args.buffers[idx] != bda) {
                     enc->fs_args.buffers[idx] = bda;
                     if (stage_args_slot_in_table(idx)) enc->fs_args_dirty = true;
@@ -2393,8 +2397,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_render_enc, "setFragmentBytes:length:atIndex:",
         reinterpret_cast<objc::IMP>(+[](CypMTLRenderCommandEncoder* enc, objc::SEL, const void* bytes, uint64_t len, uint64_t idx) {
             if (!enc || idx >= 32 || !bytes || len == 0) return;
-            uint64_t bda = alloc_args_ring(enc->rec, enc->cmd_buf, bytes, static_cast<size_t>(len));
+            VkBuffer vb = VK_NULL_HANDLE;
+            VkDeviceSize vo = 0;
+            uint64_t bda = alloc_args_ring(enc->rec, enc->cmd_buf, bytes, static_cast<size_t>(len), &vb, &vo);
             enc->fs_buf_base[idx] = bda;
+            ubo_slot_set_ring(enc->fs_ubo, idx, vb, bda, vo, kArgsRingBytes);
             enc->fs_args.buffers[idx] = bda;
             if (stage_args_slot_in_table(idx)) enc->fs_args_dirty = true;
         }));
@@ -2455,7 +2462,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         reinterpret_cast<objc::IMP>(+[](CypMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, CypMTLBuffer* ibuf, uint64_t ioff) {
             if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
                 !ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE) return;
-            VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : (enc->active_pso ? enc->active_pso->pipeline : VK_NULL_HANDLE);
+            VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : render_pso_main_pipeline(enc->active_pso);
             if (pipe == VK_NULL_HANDLE) return;
             bool ready = ensure_bindless_infra();
             PushConstantsData pc{};
@@ -2465,7 +2472,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             probe_log_draw(enc, "drawIndirect");
             RecGuard rg(enc->rec);
             if (ready) {
-                bind_graphics_push_and_desc_locked(enc->rec, pc);
+                bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
             }
             if (!cmd_set_primitive_type(enc->rec, prim, enc->active_pso && !enc->active_pso->rasterization_enabled)) return;
             apply_raster_state_locked(enc);
@@ -2487,7 +2494,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
                 !ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE ||
                 !indbuf || indbuf->vk_buf.buffer == VK_NULL_HANDLE) return;
-            VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : (enc->active_pso ? enc->active_pso->pipeline : VK_NULL_HANDLE);
+            VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : render_pso_main_pipeline(enc->active_pso);
             if (pipe == VK_NULL_HANDLE) return;
             bool ready = ensure_bindless_infra();
             PushConstantsData pc{};
@@ -2498,7 +2505,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             probe_log_draw(enc, "drawIndexedIndirect");
             RecGuard rg(enc->rec);
             if (ready) {
-                bind_graphics_push_and_desc_locked(enc->rec, pc);
+                bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
             }
             if (!cmd_set_primitive_type(enc->rec, prim, enc->active_pso && !enc->active_pso->rasterization_enabled)) return;
             apply_raster_state_locked(enc);
@@ -2524,6 +2531,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             if (!enc || idx >= 32) return;
             uint64_t base = buf ? buf->vk_buf.device_address : 0;
             enc->cs_buf_base[idx] = base;
+            ubo_slot_set_buffer(enc->cs_ubo, idx, buf);
             cenc_set_buffer_slot(enc, idx, base ? (base + off) : 0);
         }));
     objc::register_method(g_cls_compute_enc, "setBufferOffset:atIndex:",
@@ -2540,14 +2548,18 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 uint64_t off = offs ? offs[i] : 0;
                 uint64_t base = b ? b->vk_buf.device_address : 0;
                 enc->cs_buf_base[idx] = base;
+                ubo_slot_set_buffer(enc->cs_ubo, idx, b);
                 cenc_set_buffer_slot(enc, idx, base ? (base + off) : 0);
             }
         }));
     objc::register_method(g_cls_compute_enc, "setBytes:length:atIndex:",
         reinterpret_cast<objc::IMP>(+[](CypMTLComputeCommandEncoder* enc, objc::SEL, const void* bytes, uint64_t len, uint64_t idx) {
             if (!enc || idx >= 32 || !bytes || len == 0) return;
-            uint64_t bda = alloc_args_ring(enc->cmd_buf, enc->cmd_buf, bytes, static_cast<size_t>(len));
+            VkBuffer vb = VK_NULL_HANDLE;
+            VkDeviceSize vo = 0;
+            uint64_t bda = alloc_args_ring(enc->cmd_buf, enc->cmd_buf, bytes, static_cast<size_t>(len), &vb, &vo);
             enc->cs_buf_base[idx] = bda;
+            ubo_slot_set_ring(enc->cs_ubo, idx, vb, bda, vo, kArgsRingBytes);
             cenc_set_buffer_slot(enc, idx, bda);
         }));
     objc::register_method(g_cls_compute_enc, "setTexture:atIndex:",

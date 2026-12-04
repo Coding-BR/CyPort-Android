@@ -1051,7 +1051,8 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         darwin_large_malloc_stats(&big_n, &big_bytes);
         CYP_LOGI(kTag, "Process memory: RSS %ld MiB (anonymous %ld, file %ld), swapped %ld MiB | shader sources "
                  "dropped: %llu SPIR-V + %llu AIR = %.1f MiB; shader modules dropped %llu = %.1f MiB of SPIR-V in the "
-                 "driver, made again for a compile %llu x (%llu translated again, %llu failed) | TLV slow path "
+                 "driver, made again for a compile %llu x (%llu translated again, %llu failed), compiles by identifier %llu hit / "
+                 "%llu missed, UBO pushes %llu (%llu bindings, %llu unknown) | TLV slow path "
                  "%.1f/frame (%llu blocks) | zero-filled large malloc %.2f/frame (%.2f MiB/frame; %llu in the run)",
                  rss / 1024, anon / 1024, file / 1024, swap / 1024,
                  static_cast<unsigned long long>(g_stat_fn_spv_dropped.load(std::memory_order_relaxed)),
@@ -1063,11 +1064,60 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  static_cast<unsigned long long>(g_stat_fn_module_rebuilds.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_fn_module_retranslated.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_fn_module_failed.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_fn_id_hits.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_fn_id_misses.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_ubo_pushes.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_ubo_bindings.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_ubo_unknown.load(std::memory_order_relaxed)),
                  static_cast<double>(tlv.slow_calls - s_prev_tlv) / static_cast<double>(df),
                  static_cast<unsigned long long>(tlv.blocks),
                  static_cast<double>(big_n - s_prev_big_n) / static_cast<double>(df),
                  static_cast<double>(big_bytes - s_prev_big_bytes) / (1024.0 * 1024.0) / static_cast<double>(df),
                  static_cast<unsigned long long>(big_n));
+        // Render PSO compile pool (pso_compile_pool.inl), only for windows in which the game asked for PSOs.
+        {
+            static uint64_t s_jobs = 0, s_pool = 0, s_caller = 0, s_waits = 0, s_wait_ns = 0, s_queue_ns = 0;
+            const uint64_t jobs = g_pso_pool_jobs.load(std::memory_order_relaxed);
+            const uint64_t pool = g_pso_pool_by_pool.load(std::memory_order_relaxed);
+            const uint64_t caller = g_pso_pool_by_caller.load(std::memory_order_relaxed);
+            const uint64_t waits = g_pso_pool_waits.load(std::memory_order_relaxed);
+            const uint64_t wait_ns = g_pso_pool_wait_ns.load(std::memory_order_relaxed);
+            const uint64_t queue_ns = g_pso_pool_queue_ns.load(std::memory_order_relaxed);
+            if (jobs != s_jobs) {
+                size_t queued = 0;
+                {
+                    std::lock_guard plock(g_pso_pool_mtx);
+                    queued = g_pso_pool_queue.size();
+                }
+                const uint64_t dp = pool - s_pool;
+                CYP_LOGI(kTag, "PSO compile pool %.1fs: %llu new render PSOs, %llu compiled by %u pool threads (queued "
+                         "avg %.0f ms), %llu by the draw that needed them first, %llu draws waited %.0f ms in all | "
+                         "%zu queued now, deepest queue %llu",
+                         secs, static_cast<unsigned long long>(jobs - s_jobs), static_cast<unsigned long long>(dp),
+                         g_pso_pool_threads, dp ? static_cast<double>(queue_ns - s_queue_ns) * 1e-6 / dp : 0.0,
+                         static_cast<unsigned long long>(caller - s_caller),
+                         static_cast<unsigned long long>(waits - s_waits), static_cast<double>(wait_ns - s_wait_ns) * 1e-6,
+                         queued, static_cast<unsigned long long>(g_pso_pool_max_queue.load(std::memory_order_relaxed)));
+            }
+            s_jobs = jobs, s_pool = pool, s_caller = caller, s_waits = waits, s_wait_ns = wait_ns, s_queue_ns = queue_ns;
+        }
+        // Pipeline libraries and background compiles (pso_gpl.inl), only for windows with new pipelines.
+        log_gpl_window(secs);
+        // Compute pipelines built at a dispatch on the game's thread vs ahead of it in the background.
+        {
+            static uint64_t s_disp = 0, s_disp_ns = 0, s_pre = 0, s_pre_used = 0;
+            const uint64_t disp = g_cs_dispatch_compiles.load(std::memory_order_relaxed);
+            const uint64_t disp_ns = g_cs_dispatch_compile_ns.load(std::memory_order_relaxed);
+            const uint64_t pre = g_cs_precompiled.load(std::memory_order_relaxed);
+            const uint64_t pre_used = g_cs_precompiled_used.load(std::memory_order_relaxed);
+            if (disp != s_disp || pre != s_pre || pre_used != s_pre_used) {
+                CYP_LOGI(kTag, "Compute pipelines %.1fs: %llu built at their first dispatch (%.0f ms on the game's "
+                         "threads), %llu built ahead in the background, %llu of those found by a dispatch",
+                         secs, static_cast<unsigned long long>(disp - s_disp), static_cast<double>(disp_ns - s_disp_ns) * 1e-6,
+                         static_cast<unsigned long long>(pre - s_pre), static_cast<unsigned long long>(pre_used - s_pre_used));
+            }
+            s_disp = disp, s_disp_ns = disp_ns, s_pre = pre, s_pre_used = pre_used;
+        }
         // Who holds that memory, once a minute and off this thread (the present path): reading /proc/self/smaps
         // takes tens of milliseconds here.
         static uint32_t s_owner_tick = 0;

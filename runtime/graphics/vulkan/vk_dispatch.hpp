@@ -29,6 +29,7 @@
     X(vkGetPhysicalDeviceQueueFamilyProperties)   \
     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)  \
     X(vkGetPhysicalDeviceSurfaceFormatsKHR)       \
+    X(vkGetPhysicalDeviceSurfacePresentModesKHR)  \
     X(vkGetPhysicalDeviceSurfaceSupportKHR)       \
     X(vkCreateAndroidSurfaceKHR)                  \
     X(vkDestroySurfaceKHR)                        \

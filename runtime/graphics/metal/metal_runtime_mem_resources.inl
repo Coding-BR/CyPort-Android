@@ -610,7 +610,7 @@ CypMTLBuffer* new_mtl_buffer(CypMTLDevice* dev, uint64_t len, uint64_t opts, uin
             }
         }
         register_buffer_range(buf->vk_buf.device_address, buf->vk_buf.size,
-                              "MTLBuffer(len=" + std::to_string(len) + ")", buf->vk_buf.mapped);
+                              "MTLBuffer(len=" + std::to_string(len) + ")", buf->vk_buf.mapped, &buf->vk_buf);
         objc::set_object_dtor(buf, &mtl_buffer_dtor);  // freed (deferred) when the game releases it
         if (buf->vk_buf.buffer != VK_NULL_HANDLE) {
             g_stat_new_buffers.fetch_add(1, std::memory_order_relaxed);

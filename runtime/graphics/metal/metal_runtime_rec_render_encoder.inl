@@ -665,6 +665,7 @@ void enc_set_vertex_buffer(CypMTLRenderCommandEncoder* enc, CypMTLBuffer* buf, u
         if (stage_args_slot_in_table(idx)) enc->vs_args_dirty = true;
     }
     enc->vs_buf_base[idx] = base;
+    ubo_slot_set_buffer(enc->vs_ubo, idx, buf);
     enc->vb_buf[idx] = buf ? buf->vk_buf.buffer : VK_NULL_HANDLE;
     enc->vb_base_off[idx] = 0;
     enc->vb_off[idx] = off;
@@ -968,9 +969,70 @@ void resolve_draw_push_constants(CypMTLRenderCommandEncoder* enc, PushConstantsD
     std::memcpy(pc.bufs_b, enc->fs_args.buffers, sizeof(pc.bufs_b));
 }
 
-void bind_graphics_push_and_desc_locked(CypMTLCommandBuffer* cb, const PushConstantsData& pc)
+// EXP kExpQcomUboCbuffers (metal_shaders.hpp kUboSet): pushes the uniform buffers a pipeline's shaders read. `mask`
+// bit b = binding b; bindings 0-7 are slots 0-7 of `lo` (vertex or compute stage, addresses `lo_bda`), 8-15 those of
+// `hi` (fragment stage). Each is bound at its address rounded down to kUboAlign, as the shaders expect. A slot whose
+// buffer is unknown or not bound gets the null buffer (reads zero, like a nil pointer through the address guard).
+void push_ubo_descriptors_locked(VkCommandBuffer cmd, VkPipelineBindPoint bp, uint32_t mask, const UboSlot* lo,
+                                 const uint64_t* lo_bda, const UboSlot* hi, const uint64_t* hi_bda) {
+    if (mask == 0 || cmd == VK_NULL_HANDLE || !g_vk->push_descriptor_set()) return;
+    VkDescriptorBufferInfo infos[2 * kPcInlineBufs];
+    VkWriteDescriptorSet writes[2 * kPcInlineBufs];
+    uint32_t n = 0;
+    for (uint32_t m = mask; m != 0; m &= m - 1) {
+        const uint32_t b = static_cast<uint32_t>(__builtin_ctz(m));
+        if (b >= 2 * kPcInlineBufs) break;
+        const bool frag = b >= kPcInlineBufs;
+        const uint32_t s = frag ? b - kPcInlineBufs : b;
+        const UboSlot& u = frag ? hi[s] : lo[s];
+        const uint64_t bda = frag ? hi_bda[s] : lo_bda[s];
+        const uint64_t aligned = bda & ~static_cast<uint64_t>(kUboAlign - 1);
+        VkDescriptorBufferInfo& di = infos[n];
+        if (bda != 0 && u.buf != VK_NULL_HANDLE && aligned >= u.start && bda < u.start + u.size) {
+            di.buffer = u.buf;
+            di.offset = aligned - u.start;
+            di.range = std::min<VkDeviceSize>(kUboWords * 4ull, u.size - di.offset);
+        } else {
+            if (bda != 0) {
+                g_stat_ubo_unknown.fetch_add(1, std::memory_order_relaxed);
+                if (g_ubo_unknown_warn.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    CYP_LOGW(kTag, "Constant buffers as UBOs: %s slot %u at 0x%llx has %s; the null buffer is bound "
+                             "(the shader reads zeros)", frag ? "fragment" : "vertex/compute", s,
+                             static_cast<unsigned long long>(bda),
+                             u.buf == VK_NULL_HANDLE ? "no known VkBuffer"
+                                                     : (aligned < u.start ? "a start that is not 256-byte aligned"
+                                                                          : "an address outside its VkBuffer"));
+                }
+            }
+            di.buffer = g_null_buf.buffer;
+            di.offset = 0;
+            di.range = std::min<VkDeviceSize>(kUboWords * 4ull, g_null_buf.size);
+        }
+        VkWriteDescriptorSet& w = writes[n];
+        w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstBinding = b;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        w.pBufferInfo = &di;
+        ++n;
+    }
+    if (n == 0) return;
+    g_vk->push_descriptor_set()(cmd, bp, g_shared_pipeline_layout, kUboSet, n, writes);
+    g_stat_ubo_pushes.fetch_add(1, std::memory_order_relaxed);
+    g_stat_ubo_bindings.fetch_add(n, std::memory_order_relaxed);
+}
+
+void bind_graphics_push_and_desc_locked(CypMTLCommandBuffer* cb, const PushConstantsData& pc,
+                                        const CypMTLRenderCommandEncoder* enc = nullptr)
     CYP_REQUIRES_SHARED(g_vk_cmd_mtx) {
     vkCmdPushConstants(cb->cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, sizeof(pc), &pc);
+    if (enc && enc->active_pso && ubo_cbuffers()) {
+        const CypMTLFunction* vf = enc->active_pso->vertex_fn;
+        const CypMTLFunction* ff = enc->active_pso->fragment_fn;
+        const uint32_t mask = ((vf ? vf->ubo_mask : 0u) & 0xFFu) | ((ff ? ff->ubo_mask : 0u) & 0xFF00u);
+        push_ubo_descriptors_locked(cb->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask, enc->vs_ubo, pc.bufs_a,
+                                    enc->fs_ubo, pc.bufs_b);
+    }
     if (!cb->graphics_desc_bound) {
         vkCmdBindDescriptorSets(cb->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 g_shared_pipeline_layout, 0, 1, &g_bindless_set, 0, nullptr);

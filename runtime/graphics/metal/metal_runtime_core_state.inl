@@ -342,15 +342,7 @@ std::atomic<uint64_t> g_rp_log_count{0};
 
 MetalDebugOptions g_debug_opts;
 
-// Present-time upscaler settings the in-game settings panel changes while the game runs (set_present_upscaler /
-// set_present_sharpness, any thread; read at every present). The mode is seeded from
-// MetalDebugOptions::output_upscaler.
-std::atomic<uint32_t> g_present_mode{0};        // 0 = bilinear blit, 1 = FSR 1, 2 = SGSR 1
-std::atomic<float> g_present_sharp_fsr{0.9f};   // 0..1 -> RCAS sharpness 2..0 stops (0.9 = 0.2 stops, the FSR 1 default)
-std::atomic<float> g_present_sharp_sgsr{1.0f};  // 0..1 -> SGSR 1 edge sharpness 1..2 (1.0 = 2.0, the reference value)
-// Last composited present: sw << 48 | sh << 32 | dw << 16 | dh (0 = no composited present yet, i.e. the game draws
-// straight into the swapchain and no upscaler can run).
-std::atomic<uint64_t> g_present_src_dst{0};
+
 
 // Thermal state next to every frame-pacing line, so a slower window can be told apart from a heavier scene:
 // Android's thermal status (AThermal, API 30, looked up at run time) and the GPU clock / its current cap from
@@ -531,6 +523,9 @@ struct BufRange {
     uint64_t size = 0;
     std::string label;
     const void* mapped = nullptr;  // host mapping (MTLBuffer contents), for the fault-pointer scan
+    // The MTLBuffer's Vulkan buffer (live while the range is registered): a Private buffer without a mapping is mapped
+    // on demand (VkContext::map_lazily) when a DEVICE_LOST report reads its indices.
+    vk::VkAllocatedBuffer* vkb = nullptr;
 };
 std::map<uint64_t, BufRange> g_buf_ranges;  // base -> range
 // Ring of the most recently destroyed buffers (guarded by g_buf_range_mtx), for use-after-free diagnosis.
@@ -542,7 +537,8 @@ struct FreedRange {
 constexpr size_t kFreedRangeHistory = 8192;
 std::vector<FreedRange> g_freed_ranges;
 size_t g_freed_ranges_next = 0;
-void register_buffer_range(uint64_t base, uint64_t size, std::string label, const void* mapped = nullptr) {
+void register_buffer_range(uint64_t base, uint64_t size, std::string label, const void* mapped = nullptr,
+                           vk::VkAllocatedBuffer* vkb = nullptr) {
     if (!base || !size) return;
     // The translator's pointer guard (air_lower_memory.cpp) treats addresses >= 1 TiB as wild (reads go to the null
     // buffer).
@@ -557,7 +553,7 @@ void register_buffer_range(uint64_t base, uint64_t size, std::string label, cons
         }
     }
     std::lock_guard lock(g_buf_range_mtx);
-    g_buf_ranges[base] = {size, std::move(label), mapped};
+    g_buf_ranges[base] = {size, std::move(label), mapped, vkb};
 }
 // "args=(x,y,z) in <buffer>": the threadgroup counts at a dispatchIndirect argument address, read through the
 // buffer's host mapping (what the GPU reads, once the writing work has finished).
@@ -654,7 +650,8 @@ std::string describe_index_range(uint64_t ib_base, uint64_t ib_off, uint64_t cou
                       static_cast<unsigned long long>(count), type_bytes * 8);
         return o;
     }
-    const BufRange& r = it->second;
+    BufRange& r = it->second;
+    if (!r.mapped && r.vkb && g_vk) r.mapped = g_vk->map_lazily(*r.vkb);  // Private: map on demand
     std::snprintf(o, sizeof(o), "0x%llx +0x%llx, %llu x u%u in live %s size 0x%llx%s", static_cast<unsigned long long>(ib_base),
                   static_cast<unsigned long long>(ib_off), static_cast<unsigned long long>(count), type_bytes * 8,
                   r.label.c_str(), static_cast<unsigned long long>(r.size), end > r.size ? " -> RANGE PAST THE END" : "");

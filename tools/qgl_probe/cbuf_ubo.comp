@@ -1,0 +1,10 @@
+#version 460
+// docs/dxvk-vkd3d-review.md item 3: the same constants through a UBO descriptor.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 1, std140) uniform CB { vec4 v[256]; } cb;
+layout(set = 0, binding = 0) writeonly buffer Out { vec4 o[]; };
+void main() {
+    vec4 acc = vec4(float(gl_GlobalInvocationID.x & 255u) * 1e-3);
+    for (uint i = 0u; i < 128u; ++i) acc = acc * cb.v[i] + cb.v[i + 128u];
+    o[gl_GlobalInvocationID.x] = acc;
+}

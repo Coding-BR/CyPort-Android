@@ -287,9 +287,40 @@ bool ensure_bindless_infra() {
         }
     }
 
+    // EXP kExpQcomUboCbuffers (metal_shaders.hpp kUboSet): set 2 = push-descriptor UBOs of [[buffer(0..7)]] (vertex /
+    // compute: bindings 0-7, fragment: 8-15); set 1 stays empty (ray tracing layouts use it for structures, and their
+    // kernels get no UBOs). Must be known before the first shader is translated (its own cache variant).
+    set_ubo_cbuffers(g_vk->ubo_cbuffers());
+    VkDescriptorSetLayout set_layouts[3] = {g_bindless_set_layout, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    uint32_t n_set_layouts = 1;
+    if (g_vk->ubo_cbuffers()) {
+        VkDescriptorSetLayoutCreateInfo empty{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        VkDescriptorSetLayoutBinding ub[2 * kPcInlineBufs]{};
+        for (uint32_t i = 0; i < 2 * kPcInlineBufs; ++i) {
+            ub[i].binding = i;
+            ub[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            ub[i].descriptorCount = 1;
+            ub[i].stageFlags = i < kPcInlineBufs ? (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT)
+                                                 : VK_SHADER_STAGE_FRAGMENT_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo pdl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        pdl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+        pdl.bindingCount = 2 * kPcInlineBufs;
+        pdl.pBindings = ub;
+        if (vkCreateDescriptorSetLayout(dev, &empty, nullptr, &set_layouts[1]) == VK_SUCCESS &&
+            vkCreateDescriptorSetLayout(dev, &pdl, nullptr, &set_layouts[2]) == VK_SUCCESS) {
+            n_set_layouts = 3;
+            CYP_LOGI(kTag, "Constant buffers as UBOs (EXP): pipeline layout set %u = %u push-descriptor uniform "
+                     "buffers; constant [[buffer(0..7)]] loads at constant offsets read them", kUboSet,
+                     2 * kPcInlineBufs);
+        } else {
+            CYP_LOGE(kTag, "Constant buffers as UBOs: descriptor set layouts failed; experiment off");
+            set_ubo_cbuffers(false);
+        }
+    }
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    plci.setLayoutCount = 1;
-    plci.pSetLayouts = &g_bindless_set_layout;
+    plci.setLayoutCount = n_set_layouts;
+    plci.pSetLayouts = set_layouts;
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges = &pcr;
     if (vkCreatePipelineLayout(dev, &plci, nullptr, &g_shared_pipeline_layout) != VK_SUCCESS) {
@@ -339,6 +370,12 @@ bool ensure_bindless_infra() {
         g_breadcrumb_buf = {};
     } else {
         std::memset(g_breadcrumb_buf.mapped, 0, kBcSlots * 4);
+        // Adreno 830 (Odin3 / 8 Elite shadow-pass DEVICE_LOST at a random time, docs/workarounds.md): every run is a
+        // forensic run, so the first crash already names the draw (the user's wish: no second run to reproduce it).
+        if (!g_bc_forensic && device::gpu_model_code() == 0x830) {
+            g_bc_forensic = true;
+            CYP_LOGI(kTag, "GPU breadcrumbs: forensic in every run on Adreno 830 (open DEVICE_LOST hunt; slower)");
+        }
         if (g_perf_diag || g_bc_forensic) {
             init_gpu_timestamps(dev);
         } else {
@@ -361,6 +398,14 @@ bool ensure_bindless_infra() {
                 CYP_LOGI(kTag, "Per-draw GPU breadcrumbs: on (VK_AMD_buffer_marker after every draw, %u slots): a "
                                "DEVICE_LOST report names the first unfinished draw of the suspect render pass and its "
                                "buffers", kDrawBcSlots);
+                // Adreno 830 (Odin3 / 8 Elite shadow-pass DEVICE_LOST, docs/workarounds.md): Private buffers get a host
+                // mapping for this forensic run, so the report can read the faulting draw's indices (largest index) even if
+                // mapping on demand after the loss fails. Only this run; normal runs keep Private buffers unmapped.
+                if (device::gpu_model_code() == 0x830 && !g_legacy_private_mapped.load(std::memory_order_relaxed)) {
+                    g_legacy_private_mapped.store(true, std::memory_order_relaxed);
+                    CYP_LOGI(kTag, "Per-draw GPU breadcrumbs on Adreno 830: Private MTLBuffers are host-mapped in this run "
+                                   "(index buffers readable in the DEVICE_LOST report)");
+                }
             }
         }
     }

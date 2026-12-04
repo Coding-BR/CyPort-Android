@@ -72,21 +72,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         /** Render width for `height` at the screen's aspect ratio (a multiple of 8). */
         fun wideWidth(height: Int, aspect: Double): Int =
             (Math.round(height * aspect / 8.0).toInt() * 8).coerceAtLeast(16)
-        const val EXTRA_UPSCALER = "output_upscaler"          // 0 = off (phone scales), 1 = FSR 1, 2 = SGSR 1
-        const val EXTRA_OUTPUT_HEIGHT = "output_height"       // upscaler output (16:9 height from RESOLUTIONS, or OUTPUT_NATIVE)
-        /** Upscaler output = the size of the game view on the panel (no second scaling by the compositor). */
-        const val OUTPUT_NATIVE = 0
-
-        /**
-         * The panel's short side in pixels: the tallest picture a landscape game shows without the compositor scaling
-         * it down. A fixed output above it is replaced by OUTPUT_NATIVE (log 225127: FSR 1 wrote 3152x1440 = 4.5 Mpx a
-         * frame, twice, for a 2362x1080 panel that then showed 2.6 Mpx of it).
-         */
-        fun panelHeight(wm: WindowManager): Int =
-            wm.maximumWindowMetrics.bounds.let { minOf(it.width(), it.height()) }
-
-        /** Present-time upscalers offered by the launcher (index = runtime value). */
-        val UPSCALERS: List<String> get() = listOf(tr("Off (the phone stretches it)", "Выкл (растягивает телефон)"), "AMD FSR 1", "Snapdragon GSR 1")
         private const val LOG_ROWS = 3
 
         /** 16:9 render resolutions offered by the launcher: label, width, height. */
@@ -190,7 +175,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     // Runtime GPU timestamps (the HUD GPU-load fallback needs them).
     private var perfDiag = true
     private var abFlags = 0  // CyPortJni.AB_*: A/B switches of the runtime audit (launcher debug mode)
-    private var upscaler = 0
     // Values the settings panel changes while the game runs (shared with the launcher through a file).
     private lateinit var live: LiveSettings
     private lateinit var hudBox: LinearLayout
@@ -485,14 +469,52 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var startupSinceMs = 0L
     private var gfxApplied = false
 
+    /**
+     * Android Game Mode (2026-12-04): the app declares itself a game with a game mode config (res/xml/game_mode_config.xml:
+     * performance and battery modes, no system downscaling or fps override), so the system's game dashboard and the
+     * vendor's game tools (OPPO / OnePlus Game Space, Xiaomi Game Turbo...) can apply their performance profile to it
+     * by package, as they do for known games. The mode itself is the player's choice in that dashboard: an app cannot
+     * set it. Here it is logged, and the start-up phase is reported as loading (GameState, Android 13+), which some
+     * firmwares use to raise CPU clocks while a game loads.
+     */
+    private var gameModeLogged = false
+    private fun reportGameState(loading: Boolean) {
+        try {
+            val gm = getSystemService(android.app.GameManager::class.java) ?: return
+            if (!gameModeLogged) {
+                gameModeLogged = true
+                val mode = when (val m = gm.gameMode) {
+                    android.app.GameManager.GAME_MODE_UNSUPPORTED -> "UNSUPPORTED (the system has no game mode for this app)"
+                    android.app.GameManager.GAME_MODE_STANDARD -> "STANDARD"
+                    android.app.GameManager.GAME_MODE_PERFORMANCE -> "PERFORMANCE"
+                    android.app.GameManager.GAME_MODE_BATTERY -> "BATTERY"
+                    4 -> "CUSTOM"  // GAME_MODE_CUSTOM, Android 14
+                    else -> "mode $m"
+                }
+                CyPortJni.nativeLogLine("Android game mode: $mode (chosen by the player in the system's game dashboard / " +
+                    "the vendor's game space; this app declares performance and battery modes)")
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                val mode = if (loading) android.app.GameState.MODE_NONE else android.app.GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE
+                gm.setGameState(android.app.GameState(loading, mode))
+            }
+        } catch (e: Exception) {
+            CyPortJni.nativeLogLine("Android game mode: not available ($e)")
+        }
+    }
+
     /** The centred note of the start-up phase; gone for good once the game has presented a frame. */
     private fun updateStartupNote(frames: Long) {
         if (startupText.visibility != View.VISIBLE) return
         if (frames > 0) {
             startupText.visibility = View.GONE
+            reportGameState(loading = false)
             return
         }
-        if (startupSinceMs == 0L) startupSinceMs = SystemClock.elapsedRealtime()
+        if (startupSinceMs == 0L) {
+            startupSinceMs = SystemClock.elapsedRealtime()
+            reportGameState(loading = true)
+        }
         val secs = (SystemClock.elapsedRealtime() - startupSinceMs) / 1000
         CyPortJni.nativeGetStartupProgress(startupProgress)
         val (stage, done, total) = startupProgress
@@ -645,21 +667,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // extra copy.
         gameWidth = intent.getIntExtra(EXTRA_RENDER_WIDTH, 1920).coerceIn(160, 7680)
         gameHeight = intent.getIntExtra(EXTRA_RENDER_HEIGHT, 1080).coerceIn(90, 4320)
-        // Upscaler: the surface gets the (larger) output size; the runtime composites the game's smaller frame into
-        // it with FSR 1 / SGSR 1 instead of leaving the scaling to the compositor.
-        upscaler = intent.getIntExtra(EXTRA_UPSCALER, 0).let { if (it in 1..2) it else 0 }
-        outputHeight = intent.getIntExtra(EXTRA_OUTPUT_HEIGHT, 1080)
         // Widescreen: the game gets a screen with the phone's own aspect ratio (about 20:9) instead of 16:9, so its
         // picture fills the whole width. It is a real wider view (the game supports ultrawide), not a stretch; the
         // height stays what the launcher chose, the width grows.
         baseGameWidth = gameWidth
         if (!psoWarmupOnly && live.widescreen) setWideSize(true)
         surfaceView = AspectSurfaceView(this, gameWidth, gameHeight)
-        // The surface is either the render size (the phone scales it, the game draws straight into it) or the output
-        // size (the runtime upscales into it). The settings panel switches between the two while the game runs.
-        if (upscaler != 0 && !setUpscaleSurface(true)) upscaler = 0  // the panel is not larger than the render size
-        if (upscaler == 0) setUpscaleSurface(false)
-        if (!psoWarmupOnly) live.upscaler = upscaler  // what the panel shows as selected
+        // The surface has the render size: the phone scales it, the game draws straight into it. (The present-time
+        // FSR 1 / SGSR 1 upscalers that gave it a larger output size were removed in 0.1.271.)
+        surfaceView.holder.setFixedSize(gameWidth, gameHeight)
         surfaceView.holder.addCallback(this)
         root.addView(
             surfaceView,
@@ -753,7 +769,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         settingsPanel = GameSettingsPanel(
             this,
             live,
-            onUpscaler = { mode -> applyUpscaler(mode) },
             onWidescreen = { on -> applyWidescreen(on) },
             // Frame generation is LSFG only (0.1.235): it can be switched on in a run that shows the game and got a
             // Lossless.dll from the launcher.
@@ -779,44 +794,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private lateinit var surfaceView: AspectSurfaceView
-    private var outputHeight = 1080
     /** Widescreen: the screen's aspect ratio the game renders at (0 = off, 16:9 sizes). */
     private var screenAspect = 0.0
-    /** The surface has the output size (the runtime upscales into it) rather than the render size. */
-    private var upscaleSurface = false
     private var lastSurfaceW = 0
     private var lastSurfaceH = 0
-
-    /**
-     * Gives the surface the upscaler's output size, or the render size. Output: the launcher's fixed 16:9 choice when
-     * it is larger than the render size and fits the panel, otherwise the view's own pixels on the panel (OUTPUT_NATIVE: no second
-     * scaling by the system compositor, which would blur what FSR 1 / SGSR 1 sharpened). Returns false (render size
-     * kept) when the panel is not larger than the render size.
-     */
-    private fun setUpscaleSurface(on: Boolean): Boolean {
-        val holder = surfaceView.holder
-        if (on) {
-            if (outputHeight != OUTPUT_NATIVE) {
-                val (_, ow16, oh) = resolutionForHeight(outputHeight)
-                val ow = if (screenAspect > 0.0) wideWidth(oh, screenAspect) else ow16
-                // Taller than the panel: fall through to the panel's own pixels (see panelHeight).
-                if (oh > gameHeight && oh <= panelHeight(windowManager)) {
-                    holder.setFixedSize(ow, oh)
-                    upscaleSurface = true
-                    return true
-                }
-            }
-            val b = windowManager.currentWindowMetrics.bounds
-            if (minOf(b.width(), b.height()) > gameHeight) {
-                holder.setSizeFromLayout()
-                upscaleSurface = true
-                return true
-            }
-        }
-        holder.setFixedSize(gameWidth, gameHeight)
-        upscaleSurface = false
-        return !on
-    }
 
     /** The launcher's 16:9 width for the chosen render height (gameWidth is wider with widescreen on). */
     private var baseGameWidth = 1920
@@ -847,20 +828,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             return false
         }
         surfaceView.setAspect(gameWidth, gameHeight)
-        setUpscaleSurface(upscaleSurface)
+        surfaceView.holder.setFixedSize(gameWidth, gameHeight)
         CyPortJni.nativeSetDisplaySize(gameWidth, gameHeight)
-        return true
-    }
-
-    /** The panel's upscaler choice: resizes the surface when needed and tells the runtime. False = not possible. */
-    private fun applyUpscaler(mode: Int): Boolean {
-        if (mode != 0 && !upscaleSurface && !setUpscaleSurface(true)) {
-            Toast.makeText(this, tr("The render is not smaller than the screen: nothing to upscale", "Рендер не меньше экрана: растягивать нечего"), Toast.LENGTH_SHORT).show()
-            return false
-        }
-        if (mode == 0 && upscaleSurface) setUpscaleSurface(false)
-        upscaler = mode
-        CyPortJni.nativeSetPresentUpscaler(mode)
         return true
     }
 
@@ -1042,11 +1011,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val lsfgDll = if (psoWarmupOnly) "" else intent.getStringExtra(EXTRA_LSFG_DLL) ?: ""
         val displayHz = (display?.refreshRate ?: 60f).let { if (it >= 24f && it <= 480f) it else 60f }
         sentDisplayHz = displayHz  // the start value goes through nativeRunGame; changes through checkDisplayRate
-        // Sharpness of both upscalers before the first frame (the panel changes them later).
-        CyPortJni.nativeSetPresentSharpness(1, live.sharpFsr / 100f)
-        CyPortJni.nativeSetPresentSharpness(2, live.sharpSgsr / 100f)
         CyPortJni.nativeSetFpsLimit(if (psoWarmupOnly) 0 else live.fpsLimit)
         CyPortJni.nativeSetLowLatency(!psoWarmupOnly && live.lowLatency)
+        CyPortJni.nativeSetPresentUnlocked(!psoWarmupOnly && live.unlockRefresh)
         CyPortJni.nativeSetGameFg(live.gameFgEngine)
         CyPortJni.nativeSetMtlfxUpscaler(live.mtlfxUpscaler)
         CyPortJni.nativeSetAdpf(if (psoWarmupOnly) LiveSettings.ADPF_OFF else live.adpf)
@@ -1079,7 +1046,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 gpuTurbo,
                 psoWarmup,
                 perfDiag,
-                upscaler,
                 tuAutotune,
                 ir3Debug,
                 lsfgDll,
@@ -1114,7 +1080,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        // A size change of the surface the game already draws into (the upscaler was switched in the panel): the
+        // A size change of the surface the game already draws into (widescreen switched in the panel): the
         // runtime rebuilds its swapchain at the new size. The first call after a (re)creation only records the size.
         if (launched && lastSurfaceW != 0 && (width != lastSurfaceW || height != lastSurfaceH)) {
             CyPortJni.nativeSurfaceResized(width, height)

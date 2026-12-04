@@ -1,31 +1,21 @@
-// Part of metal_runtime.cpp: present path: FSR 1 / SGSR 1 upscaler, drawable composite, frame generation.
-// Included there, inside namespace cyport::gfx::metal and its anonymous namespace, at the place the code
+// Part of metal_runtime.cpp: present path: shader copy into a pre-rotated swapchain, drawable composite, frame
+// generation. Included there, inside namespace cyport::gfx::metal and its anonymous namespace, at the place the code
 // used to stand: it is not a translation unit of its own and relies on everything defined above the include.
 
-// --- Present-time upscaler (launcher choice: AMD FSR 1 or Qualcomm SGSR 1) ------------------------------------
-// The launcher gives the game a smaller screen (its render resolution) and the Android surface the output size;
-// presenting a composited drawable then runs a spatial upscaler instead of the bilinear blit. FSR 1 = EASU into an
-// output-size intermediate + RCAS into the swapchain image; SGSR 1 = one pass. Fragment passes (fullscreen
-// triangle): any swapchain format works and the tiler keeps each pass in GMEM. All of it is recorded at commit with
-// g_vk_cmd_mtx held. Shader sources and licenses: shaders/fsr1_easu.frag, fsr1_rcas.frag, sgsr1.frag.
+// --- Shader copy into the swapchain ---------------------------------------------------------------------------
+// A pre-rotated swapchain holds the picture turned, which a blit cannot do: the frame is drawn into it with a
+// fullscreen-triangle fragment pass (bilinear). Recorded at commit with g_vk_cmd_mtx held. The present-time spatial
+// upscalers that shared this pass (AMD FSR 1, Qualcomm SGSR 1, launcher "Output upscaler") were removed in 0.1.271:
+// the game's own FSR 3 / MetalFX upscaling replaces them.
 namespace present_up {
 
 constexpr uint32_t kVs[] = {
 #include "shaders/present_fullscreen.vert.spv.inc"
 };
-constexpr uint32_t kEasu[] = {
-#include "shaders/fsr1_easu.frag.spv.inc"
-};
-constexpr uint32_t kRcas[] = {
-#include "shaders/fsr1_rcas.frag.spv.inc"
-};
-constexpr uint32_t kSgsr[] = {
-#include "shaders/sgsr1.frag.spv.inc"
-};
 constexpr uint32_t kCopy[] = {
 #include "shaders/present_copy.frag.spv.inc"
 };
-enum Fs : uint32_t { kFsEasu = 0, kFsRcas = 1, kFsSgsr = 2, kFsCopy = 3, kFsCount = 4 };
+enum Fs : uint32_t { kFsCopy = 0, kFsCount = 1 };
 
 struct Push {
     float con0[4], con1[4], con2[4], con3[4];
@@ -34,7 +24,7 @@ struct Push {
     float srgb;
     float rot[4];  // pre-rotation: [0] = 0..3 (none / 90 / 180 / 270 clockwise), [1], [2] = target width, height
 };
-static_assert(sizeof(Push) == 96, "push constant block must match the present upscaler shaders");
+static_assert(sizeof(Push) == 96, "push constant block must match the present copy shader");
 
 // Swapchain pre-rotation (VkContext::swapchain_rotation): the target rectangle of a picture placed at (x, y) w x h in
 // the landscape frame the user sees, inside an image that holds that frame turned `rot` quarter turns clockwise.
@@ -53,10 +43,7 @@ VkExtent2D rotated_extent(uint32_t rot, VkExtent2D ext) {
     return (rot & 1) ? VkExtent2D{ext.height, ext.width} : ext;
 }
 
-constexpr uint32_t kSetRing = 32;          // descriptor sets reused round-robin (2 per frame >> frames in flight)
-// Sharpness comes from g_present_sharp_fsr / g_present_sharp_sgsr (0..1, set by the launcher and the in-game panel):
-constexpr float kRcasMaxStops = 2.0f;      // FSR 1 RCAS: 0 stops = sharpest, 2 = softest; amount 0.9 = 0.2 (default)
-constexpr float kSgsrMinEdgeSharp = 1.0f;  // SGSR 1 edge sharpness range 1..2; amount 1.0 = 2.0 (reference value)
+constexpr uint32_t kSetRing = 32;          // descriptor sets reused round-robin (1 per frame >> frames in flight)
 
 bool g_failed = false;
 bool g_ready = false;
@@ -74,12 +61,6 @@ struct PassObjs {
 };
 // (fs, target format, final pass, target cleared first)
 std::map<std::tuple<uint32_t, VkFormat, bool, bool>, PassObjs> g_passes;
-// FSR 1 intermediate (EASU output, output resolution).
-vk::VkAllocatedImage g_mid{};
-VkImageView g_mid_sample_view = VK_NULL_HANDLE;
-VkFramebuffer g_mid_fb = VK_NULL_HANDLE;
-VkFormat g_mid_fmt = VK_FORMAT_UNDEFINED;
-uint32_t g_mid_w = 0, g_mid_h = 0;
 
 bool ensure_base() {
     if (g_ready) return true;
@@ -92,9 +73,7 @@ bool ensure_base() {
         smci.pCode = code;
         return vkCreateShaderModule(dev, &smci, nullptr, &out) == VK_SUCCESS;
     };
-    bool ok = make_module(kVs, sizeof(kVs), g_vs) && make_module(kEasu, sizeof(kEasu), g_fs[kFsEasu]) &&
-              make_module(kRcas, sizeof(kRcas), g_fs[kFsRcas]) && make_module(kSgsr, sizeof(kSgsr), g_fs[kFsSgsr]) &&
-              make_module(kCopy, sizeof(kCopy), g_fs[kFsCopy]);
+    bool ok = make_module(kVs, sizeof(kVs), g_vs) && make_module(kCopy, sizeof(kCopy), g_fs[kFsCopy]);
     if (ok) {
         VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sci.magFilter = VK_FILTER_LINEAR;
@@ -139,7 +118,7 @@ bool ensure_base() {
         ok = vkAllocateDescriptorSets(dev, &dsai, g_sets) == VK_SUCCESS;
     }
     if (!ok) {
-        CYP_LOGE(kTag, "Present upscaler: Vulkan setup failed; falling back to the bilinear blit");
+        CYP_LOGE(kTag, "Present copy shader: Vulkan setup failed");
         return false;
     }
     g_failed = false;
@@ -240,35 +219,6 @@ const PassObjs* pass_objs(uint32_t fs, VkFormat fmt, bool final_pass, bool clear
     return &g_passes.emplace(key, po).first->second;
 }
 
-// FSR 1 intermediate of w x h. A resize only happens with a new swapchain size; the old image is left alive (it may
-// still be read by in-flight frames; see docs/workarounds.md).
-bool ensure_mid(uint32_t w, uint32_t h, VkFormat fmt, VkRenderPass rp) {
-    if (g_mid.image != VK_NULL_HANDLE && g_mid_w == w && g_mid_h == h && g_mid_fmt == fmt) return true;
-    vk::VkAllocatedImage img{};
-    if (!g_vk->create_image(w, h, 1, 1, fmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                            VK_IMAGE_ASPECT_COLOR_BIT, img)) {
-        return false;
-    }
-    VkImageView sv = create_2d_array_view(img.image, fmt, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
-    if (sv == VK_NULL_HANDLE) return false;
-    VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-    fbci.renderPass = rp;
-    fbci.attachmentCount = 1;
-    fbci.pAttachments = &img.view;
-    fbci.width = w;
-    fbci.height = h;
-    fbci.layers = 1;
-    VkFramebuffer fb = VK_NULL_HANDLE;
-    if (vkCreateFramebuffer(g_vk->device(), &fbci, nullptr, &fb) != VK_SUCCESS) return false;
-    g_mid = img;
-    g_mid_sample_view = sv;
-    g_mid_fb = fb;
-    g_mid_fmt = fmt;
-    g_mid_w = w;
-    g_mid_h = h;
-    return true;
-}
-
 VkFramebuffer swap_fb(VkRenderPass rp, VkImageView view, VkExtent2D ext) {
     std::vector<uint64_t> key{reinterpret_cast<uint64_t>(rp), ext.width, ext.height, reinterpret_cast<uint64_t>(view)};
     std::lock_guard fb_lock(g_rp_fb_mtx);  // render pass begin uses the cache in recording mode
@@ -318,54 +268,26 @@ void draw_pass(VkCommandBuffer cmd, const PassObjs& po, VkFramebuffer fb, VkExte
     vkCmdEndRenderPass(cmd);
 }
 
-// Records the upscale of `src` (sw x sh) into swapchain image `view` at (ox, oy) dw x dh. Returns false when the
-// upscaler cannot run (the caller then blits). Caller holds g_vk_cmd_mtx.
-// `ext`, (ox, oy), dw x dh are in the landscape frame the user sees; `rot` is the swapchain's pre-rotation (the image
-// is rotated_extent(rot, ext)). `upscale`: the picture is enlarged and the launcher's upscaler may run. With a
-// rotation and no upscaler the picture is drawn with the plain bilinear copy shader (a blit cannot turn it).
+// Records the bilinear shader copy of `src` (sw x sh) into the pre-rotated swapchain image `view` at (ox, oy) dw x dh.
+// Returns false when it cannot run (no rotation: the caller blits; a rotation: the caller leaves the frame black).
+// Caller holds g_vk_cmd_mtx. `ext`, (ox, oy), dw x dh are in the landscape frame the user sees; `rot` is the
+// swapchain's pre-rotation (the image is rotated_extent(rot, ext)).
 bool record(CypMTLCommandBuffer* cb, CypMTLTexture* src, VkImageView swap_view, VkExtent2D ext, int32_t ox, int32_t oy,
-            uint32_t dw, uint32_t dh, uint32_t rot, bool upscale) CYP_REQUIRES(g_vk_cmd_mtx) {
-    uint32_t mode = upscale ? g_present_mode.load(std::memory_order_relaxed) : 0;
-    if (mode != 1 && mode != 2) mode = rot != 0 ? 3 : 0;
-    if (mode == 0 || src->array_view == VK_NULL_HANDLE || !ensure_base()) return false;
+            uint32_t dw, uint32_t dh, uint32_t rot) CYP_REQUIRES(g_vk_cmd_mtx) {
+    if (rot == 0 || src->array_view == VK_NULL_HANDLE || !ensure_base()) return false;
     const VkExtent2D img_ext = rotated_extent(rot, ext);
     const VkRect2D dst = rotated_rect(rot, ext, ox, oy, dw, dh);
-    const float rot_pc[4] = {static_cast<float>(rot), static_cast<float>(img_ext.width),
-                             static_cast<float>(img_ext.height), 0.0f};
-    const float amount = std::clamp((mode == 1 ? g_present_sharp_fsr : g_present_sharp_sgsr)
-                                        .load(std::memory_order_relaxed), 0.0f, 1.0f);
-    // FSR 1: RCAS "sharpness" in stops (exp2(-stops) goes to the shader); SGSR 1: its EdgeSharpness.
-    const float sharp = mode == 1 ? std::exp2(-kRcasMaxStops * (1.0f - amount)) : kSgsrMinEdgeSharp + amount;
-    {
-        // The panel's slider sends many values while it is dragged: one line a second at most.
-        static float s_logged = -1.0f;
-        static uint32_t s_logged_mode = 0;
-        static int64_t s_logged_ns = 0;
-        const int64_t now = mono_now_ns();
-        if (mode != 3 && (amount != s_logged || mode != s_logged_mode) && now - s_logged_ns > 1'000'000'000LL) {
-            CYP_LOGI(kTag, "Present upscaler %s: sharpness %.0f%% (%s %.2f)", mode == 1 ? "FSR 1" : "SGSR 1",
-                     static_cast<double>(amount) * 100.0, mode == 1 ? "RCAS stops" : "edge sharpness",
-                     static_cast<double>(mode == 1 ? kRcasMaxStops * (1.0f - amount) : sharp));
-            s_logged = amount;
-            s_logged_mode = mode;
-            s_logged_ns = now;
-        }
-    }
     const uint32_t sw = std::max(1u, src->vk_img.width), sh = std::max(1u, src->vk_img.height);
     const VkFormat sc_fmt = g_vk->swapchain_format();
     const bool src_srgb = srgb_to_unorm(src->vk_img.format) != src->vk_img.format;
     const bool dst_srgb = srgb_to_unorm(sc_fmt) != sc_fmt;
-    const bool fsr = mode == 1;
     // Bars around the picture (aspect differs from the swapchain's) need the black clear; a full cover does not.
     const bool covers = ox == 0 && oy == 0 && dw == ext.width && dh == ext.height;
-    const PassObjs* final_po = pass_objs(fsr ? kFsRcas : mode == 2 ? kFsSgsr : kFsCopy, sc_fmt, true, !covers);
-    // Linear values (sRGB drawable) keep 16 bits in the intermediate; gamma-encoded ones fit 8.
-    const VkFormat mid_fmt = src_srgb ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
-    const PassObjs* mid_po = fsr ? pass_objs(kFsEasu, mid_fmt, false, false) : nullptr;
-    if (!final_po || (fsr && (!mid_po || !ensure_mid(dw, dh, mid_fmt, mid_po->rp)))) {
+    const PassObjs* final_po = pass_objs(kFsCopy, sc_fmt, true, !covers);
+    if (!final_po) {
         static std::atomic<uint32_t> s_warn{0};
         if (s_warn.fetch_add(1, std::memory_order_relaxed) < 3) {
-            CYP_LOGW(kTag, "Present upscaler: pipeline / intermediate creation failed; bilinear blit used");
+            CYP_LOGW(kTag, "Present copy shader: pipeline creation failed");
         }
         return false;
     }
@@ -374,14 +296,12 @@ bool record(CypMTLCommandBuffer* cb, CypMTLTexture* src, VkImageView swap_view, 
     {
         static uint64_t s_last = 0;
         const uint64_t key = (static_cast<uint64_t>(sw) << 48) ^ (static_cast<uint64_t>(sh) << 32) ^
-                             (static_cast<uint64_t>(dw) << 16) ^ dh ^ (static_cast<uint64_t>(mode) << 60) ^
-                             (static_cast<uint64_t>(rot) << 58);
+                             (static_cast<uint64_t>(dw) << 16) ^ dh ^ (static_cast<uint64_t>(rot) << 58);
         if (key != s_last) {
             s_last = key;
-            CYP_LOGI(kTag, "Present %s: %ux%u -> %ux%u at (%d,%d) in swapchain %ux%u (src VkFormat %d%s, "
-                     "swapchain VkFormat %d), swapchain image %s; pre-rotation %u deg (image %ux%u, target rect "
+            CYP_LOGI(kTag, "Present bilinear copy (shader): %ux%u -> %ux%u at (%d,%d) in swapchain %ux%u (src VkFormat "
+                     "%d%s, swapchain VkFormat %d), swapchain image %s; pre-rotation %u deg (image %ux%u, target rect "
                      "(%d,%d) %ux%u)",
-                     fsr ? "upscaler FSR 1 (EASU + RCAS)" : mode == 2 ? "upscaler SGSR 1" : "bilinear copy (shader)",
                      sw, sh, dw, dh, ox, oy, ext.width, ext.height, static_cast<int>(src->vk_img.format),
                      src_srgb ? " sRGB" : "", static_cast<int>(sc_fmt),
                      covers ? "not cleared (fully covered)" : "cleared for the bars", rot * 90, img_ext.width,
@@ -405,35 +325,19 @@ bool record(CypMTLCommandBuffer* cb, CypMTLTexture* src, VkImageView swap_view, 
                          0, nullptr, 1, &ib);
     Push pc{};
     pc.srgb = (src_srgb && !dst_srgb) ? 1.0f : 0.0f;
-    std::memcpy(pc.rot, rot_pc, sizeof(pc.rot));
-    if (fsr) {
-        // FsrEasuCon(viewport = input size = sw x sh, output = dw x dh).
-        const float isx = 1.0f / static_cast<float>(sw), isy = 1.0f / static_cast<float>(sh);
-        const float scx = static_cast<float>(sw) / static_cast<float>(dw);
-        const float scy = static_cast<float>(sh) / static_cast<float>(dh);
-        const Push e{{scx, scy, 0.5f * scx - 0.5f, 0.5f * scy - 0.5f}, {isx, isy, isx, -isy}, {-isx, 2.0f * isy, isx,
-                     2.0f * isy}, {0.0f, 4.0f * isy, 0.0f, 0.0f}, {0.0f, 0.0f}, 0.0f, 0.0f};
-        draw_pass(cmd, *mid_po, g_mid_fb, {dw, dh}, src->array_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0, dw,
-                  dh, e);
-        pc.offset[0] = static_cast<float>(ox);
-        pc.offset[1] = static_cast<float>(oy);
-        pc.sharp = sharp;
-        draw_pass(cmd, *final_po, sfb, img_ext, g_mid_sample_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  dst.offset.x, dst.offset.y, dst.extent.width, dst.extent.height, pc);
-    } else {
-        pc.con0[0] = 1.0f / static_cast<float>(dw);
-        pc.con0[1] = 1.0f / static_cast<float>(dh);
-        pc.con1[0] = 1.0f / static_cast<float>(sw);
-        pc.con1[1] = 1.0f / static_cast<float>(sh);
-        pc.con1[2] = static_cast<float>(sw);
-        pc.con1[3] = static_cast<float>(sh);
-        pc.offset[0] = static_cast<float>(ox);
-        pc.offset[1] = static_cast<float>(oy);
-        pc.sharp = sharp;
-        // SGSR 1 and the plain copy (con0 = 1 / output size is all the copy reads).
-        draw_pass(cmd, *final_po, sfb, img_ext, src->array_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  dst.offset.x, dst.offset.y, dst.extent.width, dst.extent.height, pc);
-    }
+    pc.rot[0] = static_cast<float>(rot);
+    pc.rot[1] = static_cast<float>(img_ext.width);
+    pc.rot[2] = static_cast<float>(img_ext.height);
+    pc.con0[0] = 1.0f / static_cast<float>(dw);  // all the copy shader reads besides the offset
+    pc.con0[1] = 1.0f / static_cast<float>(dh);
+    pc.con1[0] = 1.0f / static_cast<float>(sw);
+    pc.con1[1] = 1.0f / static_cast<float>(sh);
+    pc.con1[2] = static_cast<float>(sw);
+    pc.con1[3] = static_cast<float>(sh);
+    pc.offset[0] = static_cast<float>(ox);
+    pc.offset[1] = static_cast<float>(oy);
+    draw_pass(cmd, *final_po, sfb, img_ext, src->array_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, dst.offset.x,
+              dst.offset.y, dst.extent.width, dst.extent.height, pc);
     // Drawable back home; the next frame's writes into it wait for these reads.
     ib.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     ib.newLayout = src_home;
@@ -449,7 +353,6 @@ bool record(CypMTLCommandBuffer* cb, CypMTLTexture* src, VkImageView swap_view, 
     cb->raster_owner = nullptr;
     return true;
 }
-
 }  // namespace present_up
 
 // Presenting a composited drawable: copy the game's frame into the acquired swapchain image, scaled to fit
@@ -487,9 +390,7 @@ void record_composite_into(CypMTLCommandBuffer* cb, CypMTLTexture* src, uint32_t
     if (ext.height - dh <= 2) dh = ext.height;
     const int32_t ox = static_cast<int32_t>((ext.width - dw) / 2);
     const int32_t oy = static_cast<int32_t>((ext.height - dh) / 2);
-    g_present_src_dst.store((static_cast<uint64_t>(sw & 0xFFFF) << 48) | (static_cast<uint64_t>(sh & 0xFFFF) << 32) |
-                                (static_cast<uint64_t>(dw & 0xFFFF) << 16) | (dh & 0xFFFF),
-                            std::memory_order_relaxed);
+
     {
         static uint64_t s_last = 0;
         const uint64_t key = (static_cast<uint64_t>(sw) << 48) ^ (static_cast<uint64_t>(sh) << 32) ^
@@ -501,12 +402,11 @@ void record_composite_into(CypMTLCommandBuffer* cb, CypMTLTexture* src, uint32_t
         }
     }
     const uint32_t rot = g_vk->swapchain_rotation();
-    if (dw > sw || dh > sh || rot != 0) {
-        // Upscaling: FSR 1 / SGSR 1 when the launcher chose one (falls through to the blit otherwise). A pre-rotated
-        // swapchain always takes this path (the shader copy when no upscaler runs): a blit cannot turn the picture.
+    if (rot != 0) {
+        // A pre-rotated swapchain takes the shader copy: a blit cannot turn the picture.
         const auto& views = g_vk->swapchain_views();
         if (image_index < views.size() &&
-            present_up::record(cb, src, views[image_index], ext, ox, oy, dw, dh, rot, dw > sw || dh > sh)) {
+            present_up::record(cb, src, views[image_index], ext, ox, oy, dw, dh, rot)) {
             return;
         }
         if (rot != 0) {
@@ -615,7 +515,7 @@ void record_drawable_composite(CypMTLCommandBuffer* cb, CypCAMetalDrawable* d) C
 // --- Frame generation (LSFG) at present ------------------------------------------------------------------------
 // With frame generation on (graphics/framegen/lsfg_host.hpp) a presented composited drawable gives two or three
 // swapchain images instead of one: the engine takes the game's frame N, builds the frames that lie between N-1 and
-// N into storage images of ours, and each of them goes through the same composite / upscaler path into a swapchain
+// N into storage images of ours, and each of them goes through the same composite path into a swapchain
 // image of its own, all in the presenting command buffer. present_after_commit then shows the generated frames
 // first and frame N itself a fraction of the frame period later (fg_pacer): interpolation costs one output interval
 // of latency by construction.

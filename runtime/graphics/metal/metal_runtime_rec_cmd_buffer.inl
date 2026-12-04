@@ -116,8 +116,11 @@ std::vector<PsoVariantKey> g_pso_variant_list;
 // same address must not inherit them). Its VkPipelines go once command buffers in flight are done with them.
 void render_pso_dtor(objc::ObjcObject* o) {
     auto* pso = static_cast<CypMTLRenderPipelineState*>(o);
+    render_pso_cancel_compile(pso);  // a queued compile is dropped, a running one finishes first
+    bg_cancel_owner(pso);            // the same for its background full compile (metal_runtime_pso_gpl.inl)
     std::vector<VkPipeline> pipes{pso->pipeline};
     pso->pipeline = VK_NULL_HANDLE;
+    if (const VkPipeline opt = pso->optimized.exchange(VK_NULL_HANDLE, std::memory_order_acq_rel)) pipes.push_back(opt);
     {
         std::lock_guard lock(g_pso_variant_mtx);
         std::erase_if(g_pso_variant_list, [pso, &pipes](const PsoVariantKey& v) {
@@ -160,9 +163,23 @@ VkPipeline resolve_pso_variant(CypMTLRenderCommandEncoder* enc, CypMTLRenderPipe
                  "(fs=%s)", pso->sig.color[0], pso->sig.color[1], pso->sig.color[2], pso->sig.color[3], pso->sig.ds,
                  sig.color[0], sig.color[1], sig.color[2], sig.color[3], sig.ds, fn_name_or(pso->fragment_fn, "none"));
     }
-    VkPipeline built = compile_graphics_pipeline_for_rp(
-        pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, sig, blend, pso->pipeline_layout,
-        compat_render_pass(sig), pso->vertex_input, debug_vs, clamp);
+    // Built on the render thread at its first use: from the cache, or linked from libraries (0.1.270,
+    // metal_runtime_pso_gpl.inl; the full compile then only fills the cache for the next run), else compiled in full.
+    VkPipeline built = VK_NULL_HANDLE;
+    if (!debug_vs) {
+        bool linked = false;
+        built = gpl_fast_pipeline(pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, sig, blend,
+                                  pso->pipeline_layout, compat_render_pass(sig), pso->vertex_input, clamp, &linked);
+        if (linked) {
+            gpl_queue_cache_fill(pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, sig, blend,
+                                 pso->pipeline_layout, compat_render_pass(sig), pso->vertex_input, clamp);
+        }
+    }
+    if (built == VK_NULL_HANDLE) {
+        built = compile_graphics_pipeline_for_rp(pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, sig,
+                                                 blend, pso->pipeline_layout, compat_render_pass(sig),
+                                                 pso->vertex_input, debug_vs, clamp);
+    }
     std::lock_guard lock(g_pso_variant_mtx);
     for (const auto& v : g_pso_variant_list) {
         if (v.pso == pso && v.sig == sig && v.debug_vs == debug_vs && v.clamp == clamp) {
@@ -196,7 +213,7 @@ VkPipeline resolve_pso_pipeline(CypMTLRenderCommandEncoder* enc, CypMTLRenderPip
         }
     }
     if (clamp) return resolve_pso_variant(enc, pso, false, true);
-    if (enc->active_render_pass == VK_NULL_HANDLE || enc->active_sig == pso->sig) return pso->pipeline;
+    if (enc->active_render_pass == VK_NULL_HANDLE || enc->active_sig == pso->sig) return render_pso_main_pipeline(pso);
     return resolve_pso_variant(enc, pso, false, false);
 }
 

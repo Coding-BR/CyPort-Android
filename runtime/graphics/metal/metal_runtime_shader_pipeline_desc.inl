@@ -11,6 +11,8 @@ void scan_spirv_vertex_inputs(const std::vector<uint32_t>& spv, CypMTLFunction* 
     fn->vertex_input_mask = fn->vertex_input_int_mask = fn->vertex_input_sint_mask = 0;
     fn->frag_input_mask = fn->frag_input_int_mask = fn->frag_input_flat_mask = 0;
     fn->frag_input_noperspective_mask = fn->frag_input_centroid_mask = fn->frag_input_sample_mask = 0;
+    // EXP kExpQcomUboCbuffers: which push-descriptor UBO bindings the module reads (bound at every draw / dispatch).
+    fn->ubo_mask = ubo_cbuffers() ? spirv_ubo_binding_mask(spv) : 0u;
     const bool fragment = fn->meta.stage == ShaderStage::Fragment;
     if (spv.size() < 5 || (fn->meta.stage != ShaderStage::Vertex && !fragment)) return;
     std::unordered_map<uint32_t, uint32_t> loc, ptr_pointee, vec_comp, int_sign;

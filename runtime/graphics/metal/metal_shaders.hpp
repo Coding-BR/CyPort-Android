@@ -85,6 +85,21 @@ bool u64_split_by_bitcast_ok();
 void set_subgroup_inactive_source_unsafe(bool unsafe);
 bool subgroup_inactive_source_unsafe();
 
+// EXP bit kExpQcomUboCbuffers (0.1.272, docs/dxvk-vkd3d-review.md item 3; Qualcomm's driver only): a `constant`
+// [[buffer(0..7)]] parameter whose loads sit at constant offsets below kUboWords words is read through a uniform buffer
+// (set kUboSet, binding = slot, fragment slots + kUboFragmentBindingBase) instead of its device address. The runtime
+// binds the buffer at its address rounded down to kUboAlign; the shader adds the rest ((address & 255) / 4 words).
+// Loads with a dynamic index or a larger offset stay device-address loads. Ray tracing kernels are left alone. A cache
+// variant of its own (_q16).
+constexpr uint32_t kUboSet = 2;
+constexpr uint32_t kUboAlign = 256;
+constexpr uint32_t kUboWords = 16384;  // 64 KiB bound per slot
+constexpr uint32_t kUboFragmentBindingBase = 8;
+void set_ubo_cbuffers(bool on);
+bool ubo_cbuffers();
+// The kUboSet bindings a module declares (bit b = binding b).
+uint32_t spirv_ubo_binding_mask(const std::vector<uint32_t>& words);
+
 // Developer environment switches that change the translator's output, read once: 1 = CYP_NO_CONST_HOIST (no
 // constant-load hoisting). Bit 2 was CYP_NO_CFG_STRUCT until 0.1.231: the CFG structurizer is now the only path
 // for control flow the block order cannot express. A nonzero mask selects its own disk cache variant ("_e<mask>"),

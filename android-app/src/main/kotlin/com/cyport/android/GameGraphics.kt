@@ -46,6 +46,10 @@ object GameGraphics {
     private fun off(vararg names: String) = names.map { Op(FT, it, BOOL, 0, 0f) }
     private fun on(vararg names: String) = names.map { Op(FT, it, BOOL, 0, 1f) }
     private fun scale(group: String, factor: Float, vararg names: String) = names.map { Op(group, it, FLOAT, 1, factor) }
+    private fun mipBias(bias: Float) = listOf(
+        Op("Editor/MipBias", "EnableCustomMipBias", BOOL, 0, 1f),
+        Op("Editor/MipBias", "ForceCustomMipBias", FLOAT, 0, bias),
+    )
 
     private val cascadeRanges = arrayOf(
         "CascadeRange0", "CascadeRange1", "CascadeRange2", "CascadeRange3",
@@ -128,6 +132,26 @@ object GameGraphics {
                 "без экранных отражений: около −1 мс (на мокрых улицах может быть больше)",
                 off("ScreenSpaceReflection", "ScreenSpacePlanarReflection")),
             ULTRA,
+        )),
+        // Texture mip bias of the frame (docs/game-cvars.md, function 0x1046271ac): with the game's upscaler on it is
+        // log2(render width / output width) - 1, clamped to [-3, 0], e.g. -2 with FSR "Performance": textures are
+        // read from finer mips than the output resolution needs, one level finer even than the output's own. With
+        // Editor/MipBias/EnableCustomMipBias the frame uses ForceCustomMipBias instead (read every frame, so the
+        // level applies live). Coarser mips mean fewer texture bytes read per pixel and better cache hits; on a phone
+        // screen the difference in sharpness is small. Unmeasured (2026-12-04): fps / picture to be checked.
+        Group("mipbias", "Texture sharpness", "Резкость текстур", listOf(
+            Level("+1", "+1", "textures one mip level coarser than the screen needs: least memory traffic, " +
+                "visibly softer up close",
+                "текстуры на уровень грубее, чем нужно экрану: меньше всего чтений памяти, вблизи заметно мягче",
+                mipBias(1f)),
+            Level("+0.5", "+0,5", "half a mip level coarser: a little softer",
+                "на полуровня грубее: чуть мягче", mipBias(0.5f)),
+            Level("0", "0", "mips that fit the screen: without the extra sharpening the game adds with its " +
+                "upscaler (up to 2-3 levels finer); no change without an upscaler",
+                "мипы по экрану: без лишней резкости, которую игра добавляет с апскейлером (до 2–3 уровней " +
+                    "мельче); без апскейлера ничего не меняет",
+                mipBias(0f)),
+            Level("GAME", "ИГРА", "as the game set it", "как задала игра", emptyList()),
         )),
         Group("world", "World detail", "Детали мира", listOf(
             Level("OFF", "ВЫКЛ", "no hair, decals or weather: about −0.9 ms in an empty scene",

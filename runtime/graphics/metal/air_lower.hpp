@@ -422,6 +422,21 @@ private:
     // (non-32-bit components, unaligned offset); the caller then uses emit_phys_load.
     uint32_t t_ptr_psb_u32_s4{};
     uint32_t t_rarr_u32_s4{};  // uint[] with ArrayStride 4, member of the read-only Block
+    // EXP kExpQcomUboCbuffers (metal_shaders.hpp kUboSet): guarded root of a `constant` [[buffer(0..7)]] parameter ->
+    // its uniform block variable and the u32 word delta ((address & (kUboAlign - 1)) / 4). emit_root_load reads loads
+    // at constant offsets off such a root from the block. Empty when the experiment is off.
+    struct UboRoot {
+        uint32_t var = 0;
+        uint32_t delta = 0;
+    };
+    std::unordered_map<uint32_t, UboRoot> ubo_roots;
+    uint32_t ubo_slot_var[kPcInlineBufs]{};  // declared in declare_stage_interface (interface list), 0 = none
+    void declare_ubo_blocks();
+    uint32_t t_ptr_ubo_u32{};  // Uniform uint* (scalar layout, ArrayStride 4)
+    uint32_t ubo_block_ptr_t{};
+    uint32_t ubo_loads = 0;  // loads that went through a block (statistics)
+    // The block of `slot` and the word delta of the parameter's address `bda_u64` ({} = the slot has no block).
+    UboRoot make_ubo_root(uint32_t slot, uint32_t bda_u64);
 
     // --- State set up by setup_grid_clip() (or used from there on).
     uint32_t bb0_lbl{};

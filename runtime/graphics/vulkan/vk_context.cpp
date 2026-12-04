@@ -183,6 +183,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         p2.pNext = &drv;
         vkGetPhysicalDeviceProperties2(physical_device_, &p2);
         driver_is_turnip_ = drv.driverID == VK_DRIVER_ID_MESA_TURNIP;
+        driver_is_qualcomm_ = drv.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
         CYP_LOGI(kTag, "Driver [%s]: id=%d name='%s' info='%s' driverVersion=0x%08x conformance=%u.%u.%u.%u",
                  driver_label_.c_str(), static_cast<int>(drv.driverID), drv.driverName, drv.driverInfo,
                  props.driverVersion, drv.conformanceVersion.major, drv.conformanceVersion.minor,
@@ -298,6 +299,25 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     if (eds3_ext) {
         *query_tail = &eds3_feat;
         query_tail = &eds3_feat.pNext;
+    }
+    // Graphics pipeline libraries (DXVK's answer to compile stutter): each shader stage compiled once as a library,
+    // pipelines linked from them in milliseconds (metal_runtime_pso_gpl.inl).
+    const bool gpl_ext = avail_set.count(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) != 0 &&
+                         avail_set.count(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) != 0;
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    if (gpl_ext) {
+        *query_tail = &gpl_feat;
+        query_tail = &gpl_feat.pNext;
+    }
+    // Shader module identifiers (DXVK / vkd3d-proton): a stage names its module by the driver's identifier, so a
+    // pipeline the cache already has is created without reading SPIR-V from disk (metal_runtime_pso_library.inl).
+    const bool smi_ext = avail_set.count(VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME) != 0;
+    VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT};
+    if (smi_ext) {
+        *query_tail = &smi_feat;
+        query_tail = &smi_feat.pNext;
     }
     // Ray tracing (docs/raytracing.md): ray queries over acceleration structures. VK_KHR_deferred_host_operations
     // is a dependency of VK_KHR_acceleration_structure and has to be enabled with it.
@@ -437,6 +457,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     en13.robustImageAccess = vk13.robustImageAccess;
     // Fragment discard is translated to OpDemoteToHelperInvocation (air_lower_builtins.cpp, demote_fn).
     en13.shaderDemoteToHelperInvocation = vk13.shaderDemoteToHelperInvocation;
+    // FAIL_ON_PIPELINE_COMPILE_REQUIRED: "is this pipeline in the cache?" without compiling it (vkd3d-proton's trick).
+    en13.pipelineCreationCacheControl = vk13.pipelineCreationCacheControl;
+    has_cache_control_ = vk13.pipelineCreationCacheControl == VK_TRUE;
     CYP_LOGI(kTag, "shaderDemoteToHelperInvocation=%u", vk13.shaderDemoteToHelperInvocation);
     if (!vk13.shaderDemoteToHelperInvocation) {
         CYP_LOGW(kTag, "shaderDemoteToHelperInvocation unsupported: fragment shaders with discard will fail to build");
@@ -471,10 +494,67 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         dev_exts.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
         has_exec_props_ = true;
     }
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT en_gpl{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    if (gpl_ext && gpl_feat.graphicsPipelineLibrary) {
+        en_gpl.graphicsPipelineLibrary = VK_TRUE;
+        *enable_tail = &en_gpl;
+        enable_tail = &en_gpl.pNext;
+        dev_exts.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+        dev_exts.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+        has_gpl_ = true;
+        VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gpl_props{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 gp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        gp2.pNext = &gpl_props;
+        vkGetPhysicalDeviceProperties2(physical_device_, &gp2);
+        gpl_fast_linking_ = gpl_props.graphicsPipelineLibraryFastLinking == VK_TRUE;
+        CYP_LOGI(kTag, "Pipeline libraries: VK_EXT_graphics_pipeline_library enabled (fastLinking=%u, "
+                 "independentInterpolationDecoration=%u) | pipelineCreationCacheControl=%u",
+                 gpl_props.graphicsPipelineLibraryFastLinking,
+                 gpl_props.graphicsPipelineLibraryIndependentInterpolationDecoration,
+                 has_cache_control_ ? 1u : 0u);
+    } else {
+        CYP_LOGI(kTag, "Pipeline libraries: not offered (extension=%u feature=%u) | pipelineCreationCacheControl=%u",
+                 gpl_ext ? 1u : 0u, gpl_ext ? gpl_feat.graphicsPipelineLibrary : 0u, has_cache_control_ ? 1u : 0u);
+    }
     CYP_LOGI(kTag, "VK_EXT_device_fault: available=%u deviceFault=%u | dynDepthClamp=%u | pipelineExecutableInfo=%u | "
              "bufferMarker=%u (per-draw breadcrumbs)",
              fault_ext ? 1u : 0u, fault_ext ? fault_feat.deviceFault : 0u, has_dyn_depth_clamp_ ? 1u : 0u,
              has_exec_props_ ? 1u : 0u, has_buffer_marker_ ? 1u : 0u);
+    // EXP kExpQcomUboCbuffers (metal_shaders.hpp kUboSet): constant buffers through push-descriptor UBOs, on Qualcomm's
+    // proprietary driver only. Needs VK_KHR_push_descriptor, std430 / scalar uniform blocks (uint arrays of stride 4),
+    // 64 KiB per binding and an offset alignment the runtime's 256-byte rounding satisfies.
+    if (ubo_cbuffers_requested_) {
+        const bool pd_ext = avail_set.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) != 0;
+        const bool layout_ok = vk12.uniformBufferStandardLayout == VK_TRUE || vk12.scalarBlockLayout == VK_TRUE;
+        const bool range_ok = props.limits.maxUniformBufferRange >= 65536u &&
+                              props.limits.minUniformBufferOffsetAlignment <= 256u;
+        if (driver_is_qualcomm_ && pd_ext && layout_ok && range_ok) {
+            dev_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+            en12.uniformBufferStandardLayout = vk12.uniformBufferStandardLayout;
+            ubo_cbuffers_ = true;
+        }
+        CYP_LOGI(kTag, "Constant buffers as UBOs (EXP): requested; Qualcomm driver=%u push_descriptor=%u "
+                 "uniformBufferStandardLayout=%u scalarBlockLayout=%u maxUniformBufferRange=%u "
+                 "minUniformBufferOffsetAlignment=%llu -> %s",
+                 driver_is_qualcomm_ ? 1u : 0u, pd_ext ? 1u : 0u, vk12.uniformBufferStandardLayout,
+                 vk12.scalarBlockLayout, props.limits.maxUniformBufferRange,
+                 static_cast<unsigned long long>(props.limits.minUniformBufferOffsetAlignment),
+                 ubo_cbuffers_ ? "ON" : "off (needs all of them)");
+    }
+    VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT en_smi{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT};
+    if (smi_ext && smi_feat.shaderModuleIdentifier && has_cache_control_ && module_ids_requested_) {
+        en_smi.shaderModuleIdentifier = VK_TRUE;
+        *enable_tail = &en_smi;
+        enable_tail = &en_smi.pNext;
+        dev_exts.push_back(VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME);
+        has_module_ids_ = true;
+    }
+    CYP_LOGI(kTag, "Shader module identifiers: extension=%u feature=%u requested=%u -> %s", smi_ext ? 1u : 0u,
+             smi_ext ? smi_feat.shaderModuleIdentifier : 0u, module_ids_requested_ ? 1u : 0u,
+             has_module_ids_ ? "ON (cache hits need no SPIR-V)" : "off");
     VkPhysicalDeviceAccelerationStructureFeaturesKHR en_as{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
     VkPhysicalDeviceRayQueryFeaturesKHR en_rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
@@ -536,6 +616,22 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
                      get_refresh_cycle_ ? "vkGetRefreshCycleDurationGOOGLE" : "null",
                      get_past_timing_ ? "vkGetPastPresentationTimingGOOGLE" : "null");
             has_display_timing_ = false;
+        }
+    }
+    if (ubo_cbuffers_) {
+        push_descriptor_set_ = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
+            vkGetDeviceProcAddr(device_, "vkCmdPushDescriptorSetKHR"));
+        if (!push_descriptor_set_) {
+            CYP_LOGW(kTag, "Constant buffers as UBOs: vkCmdPushDescriptorSetKHR = NULL, experiment off");
+            ubo_cbuffers_ = false;
+        }
+    }
+    if (has_module_ids_) {
+        get_module_identifier_ = reinterpret_cast<PFN_vkGetShaderModuleIdentifierEXT>(
+            vkGetDeviceProcAddr(device_, "vkGetShaderModuleIdentifierEXT"));
+        if (!get_module_identifier_) {
+            CYP_LOGW(kTag, "Shader module identifiers: vkGetShaderModuleIdentifierEXT = NULL, not used");
+            has_module_ids_ = false;
         }
     }
     if (has_buffer_marker_) {
@@ -721,7 +817,31 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     swci.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
                               ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
                               : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
-    swci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    // FIFO waits for the display's refresh: with the game's FSR 3 frame generation two images per game frame then
+    // cap the game at half the refresh rate (60 Hz panel -> 30 game fps, 120 Hz -> 60). Unlocked: MAILBOX / IMMEDIATE.
+    VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    if (present_unlocked_) {
+        uint32_t pm_n = 0;
+        vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_, &pm_n, nullptr);
+        std::vector<VkPresentModeKHR> pms(pm_n);
+        if (pm_n) vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_, &pm_n, pms.data());
+        auto has = [&](VkPresentModeKHR m) { return std::find(pms.begin(), pms.end(), m) != pms.end(); };
+        if (has(VK_PRESENT_MODE_MAILBOX_KHR)) {
+            present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+        } else if (has(VK_PRESENT_MODE_IMMEDIATE_KHR)) {
+            present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        }
+        std::string list;
+        for (VkPresentModeKHR m : pms) list += (list.empty() ? "" : " ") + std::to_string(static_cast<int>(m));
+        CYP_LOGI(kTag, "Swapchain present mode: refresh-rate cap unlocked -> %s (surface offers modes: %s; 0 IMMEDIATE, "
+                 "1 MAILBOX, 2 FIFO, 3 FIFO_RELAXED)",
+                 present_mode == VK_PRESENT_MODE_MAILBOX_KHR     ? "MAILBOX"
+                 : present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE"
+                                                                 : "FIFO (no other mode offered)",
+                 list.c_str());
+    }
+    swci.presentMode = present_mode;
+    present_mode_ = present_mode;
     swci.clipped = VK_TRUE;
     swci.oldSwapchain = old_swapchain;
 
@@ -1261,6 +1381,11 @@ bool VkContext::create_buffer(
 
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(device_, out_buf.buffer, &req);
+    // Constant buffers as UBOs (EXP): the runtime binds a buffer at its address rounded down to 256 bytes, which must
+    // not fall before the buffer's start.
+    if (ubo_cbuffers_ && (usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
+        req.alignment = std::max<VkDeviceSize>(req.alignment, 256);
+    }
     uint32_t mem_type = find_memory_type(req.memoryTypeBits, mem_props);
     if (mem_type == UINT32_MAX) {
         mem_type = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);

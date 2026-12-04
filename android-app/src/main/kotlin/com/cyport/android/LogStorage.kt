@@ -13,10 +13,8 @@ object LogStorage {
     const val KEY_SHADER_DEBUG = "shader_debug"
     const val KEY_LAST_LOG = "last_log_path"
     const val KEY_RENDER_HEIGHT = "render_height"
-    // KEY_UPSCALER, KEY_GPU_TURBO, KEY_HUD_LOG: read once as the starting values of LiveSettings (0.1.98 moved the
+    // KEY_GPU_TURBO, KEY_HUD_LOG: read once as the starting values of LiveSettings (0.1.98 moved the
     // values the in-game panel changes into a file of their own); no longer written.
-    const val KEY_UPSCALER = "output_upscaler"        // 0 = off, 1 = FSR 1, 2 = SGSR 1
-    const val KEY_OUTPUT_HEIGHT = "output_height"     // upscaler output height (RESOLUTIONS)
     const val KEY_VK_DRIVER = "vk_driver_id"          // DriverStore id, "" = system driver
     const val KEY_GPU_TURBO = "gpu_turbo"
     const val KEY_PERF_DIAG = "perf_diagnostics"      // GPU profiling / driver stats / ir3 dumps in the log

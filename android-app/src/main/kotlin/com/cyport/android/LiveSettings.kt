@@ -13,11 +13,6 @@ import java.util.Properties
  * replace atomically (write + rename) when they change it.
  */
 class LiveSettings {
-    /** Present-time upscaler: 0 = off (bilinear), 1 = FSR 1, 2 = SGSR 1. */
-    var upscaler = 0
-    /** Sharpness in percent, kept per upscaler (their scales differ): FSR 1 default 90 = 0.2 stops, SGSR 1 100 = 2.0. */
-    var sharpFsr = 90
-    var sharpSgsr = 100
     /**
      * Implementation of the game's own MetalFX upscaler (its "MetalFX" resolution scaling; 0.1.237): MTLFX_OURS (the
      * port's TAAU + RCAS) or MTLFX_SGSR2 (Snapdragon Game Super Resolution 2).
@@ -38,6 +33,8 @@ class LiveSettings {
      * 204758: about 6 fps); up to 0.1.197 the runtime had it on unless the marker cyport_no_low_latency existed.
      */
     var lowLatency = false
+    /** Presents do not wait for the display's refresh (swapchain MAILBOX): lifts the FSR 3 frame generation cap (0.1.271). */
+    var unlockRefresh = false
     /** On-screen controller: shown at all, seconds without a touch before it fades out (0 = never), opacity %. */
     var padEnabled = true
     var padAutoHideSec = 5
@@ -108,22 +105,13 @@ class LiveSettings {
         if (cpuMask == 0L) tr("all $CPU_COUNT", "все $CPU_COUNT")
         else tr("${java.lang.Long.bitCount(cpuMask)} of $CPU_COUNT", "${java.lang.Long.bitCount(cpuMask)} из $CPU_COUNT")
 
-    fun sharpness(mode: Int): Int = if (mode == 1) sharpFsr else sharpSgsr
-
-    fun setSharpness(mode: Int, percent: Int) {
-        val v = percent.coerceIn(0, 100)
-        if (mode == 1) sharpFsr = v else if (mode == 2) sharpSgsr = v
-    }
-
     fun save(ctx: Context) {
         val p = Properties()
-        p.setProperty(K_UPSCALER, upscaler.toString())
-        p.setProperty(K_SHARP_FSR, sharpFsr.toString())
-        p.setProperty(K_SHARP_SGSR, sharpSgsr.toString())
         p.setProperty(K_MTLFX_UPSCALER, mtlfxUpscaler.toString())
         p.setProperty(K_GPU_TURBO, gpuTurbo.toString())
         p.setProperty(K_ADPF, adpf.toString())
         p.setProperty(K_LOW_LATENCY, lowLatency.toString())
+        p.setProperty(K_UNLOCK_REFRESH, unlockRefresh.toString())
         p.setProperty(K_PAD_ENABLED, padEnabled.toString())
         p.setProperty(K_PAD_AUTOHIDE, padAutoHideSec.toString())
         p.setProperty(K_PAD_OPACITY, padOpacity.toString())
@@ -200,13 +188,11 @@ class LiveSettings {
         val GAME_FG_LABELS get() = listOf("METALFX", tr("CAMERA", "КАМЕРА"), "LSFG")
         fun gameFgIndex(engine: Int): Int = GAME_FG_CHOICES.indexOf(engine).coerceAtLeast(0)
 
-        private const val K_UPSCALER = "upscaler"
-        private const val K_SHARP_FSR = "sharp_fsr"
-        private const val K_SHARP_SGSR = "sharp_sgsr"
         private const val K_MTLFX_UPSCALER = "mtlfx_upscaler"
         private const val K_GPU_TURBO = "gpu_turbo"
         private const val K_ADPF = "adpf"
         private const val K_LOW_LATENCY = "low_latency"
+        private const val K_UNLOCK_REFRESH = "unlock_refresh"
         private const val K_PAD_ENABLED = "pad_enabled"
         private const val K_PAD_AUTOHIDE = "pad_autohide_sec"
         private const val K_PAD_OPACITY = "pad_opacity"
@@ -282,7 +268,7 @@ class LiveSettings {
 
         /**
          * Reads the file; values it does not hold yet come from the launcher's old SharedPreferences keys (builds up
-         * to 0.1.97 kept the upscaler, GPU Turbo and the HUD log switch there), then from the defaults.
+         * to 0.1.97 kept GPU Turbo and the HUD log switch there), then from the defaults.
          */
         fun load(ctx: Context): LiveSettings {
             val s = LiveSettings()
@@ -298,9 +284,6 @@ class LiveSettings {
             fun int(key: String, fallback: Int): Int = p.getProperty(key)?.trim()?.toIntOrNull() ?: fallback
             fun bool(key: String, fallback: Boolean): Boolean =
                 p.getProperty(key)?.trim()?.let { it == "true" } ?: fallback
-            s.upscaler = int(K_UPSCALER, old.getInt(LogStorage.KEY_UPSCALER, 0)).let { if (it in 1..2) it else 0 }
-            s.sharpFsr = int(K_SHARP_FSR, 90).coerceIn(0, 100)
-            s.sharpSgsr = int(K_SHARP_SGSR, 100).coerceIn(0, 100)
             s.mtlfxUpscaler = int(K_MTLFX_UPSCALER, MTLFX_OURS).let { if (it == MTLFX_SGSR2) it else MTLFX_OURS }
             // Up to 0.1.235 the value was "true" / "false" (on = what is KEEP AWAKE now).
             s.gpuTurbo = when (val v = p.getProperty(K_GPU_TURBO)?.trim()) {
@@ -311,6 +294,7 @@ class LiveSettings {
             }
             s.adpf = int(K_ADPF, ADPF_ON).coerceIn(ADPF_OFF, ADPF_EFFICIENT)
             s.lowLatency = bool(K_LOW_LATENCY, false)
+            s.unlockRefresh = bool(K_UNLOCK_REFRESH, false)
             s.padEnabled = bool(K_PAD_ENABLED, true)
             s.padAutoHideSec = int(K_PAD_AUTOHIDE, 5).let { if (it in AUTO_HIDE_SECONDS) it else 5 }
             s.padOpacity = int(K_PAD_OPACITY, 80).coerceIn(20, 100)

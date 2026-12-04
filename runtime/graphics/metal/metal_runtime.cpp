@@ -45,6 +45,8 @@
 
 #include <condition_variable>
 #include <deque>
+#include <functional>
+#include <sys/resource.h>
 #ifdef __ANDROID__
 #include <android/native_window.h>
 #endif
@@ -190,6 +192,16 @@ void surface_lost() {
              released ? "released" : "already gone", static_cast<double>(mono_now_ns() - t0) / 1e6);
 }
 
+void set_present_unlocked(bool on) {
+    const bool prev = g_present_unlocked.exchange(on, std::memory_order_relaxed);
+    if (prev == on) return;
+    g_present_mode_dirty.store(true, std::memory_order_release);
+    CYP_LOGI(kTag, "Refresh-rate cap: %s (applied at the next drawable)",
+             on ? "UNLOCKED - presents do not wait for the display's refresh (MAILBOX)" : "on (FIFO, vsync)");
+}
+
+bool present_unlocked_requested() { return g_present_unlocked.load(std::memory_order_relaxed); }
+
 void surface_resized(uint32_t width, uint32_t height) {
     if (width == 0 || height == 0) return;
     g_surface_resized.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_release);
@@ -292,6 +304,8 @@ void shutdown_flush() {
         g_surface_closing = true;
     }
     CYP_LOGI(kTag, "Shutdown requested: saving the pipeline cache and flushing the log");
+    pso_pool_stop();  // no pool thread may be inside the driver once the device goes
+    bg_stop();        // nor a background pipeline compile (metal_runtime_pso_gpl.inl)
     save_pipeline_cache_now(/*force=*/true, /*wait=*/true);
     flush_log();
     const int fd = get_log_file_fd();
@@ -321,7 +335,6 @@ void set_debug_options(const MetalDebugOptions& opts) {
         g_dump_dir_ready = false;
         g_dump_dir_failed = false;
     }
-    g_present_mode.store(opts.output_upscaler <= 2 ? opts.output_upscaler : 0, std::memory_order_relaxed);
     fg_eco::g_on.store(opts.mtlfx_fg_eco, std::memory_order_relaxed);
     heapmem::g_on.store(opts.heap_placement, std::memory_order_relaxed);
     heapmem::g_alias.store(opts.heap_placement && opts.heap_aliasing, std::memory_order_relaxed);
@@ -407,10 +420,9 @@ void set_debug_options(const MetalDebugOptions& opts) {
     }
     CYP_LOGI(kTag,
              "Metal debug options: dump_dir='%s' dump_all_fallback_air=%d swap_fullscreen_debug_vs=%d "
-             "perf_diagnostics=%d output_upscaler=%u (%s)",
+             "perf_diagnostics=%d",
              opts.dump_dir.c_str(), opts.dump_all_fallback_air ? 1 : 0, opts.swap_fullscreen_debug_vs ? 1 : 0,
-             opts.perf_diagnostics ? 1 : 0, opts.output_upscaler,
-             opts.output_upscaler == 1 ? "FSR 1" : opts.output_upscaler == 2 ? "SGSR 1" : "bilinear blit");
+             opts.perf_diagnostics ? 1 : 0);
     g_gbuffer_null_fs = opts.gbuffer_null_fs;
     if (g_gbuffer_null_fs) {
         CYP_LOGW(kTag, "EXPERIMENT (cyport_gbuffer_null_fs): G-buffer pipelines (depth + >= 3 colors, the first "
@@ -457,38 +469,6 @@ void set_game_fg(uint32_t engine) {
     CYP_LOGI(kTag, "Game frame generation: generator %s -> %s (interpolation)", kNames[pe], kNames[engine]);
 }
 
-void set_present_upscaler(uint32_t mode) {
-    if (mode > 2) mode = 0;
-    const uint32_t prev = g_present_mode.exchange(mode, std::memory_order_relaxed);
-    if (prev == mode) return;
-    static const char* const kNames[3] = {"bilinear blit", "FSR 1", "SGSR 1"};
-    const bool composite = g_present_src_dst.load(std::memory_order_relaxed) != 0;
-    CYP_LOGI(kTag, "Present upscaler changed while running: %s -> %s%s", kNames[prev], kNames[mode],
-             composite ? "" : " (no effect: the game draws straight into the swapchain, launched without an upscaler)");
-}
-
-void set_present_sharpness(uint32_t mode, float amount) {
-    if (!(amount >= 0.0f)) amount = 0.0f;  // also catches NaN
-    if (amount > 1.0f) amount = 1.0f;
-    if (mode == 1) {
-        g_present_sharp_fsr.store(amount, std::memory_order_relaxed);
-    } else if (mode == 2) {
-        g_present_sharp_sgsr.store(amount, std::memory_order_relaxed);
-    } else {
-        CYP_LOGW(kTag, "set_present_sharpness: unknown upscaler %u (amount %.2f ignored)", mode,
-                 static_cast<double>(amount));
-    }
-}
-
-void get_present_upscale_state(PresentUpscaleState& out) {
-    const uint64_t v = g_present_src_dst.load(std::memory_order_relaxed);
-    out.mode = g_present_mode.load(std::memory_order_relaxed);
-    out.src_w = static_cast<uint32_t>(v >> 48) & 0xFFFF;
-    out.src_h = static_cast<uint32_t>(v >> 32) & 0xFFFF;
-    out.dst_w = static_cast<uint32_t>(v >> 16) & 0xFFFF;
-    out.dst_h = static_cast<uint32_t>(v) & 0xFFFF;
-    out.upscaling = v != 0 && (out.dst_w > out.src_w || out.dst_h > out.src_h);
-}
 
 PipelineWarmupResult warm_up_pipelines() { return warm_up_pipelines_impl(); }
 

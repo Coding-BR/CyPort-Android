@@ -24,8 +24,7 @@ Not part of this project, and never in the repository or the APK: the game files
 | LSFG frame-generation engine (from Bannerlator) | GPL-3.0 | `runtime/third_party/lsfg/` | yes, as the separate `libcyp_lsfg.so` |
 | DXVK DXBC → SPIR-V translator 2.6.2 | zlib | `runtime/third_party/dxbc/` | yes, inside `libcyp_lsfg.so` |
 | Khronos SPIR-V headers (`spirv.hpp`, `GLSL.std.450.h`) | Khronos (MIT-style) | `runtime/third_party/dxbc/include/spirv/thirdparty/` | compiled in |
-| AMD FidelityFX Super Resolution 1 (EASU, RCAS) | MIT | `runtime/graphics/metal/shaders/fsr1_easu.frag`, `fsr1_rcas.frag`, `mtlfx_rcas.comp` | yes, as SPIR-V inside `libcyport.so` |
-| Qualcomm Snapdragon Game Super Resolution 1 | BSD-3-Clause | `runtime/graphics/metal/shaders/sgsr1.frag` | yes, as SPIR-V inside `libcyport.so` |
+| AMD FidelityFX Super Resolution 1 (RCAS) | MIT | `runtime/graphics/metal/shaders/mtlfx_rcas.comp` | yes, as SPIR-V inside `libcyport.so` |
 | Qualcomm Snapdragon Game Super Resolution 2 | BSD-3-Clause | `runtime/graphics/metal/shaders/sgsr2_convert.comp`, `sgsr2_upscale.comp` | yes, as SPIR-V inside `libcyport.so` |
 | Kotlin standard library | Apache-2.0 | dexed from the Kotlin compiler distribution | yes, in `classes.dex` |
 | LLVM libc++ / libc++abi (Android NDK) | Apache-2.0 WITH LLVM-exception | statically linked | yes, in every `.so` |
@@ -118,10 +117,9 @@ IN THE MATERIALS.
 
 ## AMD FidelityFX Super Resolution 1: MIT
 
-- Where: `runtime/graphics/metal/shaders/fsr1_easu.frag` (EASU upscaling) and `fsr1_rcas.frag` (RCAS sharpening) are
-  GLSL ports of the algorithm in AMD's `ffx_fsr1.h`. `mtlfx_rcas.comp` adapts RCAS to linear HDR input. They are
-  compiled to SPIR-V and embedded in `libcyport.so`. They power the "AMD FSR 1" output upscaler and the sharpening of
-  the game's MetalFX upscaler path.
+- Where: `runtime/graphics/metal/shaders/mtlfx_rcas.comp` adapts RCAS (the sharpening pass of AMD's `ffx_fsr1.h`)
+  to linear HDR input. It is compiled to SPIR-V and embedded in `libcyport.so`, and sharpens the output of the
+  game's MetalFX upscaler path. (The "AMD FSR 1" output upscaler that also used this code was removed in 0.1.271.)
 - Original: AMD FidelityFX FSR 1.0, <https://github.com/GPUOpen-Effects/FidelityFX-FSR>.
 
 ```
@@ -144,43 +142,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
-```
-
-## Qualcomm Snapdragon Game Super Resolution 1: BSD-3-Clause
-
-- Where: `runtime/graphics/metal/shaders/sgsr1.frag` is a GLSL port of the algorithm of Qualcomm's
-  `sgsr_shader_mobile`. It is compiled to SPIR-V and embedded in `libcyport.so`, and powers the "Snapdragon GSR 1"
-  output upscaler.
-- Original: Snapdragon Game Super Resolution, <https://github.com/SnapdragonStudios/snapdragon-gsr>.
-
-```
-Copyright (c) 2023, Qualcomm Innovation Center, Inc. All rights reserved.
-SPDX-License-Identifier: BSD-3-Clause
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its
-   contributors may be used to endorse or promote products derived from
-   this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ## Qualcomm Snapdragon Game Super Resolution 2: BSD-3-Clause

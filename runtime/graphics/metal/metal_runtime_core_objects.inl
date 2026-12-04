@@ -121,6 +121,13 @@ struct CypMTLFunction : objc::ObjcObject {
     // (fn_module_for_compile). Both are set before the function is published and never change afterwards.
     bool spv_cache_exact = false;
     bool module_on_disk = false;
+    // VK_EXT_shader_module_identifier of the destroyed module (module_on_disk), taken before it was destroyed:
+    // compiles first name the stage by it with FAIL_ON_PIPELINE_COMPILE_REQUIRED, so a pipeline-cache hit reads no
+    // SPIR-V (fn_stage_for_compile). module_id_size 0 = none. Set before publication, never changed.
+    uint8_t module_id_size = 0;
+    // EXP kExpQcomUboCbuffers: kUboSet bindings the module declares (scan_spirv_vertex_inputs); 0 = none.
+    uint32_t ubo_mask = 0;
+    uint8_t module_id[VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT] = {};
     // What the two vectors held before they were dropped (logs), and where to read them back for a dump:
     // spv_cache_path = entry of the SPIR-V disk cache ("" = only in `spirv`), AIR = PSO library fn_<lib_key>.bin.
     uint32_t spirv_words = 0;
@@ -300,10 +307,17 @@ struct CypMTLRenderPipelineDescriptor : objc::ObjcObject {
     CypMTLVertexDescriptor* vertex_desc = nullptr;  // owned copy (setVertexDescriptor: copies, like Metal)
 };
 
+struct PsoCompileJob;  // metal_runtime_pso_compile_pool.inl
 struct CypMTLRenderPipelineState : objc::ObjcObject {
     VkRenderPass render_pass = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    // Read through render_pso_main_pipeline() (pso_compile_pool.inl): with the compile pool it is written by a pool
+    // thread after newRenderPipelineState returned, and `compile_job` is non-null until then.
     VkPipeline pipeline = VK_NULL_HANDLE;
+    std::atomic<PsoCompileJob*> compile_job{nullptr};
+    // Pipeline-library path (metal_runtime_pso_gpl.inl): `pipeline` is the linked one and `optimized` the full compile
+    // that a background thread publishes when it is done (render_pso_main_pipeline prefers it). Both retired by the dtor.
+    std::atomic<VkPipeline> optimized{VK_NULL_HANDLE};
     RtSignature sig;  // attachment formats declared by the descriptor (render_pass / pipeline are built for it)
     CypMTLFunction* vertex_fn = nullptr;
     CypMTLFunction* fragment_fn = nullptr;

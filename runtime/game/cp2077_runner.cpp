@@ -25,6 +25,7 @@
 #include <time.h>
 #include <unordered_map>
 #include <sys/mman.h>
+#include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -700,6 +701,154 @@ bool apply_patch_group(uintptr_t base, const VerifiedInsnPatch* patches, size_t 
     return writable;
 }
 
+// CPUs without FEAT_SHA3 (no HWCAP_SHA3; the game is built for Apple M1, which has it): the main binary uses EOR3
+// (three-way vector XOR, 91 sites, e.g. the hash loop at 0x101027eb8) unconditionally, so such a phone dies with
+// SIGILL ILL_ILLOPC the first time one runs (2026-12-04 crash report, thread redDispatcher5). Each EOR3 becomes a
+// branch to a stub of two plain EORs (or one ORR) that branches back to the next instruction: same result, same
+// registers, no flags touched. The stubs live in one page allocated within branch range (+-128 MiB) of every site,
+// just below the image (the game's __text is ~83 MiB). Sites are found by encoding in the image's instruction
+// sections; the group is written whole or not at all (apply_patch_group compares every word first).
+// CPUs without FEAT_FRINTTS (no HWCAP2_FRINT, ARMv8.2 cores such as Snapdragon 865 / 870 / 888): the main binary has 31
+// vector FRINT32X (0x100fbc6bc.., 0x103f24aec..), each directly followed by FCVTZS to int32 (clang's lrintf). FRINT32X
+// becomes FRINTX in place (same rounding mode and inexact flag, ARMv8.0): for values that fit in int32 the FCVTZS result
+// is identical; outside int32 (undefined behaviour in the source) FCVTZS saturates instead of giving INT_MIN, and NaN
+// gives 0 instead of INT_MIN. FRINT64X becomes FRINTX the same way. One word each, verified, no stubs.
+void patch_frint_without_frintts(loader::LoadedImage* img) {
+#if defined(__aarch64__)
+#ifndef HWCAP2_FRINT
+#define HWCAP2_FRINT (1 << 8)
+#endif
+    if ((getauxval(AT_HWCAP2) & HWCAP2_FRINT) != 0) return;
+    const auto base = static_cast<uintptr_t>(img->base);
+    std::vector<VerifiedInsnPatch> patches;
+    for (const auto& seg : img->parsed.segments) {
+        for (const auto& sec : seg.sections) {
+            if ((sec.flags & 0x80000400u) == 0 || sec.size < 4) continue;
+            auto* host = static_cast<const uint32_t*>(img->vm_to_host(sec.addr));
+            if (!host) continue;
+            const size_t n = static_cast<size_t>(sec.size / 4);
+            for (size_t i = 0; i < n; ++i) {
+                // FRINT32X / FRINT64X (vector, 2S / 4S / 2D): 0 Q 1 01110 0 sz 1 00001 1111o 10 Rn Rd
+                if ((host[i] & 0xBFBFEC00u) == 0x2E21E800u) {
+                    const auto addr = reinterpret_cast<uintptr_t>(host + i);
+                    patches.push_back({"frint32x_to_frintx", addr - base, host[i], (host[i] & ~0xF000u) | 0x9000u});
+                }
+            }
+        }
+    }
+    if (patches.empty()) return;
+    const bool ok = apply_patch_group(base, patches.data(), patches.size(), "frint_without_frintts");
+    CYP_LOGI(kTag, "CPU without FRINTTS: %zu FRINT32X/FRINT64X instructions of the game %s", patches.size(),
+             ok ? "now run as FRINTX" : "NOT patched (the game will stop with SIGILL when it runs one)");
+#else
+    (void)img;
+#endif
+}
+
+void patch_eor3_without_sha3(loader::LoadedImage* img) {
+#if defined(__aarch64__)
+#ifndef HWCAP_SHA3
+#define HWCAP_SHA3 (1 << 17)
+#endif
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+    if ((getauxval(AT_HWCAP) & HWCAP_SHA3) != 0) return;
+    const auto base = static_cast<uintptr_t>(img->base);
+    struct Site {
+        uintptr_t addr;
+        uint32_t word;
+    };
+    std::vector<Site> sites;
+    for (const auto& seg : img->parsed.segments) {
+        for (const auto& sec : seg.sections) {
+            if ((sec.flags & 0x80000400u) == 0 || sec.size < 4) continue;  // S_ATTR_(PURE|SOME)_INSTRUCTIONS
+            auto* host = static_cast<const uint32_t*>(img->vm_to_host(sec.addr));
+            if (!host) continue;
+            const size_t n = static_cast<size_t>(sec.size / 4);
+            for (size_t i = 0; i < n; ++i) {
+                if ((host[i] & 0xFFE08000u) == 0xCE000000u) {  // EOR3 Vd.16B, Vn.16B, Vm.16B, Va.16B
+                    sites.push_back({reinterpret_cast<uintptr_t>(host + i), host[i]});
+                }
+            }
+        }
+    }
+    if (sites.empty()) {
+        CYP_LOGI(kTag, "CPU without SHA3: the game binary has no EOR3; nothing to patch");
+        return;
+    }
+    uintptr_t lo = sites.front().addr, hi = sites.front().addr;
+    for (const Site& s : sites) {
+        lo = std::min(lo, s.addr);
+        hi = std::max(hi, s.addr);
+    }
+    const uintptr_t page_sz = static_cast<uintptr_t>(getpagesize());
+    const size_t bytes = ((sites.size() * 3 * 4) + page_sz - 1) & ~(page_sz - 1);
+    constexpr intptr_t kRange = (128ll << 20) - (1 << 20);  // B reach, with a margin
+    auto in_range = [&](uintptr_t p) {
+        return static_cast<intptr_t>(hi - p) < kRange && static_cast<intptr_t>(p + bytes - lo) < kRange;
+    };
+    uint32_t* pool = nullptr;
+    for (int k = 1; k <= 96 && !pool; ++k) {
+        const uintptr_t want = (img->span_start - static_cast<uintptr_t>(k) * (1u << 20) - bytes) & ~(page_sz - 1);
+        if (!in_range(want)) break;
+        void* p = mmap(reinterpret_cast<void*>(want), bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == MAP_FAILED) continue;
+        if (reinterpret_cast<uintptr_t>(p) == want || in_range(reinterpret_cast<uintptr_t>(p))) {
+            pool = static_cast<uint32_t*>(p);
+        } else {
+            munmap(p, bytes);  // an old kernel took the address as a hint and put it elsewhere
+        }
+    }
+    if (!pool) {
+        CYP_LOGE(kTag, "CPU without SHA3: no free memory within branch range of the game's %zu EOR3 instructions; "
+                 "the game will stop with SIGILL when it runs one", sites.size());
+        return;
+    }
+    auto vec_eor = [](uint32_t d, uint32_t n, uint32_t m) { return 0x6E201C00u | (m << 16) | (n << 5) | d; };
+    auto branch = [](uintptr_t from, uintptr_t to) {
+        return 0x14000000u | (static_cast<uint32_t>((static_cast<intptr_t>(to) - static_cast<intptr_t>(from)) >> 2) &
+                              0x03FFFFFFu);
+    };
+    std::vector<VerifiedInsnPatch> patches;
+    patches.reserve(sites.size());
+    uint32_t* w = pool;
+    for (const Site& s : sites) {
+        const uint32_t d = s.word & 31u, n = (s.word >> 5) & 31u, a = (s.word >> 10) & 31u, m = (s.word >> 16) & 31u;
+        uint32_t* stub = w;
+        if (d != a) {  // d = n ^ m (d may be n or m), then d ^= a (a untouched)
+            *w++ = vec_eor(d, n, m);
+            *w++ = vec_eor(d, d, a);
+        } else if (d != m) {  // d is a: d ^= n, then d ^= m (m untouched)
+            *w++ = vec_eor(d, d, n);
+            *w++ = vec_eor(d, d, m);
+        } else {  // d = a = m: n ^ a ^ a = n
+            *w++ = 0x4EA01C00u | (n << 16) | (n << 5) | d;  // ORR Vd.16B, Vn.16B, Vn.16B (MOV)
+        }
+        *w = branch(reinterpret_cast<uintptr_t>(w), s.addr + 4);
+        ++w;
+        patches.push_back({"eor3_to_stub", s.addr - base, s.word, branch(s.addr, reinterpret_cast<uintptr_t>(stub))});
+    }
+    __builtin___clear_cache(reinterpret_cast<char*>(pool), reinterpret_cast<char*>(w));
+    if (mprotect(pool, bytes, PROT_READ | PROT_EXEC) != 0) {
+        CYP_LOGE(kTag, "CPU without SHA3: making the EOR3 stubs executable failed (errno %d); not patched", errno);
+        munmap(pool, bytes);
+        return;
+    }
+#if defined(PR_SET_VMA) && defined(PR_SET_VMA_ANON_NAME)
+    prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, reinterpret_cast<uintptr_t>(pool), bytes,
+          reinterpret_cast<uintptr_t>("cyport eor3 stubs"));
+#endif
+    const bool ok = apply_patch_group(base, patches.data(), patches.size(), "eor3_without_sha3");
+    CYP_LOGI(kTag, "CPU without SHA3: %zu EOR3 instructions of the game %s (stubs at %p, %zu bytes)", sites.size(),
+             ok ? "now run as two EORs" : "NOT patched (the game will stop with SIGILL when it runs one)",
+             static_cast<void*>(pool), bytes);
+#else
+    (void)img;
+#endif
+}
+
 // Set by prepare_fsr3_upscaler_option when the served options.json lists FSR 3 in Resolution Scaling.
 std::atomic<bool> g_fsr3_upscaler_listed{false};
 // The served options.json has the FSR 3 quality list Auto / NativeAA / Quality / Balanced / Performance / Dynamic
@@ -823,6 +972,8 @@ void prepare_fsr3_upscaler_option(const RunnerConfig& cfg) {
 // ray_tracing: the Vulkan device has ray queries (docs/raytracing.md). MetalFX Frame Interpolation is always reported
 // as supported (docs/metalfx_frame_interpolation.md; the off marker of 0.1.182-0.1.197 is gone).
 void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
+    patch_eor3_without_sha3(main_img);
+    patch_frint_without_frintts(main_img);
     std::vector<VerifiedInsnPatch> patches = {
         {"pool_16gb_to_4gb", 0x0000ee28ULL, 0xd2c00088u, 0xd2c00028u},
         {"pool_64gb_to_4gb", 0x0000ee68ULL, 0xd2c00209u, 0xd2c00029u},
@@ -1689,15 +1840,16 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
     CYP_LOGI("CYP_RUN", "Runtime A/B (launcher debug mode, flags 0x%x): recording lock %s, its shared mode %s "
              "(rwlock = OLD), Darwin semaphores and os_unfair_lock %s, recording paths %s, ObjC paths %s, "
              "ADPF measure %s, runtime thread priority %s, audio output %s, Vulkan dispatch %s, Private "
-             "buffers %s, memory allocation %s | experiments: "
-             "big-core affinity %s, staged sched_yield %s, CPU count told to the game %s",
+             "buffers %s, memory allocation %s, shader module identifiers %s | experiments: "
+             "big-core affinity %s, staged sched_yield %s, constant buffers as UBOs (Qualcomm) %s, CPU count told to the game %s",
              f, old_new(RunnerConfig::kAbLegacyRecordingLock), old_new(RunnerConfig::kAbLegacyRwlock),
              old_new(RunnerConfig::kAbLegacyDarwinSync), old_new(RunnerConfig::kAbLegacyRecordPaths),
              old_new(RunnerConfig::kAbLegacyObjc), old_new(RunnerConfig::kAbLegacyAdpfMeasure),
              old_new(RunnerConfig::kAbLegacyRuntimeThreads), old_new(RunnerConfig::kAbLegacySpatialAudio),
              old_new(RunnerConfig::kAbLegacyVkDispatch), old_new(RunnerConfig::kAbLegacyPrivateMapped),
-             old_new(RunnerConfig::kAbLegacyAllocation), on_off(RunnerConfig::kExpBigCoreAffinity),
-             on_off(RunnerConfig::kExpStagedYield), cpu_text);
+             old_new(RunnerConfig::kAbLegacyAllocation), old_new(RunnerConfig::kAbLegacyModuleIds),
+             on_off(RunnerConfig::kExpBigCoreAffinity),
+             on_off(RunnerConfig::kExpStagedYield), on_off(RunnerConfig::kExpQcomUboCbuffers), cpu_text);
 }
 
 // Options of the Metal layer: shader dump folder, launcher switches, A/B switches, markers, the RelaxedPrecision
@@ -1713,7 +1865,6 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     mdo.dump_all_fallback_air = cfg.shader_debug;
     mdo.swap_fullscreen_debug_vs = cfg.shader_debug;
     mdo.perf_diagnostics = cfg.perf_diagnostics;
-    mdo.output_upscaler = cfg.output_upscaler;
     apply_ab_switches(cfg, mdo);
 
     mdo.gpu_breadcrumbs = cfg.gpu_breadcrumbs || m.breadcrumbs_next_run;
@@ -1728,6 +1879,9 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     mdo.heap_aliasing = m.heap_aliasing;
     mdo.texture_pool = m.texture_pool;
     mdo.shader_modules_on_disk = m.shader_modules_on_disk;
+    mdo.async_render_pso = m.async_render_pso;
+    mdo.pipeline_library = m.pipeline_library;
+    mdo.compute_precompile = m.compute_precompile;
     mdo.sync_test_sites = m.sync_test_sites;
     mdo.sync_test_serial = m.sync_test_serial;
     mdo.depth_clamp = m.depth_clamp;
@@ -1867,8 +2021,12 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     if (gfx::framegen::armed()) vk_ctx.set_extra_swapchain_images(2);
     vk_ctx.set_ray_query_requested(ray_query_requested);
     vk_ctx.set_prerotate(m.prerotate);
+    vk_ctx.set_present_unlocked(gfx::metal::present_unlocked_requested());  // in-game setting, sent before the start
     // docs/runtime-audit.md M1/M3: buffers and images in the GPU allocator's blocks (A/B bit: own allocations + P10).
     vk_ctx.set_suballocation((cfg.ab_flags & RunnerConfig::kAbLegacyAllocation) == 0);
+    // DXVK / vkd3d-proton review item 1: pipelines named by module identifier (A/B bit: always from SPIR-V).
+    vk_ctx.set_module_identifiers_requested((cfg.ab_flags & RunnerConfig::kAbLegacyModuleIds) == 0);
+    vk_ctx.set_ubo_cbuffers_requested((cfg.ab_flags & RunnerConfig::kExpQcomUboCbuffers) != 0);
     if (!vk_ctx.init(cfg.window, cfg.width, cfg.height, &vk_driver)) {
         CYP_LOGE(kTag, "VkContext init failed (window=%p)", static_cast<void*>(cfg.window));
         return false;

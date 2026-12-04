@@ -333,6 +333,7 @@ void AirLowering::lower_ret(const AirInst& inst) {
 // Input / output variables of the vertex or fragment stage.
 void AirLowering::declare_stage_interface() {
     iface_vars = {var_pc, var_textures, var_samplers};
+    declare_ubo_blocks();
     if (fn.stage == ShaderStage::Vertex) {
         in_vid = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
         spv.add_decorate(in_vid, kSpvDecBuiltIn, {kSpvBuiltInVertexIndex});
@@ -614,6 +615,65 @@ void AirLowering::declare_stage_interface() {
     }
 }
 
+// EXP kExpQcomUboCbuffers (metal_shaders.hpp kUboSet): one uniform block per used `constant` [[buffer(0..7)]]
+// parameter, declared before the entry point so it is in its interface list. Not for ray tracing kernels (their
+// pipeline layout has another set 1) and not for stages other than vertex / fragment / compute.
+void AirLowering::declare_ubo_blocks() {
+    if (!ubo_cbuffers() || linked != nullptr) return;
+    if (fn.stage != ShaderStage::Vertex && fn.stage != ShaderStage::Fragment && fn.stage != ShaderStage::Compute) return;
+    for (const auto& ins : mod.insts) {
+        if (ins.rec_code == 34 /* CALL */ && ins.callee_val_idx < mod.values.size() &&
+            mod.values[ins.callee_val_idx].name == "cyp.rq.init") {
+            return;  // ray queries: the ray tracing pipeline layout
+        }
+    }
+    for (const auto& v : mod.values) {
+        if (v.kind != AirValue::Param) continue;
+        const AirParamMeta* pm = nullptr;
+        for (const auto& m : mod.param_meta) {
+            if (m.arg_idx == v.param_idx) {
+                pm = &m;
+                break;
+            }
+        }
+        if (!pm || pm->unused || pm->semantic != "air.buffer" || pm->location_idx >= kPcInlineBufs) continue;
+        if (v.type_id >= mod.types.size() || mod.types[v.type_id].kind != AirType::Pointer ||
+            mod.types[v.type_id].addrspace != 2 /* constant */) {
+            continue;
+        }
+        const uint32_t slot = static_cast<uint32_t>(pm->location_idx);
+        if (ubo_slot_var[slot] != 0) continue;
+        if (ubo_block_ptr_t == 0) {
+            const uint32_t arr = spv.type_array(t_u32, spv.const_u32(kUboWords));
+            spv.add_decorate(arr, 6 /* ArrayStride */, {4});
+            const uint32_t blk = spv.type_struct_unique({arr});
+            spv.add_decorate(blk, kSpvDecBlock);
+            spv.add_member_decorate(blk, 0, kSpvDecOffset, {0});
+            spv.add_member_decorate(blk, 0, 24 /* NonWritable */);
+            ubo_block_ptr_t = spv.type_pointer(2 /* Uniform */, blk);
+            t_ptr_ubo_u32 = spv.type_pointer(2 /* Uniform */, t_u32);
+        }
+        const uint32_t var = spv.add_variable(ubo_block_ptr_t, 2 /* Uniform */);
+        spv.add_decorate(var, kSpvDecDescriptorSet, {kUboSet});
+        spv.add_decorate(var, kSpvDecBinding,
+                         {slot + (fn.stage == ShaderStage::Fragment ? kUboFragmentBindingBase : 0u)});
+        ubo_slot_var[slot] = var;
+        iface_vars.push_back(var);
+    }
+}
+
+AirLowering::UboRoot AirLowering::make_ubo_root(uint32_t slot, uint32_t bda_u64) {
+    if (slot >= kPcInlineBufs || ubo_slot_var[slot] == 0) return {};
+    // delta = (u32(address) & (kUboAlign - 1)) >> 2: the runtime binds the block at the address rounded down.
+    const uint32_t lo = spv.alloc_id();
+    spv.emit_op(113 /* OpUConvert */, {t_u32, lo, bda_u64});
+    const uint32_t masked = spv.alloc_id();
+    spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, masked, lo, spv.const_u32(kUboAlign - 1)});
+    const uint32_t delta = spv.alloc_id();
+    spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, delta, masked, spv.const_u32(2)});
+    return {ubo_slot_var[slot], delta};
+}
+
 // Kernel / stage parameters: built-ins, inputs, buffers, textures.
 void AirLowering::bind_parameters() {
     // Materialize Entry Function Parameters
@@ -804,6 +864,10 @@ void AirLowering::bind_parameters() {
             v.guarded_off = 0;
             v.guarded_root = v.guarded_spv_id;
             v.is_physical_ptr = true;
+            if (pm.location_idx < kPcInlineBufs && ubo_slot_var[pm.location_idx] != 0) {
+                const UboRoot ur = make_ubo_root(static_cast<uint32_t>(pm.location_idx), v.spv_id);
+                if (ur.var != 0) ubo_roots[v.guarded_root] = ur;
+            }
         } else if (pm.semantic == "air.texture" && pm.location_idx < 64) {
             uint32_t off_id = spv.const_u64(256ULL + static_cast<uint64_t>(pm.location_idx) * 4ULL);
             uint32_t slot_addr = spv.alloc_id();

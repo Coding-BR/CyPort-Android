@@ -52,7 +52,8 @@
     X(DestroyShaderModule) X(CreateDescriptorSetLayout) X(CreatePipelineLayout) X(CreateComputePipelines)    \
     X(CreateGraphicsPipelines) X(DestroyPipeline) X(CreateDescriptorPool) X(AllocateDescriptorSets)          \
     X(UpdateDescriptorSets) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDispatch)   \
-    X(CreateRenderPass) X(DestroyRenderPass) X(CmdDispatchIndirect) X(ResetCommandPool) X(CmdPipelineBarrier)
+    X(CreateRenderPass) X(DestroyRenderPass) X(CmdDispatchIndirect) X(ResetCommandPool) X(CmdPipelineBarrier)   \
+    X(CreateQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) X(ResetCommandBuffer)
 // VK_KHR_pipeline_executable_properties: null when the driver lacks it (no STATS lines then).
 #define STATS_FUNCS(X)                                                                                       \
     X(GetPipelineExecutablePropertiesKHR) X(GetPipelineExecutableStatisticsKHR)                              \
@@ -764,7 +765,8 @@ int main(int raw_argc, char** raw_argv) {
         }
         return failed ? 2 : 0;
     }
-    if ((mode == "selftest" || mode == "sgtest" || mode == "wftest" || mode == "wgcount") && argc >= 3) {
+    if ((mode == "selftest" || mode == "sgtest" || mode == "wftest" || mode == "wgcount" || mode == "cbuf") &&
+        argc >= 3) {
         // Runs selftest.comp three times in one command buffer with different push constants and compares what the
         // GPU saw and computed with the same values computed here.
         uint32_t qfi = 0;
@@ -785,7 +787,7 @@ int main(int raw_argc, char** raw_argv) {
             VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
             bci.size = size;
             bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                        VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+                        VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
             CHECK(vkCreateBuffer(dev, &bci, nullptr, &r.buf));
             VkMemoryRequirements req{};
             vkGetBufferMemoryRequirements(dev, r.buf, &req);
@@ -981,6 +983,116 @@ int main(int raw_argc, char** raw_argv) {
             say(bad ? "wgcount: %llu of %llu dispatches WRONG" : "wgcount: all %llu dispatches exact (%llu wrong)",
                 (unsigned long long)(bad ? bad : runs), (unsigned long long)(bad ? runs : bad));
             return bad ? 4 : 0;
+        }
+
+        if (mode == "cbuf" && argc >= 4) {
+            // docs/dxvk-vkd3d-review.md item 3: the same constant reads through a buffer pointer (BDA, what the
+            // translator emits for every cbuffer) and through a UBO descriptor (vkd3d-proton: up to ~15 % on the
+            // Qualcomm driver). cbuf_bda.comp / cbuf_ubo.comp, timed with GPU timestamps, median of 9 runs each.
+            Buf cdata = make(64 * 1024), big = make(64u << 20);
+            auto* f = static_cast<float*>(cdata.map);
+            for (uint32_t i = 0; i < 16 * 1024; ++i) f[i] = 0.999f + static_cast<float>(i % 7) * 1e-4f;
+            VkDescriptorSetLayoutBinding cb[2] = {
+                {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+            VkDescriptorSetLayoutCreateInfo csl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            csl.bindingCount = 2;
+            csl.pBindings = cb;
+            VkDescriptorSetLayout cdsl = VK_NULL_HANDLE;
+            CHECK(vkCreateDescriptorSetLayout(dev, &csl, nullptr, &cdsl));
+            VkPipelineLayoutCreateInfo cpl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            cpl.setLayoutCount = 1;
+            cpl.pSetLayouts = &cdsl;
+            cpl.pushConstantRangeCount = 1;
+            cpl.pPushConstantRanges = &pcr;
+            VkPipelineLayout clayout = VK_NULL_HANDLE;
+            CHECK(vkCreatePipelineLayout(dev, &cpl, nullptr, &clayout));
+            VkDescriptorPoolSize cps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
+            VkDescriptorPoolCreateInfo cdpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            cdpi.maxSets = 1;
+            cdpi.poolSizeCount = 2;
+            cdpi.pPoolSizes = cps;
+            VkDescriptorPool cpool = VK_NULL_HANDLE;
+            CHECK(vkCreateDescriptorPool(dev, &cdpi, nullptr, &cpool));
+            VkDescriptorSetAllocateInfo cdai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            cdai.descriptorPool = cpool;
+            cdai.descriptorSetCount = 1;
+            cdai.pSetLayouts = &cdsl;
+            VkDescriptorSet cset = VK_NULL_HANDLE;
+            CHECK(vkAllocateDescriptorSets(dev, &cdai, &cset));
+            VkDescriptorBufferInfo cbi[2] = {{big.buf, 0, VK_WHOLE_SIZE}, {cdata.buf, 0, 64 * 1024}};
+            VkWriteDescriptorSet cw[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+            for (int i = 0; i < 2; ++i) {
+                cw[i].dstSet = cset;
+                cw[i].dstBinding = static_cast<uint32_t>(i);
+                cw[i].descriptorCount = 1;
+                cw[i].descriptorType = cb[i].descriptorType;
+                cw[i].pBufferInfo = &cbi[i];
+            }
+            vkUpdateDescriptorSets(dev, 2, cw, 0, nullptr);
+            VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            vkGetPhysicalDeviceProperties2(pd, &props2);
+            const VkPhysicalDeviceProperties& props = props2.properties;
+            VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qpi.queryCount = 2;
+            VkQueryPool qp = VK_NULL_HANDLE;
+            CHECK(vkCreateQueryPool(dev, &qpi, nullptr, &qp));
+            VkQueue q = VK_NULL_HANDLE;
+            vkGetDeviceQueue(dev, qfi, 0, &q);
+            VkCommandBufferAllocateInfo ccai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            ccai.commandPool = pool;
+            ccai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            ccai.commandBufferCount = 1;
+            VkCommandBuffer ccmd = VK_NULL_HANDLE;
+            CHECK(vkAllocateCommandBuffers(dev, &ccai, &ccmd));
+            const char* names[2] = {"BDA (buffer pointer)", "UBO (descriptor)"};
+            double med[2] = {0, 0};
+            float first[2][4] = {};
+            for (int k = 0; k < 2; ++k) {
+                VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+                ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                ci.stage.module = module_of(argv[2 + k]);
+                ci.stage.pName = "main";
+                ci.layout = clayout;
+                VkPipeline cp = VK_NULL_HANDLE;
+                CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &cp));
+                std::vector<double> ms;
+                for (int run = 0; run < 10; ++run) {  // run 0 = warm-up, not counted
+                    CHECK(vkResetCommandBuffer(ccmd, 0));
+                    VkCommandBufferBeginInfo cbb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                    CHECK(vkBeginCommandBuffer(ccmd, &cbb));
+                    vkCmdResetQueryPool(ccmd, qp, 0, 2);
+                    vkCmdBindPipeline(ccmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp);
+                    vkCmdBindDescriptorSets(ccmd, VK_PIPELINE_BIND_POINT_COMPUTE, clayout, 0, 1, &cset, 0, nullptr);
+                    const uint64_t pc_bda = cdata.bda;
+                    vkCmdPushConstants(ccmd, clayout, pcr.stageFlags, 0, sizeof(pc_bda), &pc_bda);
+                    vkCmdWriteTimestamp(ccmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
+                    vkCmdDispatch(ccmd, 4096, 1, 1);  // 4096 x 64 threads, 16 B out each = 4 MiB
+                    vkCmdWriteTimestamp(ccmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
+                    CHECK(vkEndCommandBuffer(ccmd));
+                    VkSubmitInfo csi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                    csi.commandBufferCount = 1;
+                    csi.pCommandBuffers = &ccmd;
+                    CHECK(vkQueueSubmit(q, 1, &csi, VK_NULL_HANDLE));
+                    CHECK(vkQueueWaitIdle(q));
+                    uint64_t ts[2] = {};
+                    CHECK(vkGetQueryPoolResults(dev, qp, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+                    if (run > 0) ms.push_back(static_cast<double>(ts[1] - ts[0]) * props.limits.timestampPeriod * 1e-6);
+                }
+                std::sort(ms.begin(), ms.end());
+                med[k] = ms[ms.size() / 2];
+                std::memcpy(first[k], big.map, sizeof(first[k]));
+                say("%s: median %.3f ms (min %.3f, max %.3f), out[0] = %g %g %g %g", names[k], med[k], ms.front(),
+                    ms.back(), first[k][0], first[k][1], first[k][2], first[k][3]);
+                vkDestroyPipeline(dev, cp, nullptr);
+            }
+            const bool same = std::memcmp(first[0], first[1], sizeof(first[0])) == 0;
+            say("cbuf: UBO / BDA = %.3f (%s); results %s", med[1] / med[0],
+                med[1] < med[0] ? "UBO faster" : "UBO not faster", same ? "identical" : "DIFFER");
+            return same ? 0 : 4;
         }
 
         VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};

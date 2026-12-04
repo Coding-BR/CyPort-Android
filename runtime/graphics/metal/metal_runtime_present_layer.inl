@@ -66,6 +66,9 @@ bool release_lost_swapchain() {
 // upscaler on or off). Android reports that as VK_SUBOPTIMAL_KHR at most, and the old swapchain keeps working at the
 // old size with the compositor scaling it, so the rebuild has to be asked for.
 std::atomic<uint64_t> g_surface_resized{0};  // (width << 32) | height of the pending resize, 0 = none
+// set_present_unlocked: the wanted state (seeded into VkContext at its creation) and a pending swapchain rebuild.
+std::atomic<bool> g_present_unlocked{false};
+std::atomic<bool> g_present_mode_dirty{false};
 
 void apply_surface_changes() {
     ANativeWindow* nw = nullptr;
@@ -133,6 +136,28 @@ void apply_surface_changes() {
         CYP_LOGI(kTag, "Display orientation changed: swapchain %s, pre-rotation %u deg", ok ? "recreated" : "FAILED",
                  g_vk->swapchain_rotation() * 90);
         return;
+    }
+    if (g_present_mode_dirty.exchange(false, std::memory_order_acq_rel) && !g_surface_lost.load(std::memory_order_acquire) &&
+        g_vk->swapchain() != VK_NULL_HANDLE) {
+        // The in-game "unlock the refresh-rate cap" switch: same swapchain size, another present mode.
+        const bool unlocked = g_present_unlocked.load(std::memory_order_relaxed);
+        if (unlocked != g_vk->present_unlocked()) {
+            bool ok = false;
+            {
+                ExclusiveRec lock(g_vk_cmd_mtx, kExSwapchain);
+                std::lock_guard slock(g_swapchain_op_mtx);
+                std::lock_guard qlock(g_vk->queue_mutex());
+                if (g_surface_lost.load(std::memory_order_acquire) || g_vk->swapchain() == VK_NULL_HANDLE) return;
+                vkDeviceWaitIdle(g_vk->device());
+                purge_swapchain_fb_cache_locked();
+                g_vk->set_present_unlocked(unlocked);
+                ok = g_vk->recreate_swapchain(g_vk->swapchain_extent().width, g_vk->swapchain_extent().height);
+                g_swapchain_gen.fetch_add(1, std::memory_order_relaxed);
+            }
+            CYP_LOGI(kTag, "Refresh-rate cap %s: swapchain %s with present mode %d", unlocked ? "unlocked" : "back on",
+                     ok ? "recreated" : "FAILED", static_cast<int>(g_vk->present_mode()));
+            return;
+        }
     }
     if (const uint64_t resized = g_surface_resized.exchange(0, std::memory_order_acq_rel);
         resized != 0 && !g_surface_lost.load(std::memory_order_acquire) && g_vk->swapchain() != VK_NULL_HANDLE) {

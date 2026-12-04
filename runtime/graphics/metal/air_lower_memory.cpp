@@ -216,6 +216,36 @@ uint32_t AirLowering::emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t ro
         if ((et.kind == AirType::Float || et.kind == AirType::Int) && et.bits == 32) words = at.count;
     }
     if (words == 0 || spv.numeric_type_bits(res_t) != words * 32) return 0;
+    // EXP kExpQcomUboCbuffers: a constant offset off a `constant` [[buffer(0..7)]] root that stays inside the bound
+    // 64 KiB (less the up to 63 words of delta) is read from its uniform block.
+    if (read_only && dyn == 0 && !ubo_roots.empty() && off / 4 + words <= kUboWords - kUboAlign / 4) {
+        if (auto it = ubo_roots.find(root); it != ubo_roots.end()) {
+            std::vector<uint32_t> w;
+            for (uint32_t k = 0; k < words; ++k) {
+                const uint32_t idx = spv.alloc_id();
+                spv.emit_op(128 /* OpIAdd */, {t_u32, idx, it->second.delta, spv.const_u32(off / 4 + k)});
+                const uint32_t elem_ptr = spv.alloc_id();
+                spv.emit_op(65 /* OpAccessChain */, {t_ptr_ubo_u32, elem_ptr, it->second.var, spv.const_u32(0), idx});
+                const uint32_t v = spv.alloc_id();
+                spv.emit_op(61 /* OpLoad */, {t_u32, v, elem_ptr});
+                w.push_back(v);
+            }
+            ++ubo_loads;
+            uint32_t raw = w[0];
+            uint32_t raw_t = t_u32;
+            if (words > 1) {
+                raw_t = spv.type_vector(t_u32, words);
+                raw = spv.alloc_id();
+                std::vector<uint32_t> ops{raw_t, raw};
+                ops.insert(ops.end(), w.begin(), w.end());
+                spv.emit_op(80 /* OpCompositeConstruct */, ops);
+            }
+            if (raw_t == res_t) return raw;
+            const uint32_t out = spv.alloc_id();
+            spv.emit_op(124 /* OpBitcast */, {res_t, out, raw});
+            return out;
+        }
+    }
     if (t_ptr_psb_u32_s4 == 0) {
         t_ptr_psb_u32_s4 = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, t_u32);
         spv.add_decorate(t_ptr_psb_u32_s4, 6 /* ArrayStride */, {4});

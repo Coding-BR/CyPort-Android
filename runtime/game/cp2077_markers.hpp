@@ -29,6 +29,9 @@ struct MarkerSettings {
     bool heap_aliasing = false;    //   ... with the word "alias": makeAliasable gives memory back to the heap
     bool texture_pool = true;      // cyport_no_texture_pool = false: one allocation per texture (P10)
     bool shader_modules_on_disk = true;  // cyport_keep_shader_modules = false: every function keeps its VkShaderModule
+    bool async_render_pso = false;  // cyport_async_pso_compile = true: render PSOs compiled by the pool (experiment)
+    bool pipeline_library = true;   // cyport_no_pipeline_library = false: no pipeline-library fast link (0.1.270)
+    bool compute_precompile = true; // cyport_no_compute_precompile = false: compute pipelines only at first dispatch
     // cyport_relaxed_precision: RelaxedPrecision experiment. Without the file the default list below; with it, the
     // file's words (empty = every fragment and compute shader); "off" / "none" turns it off.
     // fs:7249 left the default on 2026-12-03: the real Turnip compiler gives it 30 registers / 6 waves with and

@@ -25,7 +25,19 @@ std::mutex g_psolib_mtx;
 bool g_psolib_loaded = false;                       // guarded by g_psolib_mtx
 std::unordered_set<std::string> g_psolib_states;    // lines of states.txt
 std::unordered_set<uint64_t> g_psolib_fns;          // fn_<key>.bin files present
+// Threadgroup sizes recorded for each compute function ("C" lines), for the background compiles that build them ahead
+// of the first dispatch (dev_new_compute_pso, 0.1.270). Guarded by g_psolib_mtx.
+std::unordered_map<uint64_t, std::vector<std::array<uint32_t, 3>>> g_psolib_cs_sizes;
 thread_local bool t_psolib_warmup = false;          // set while warm_up_pipelines() compiles: nothing is recorded
+
+void psolib_index_compute_line(const std::string& s) {
+    unsigned long long k = 0;
+    unsigned x = 0, y = 0, z = 0;
+    if (s.size() < 3 || s[0] != 'C' || std::sscanf(s.c_str(), "C %llx %u %u %u", &k, &x, &y, &z) != 4) return;
+    auto& v = g_psolib_cs_sizes[k];
+    const std::array<uint32_t, 3> tg{x, y, z};
+    if (std::find(v.begin(), v.end(), tg) == v.end()) v.push_back(tg);
+}
 
 uint64_t psolib_fn_key_of(const MetallibFunction& f) {
     uint64_t h = 0xcbf29ce484222325ULL;
@@ -64,7 +76,10 @@ bool psolib_load_locked() {
         char line[2048];  // G lines carry a vertex-input token
         while (std::fgets(line, sizeof(line), f)) {
             std::string s(line, std::strcspn(line, "\r\n"));
-            if (s.size() > 2) g_psolib_states.insert(std::move(s));
+            if (s.size() > 2) {
+                psolib_index_compute_line(s);
+                g_psolib_states.insert(std::move(s));
+            }
         }
         std::fclose(f);
     }
@@ -152,6 +167,14 @@ void drop_fn_sources(CypMTLFunction* fn) {
         g_stat_fn_spv_dropped.fetch_add(1, std::memory_order_relaxed);
         // The function is not published yet (make_function_object): nothing else can be using the module.
         if (fn->spv_cache_exact && g_debug_opts.shader_modules_on_disk && g_vk && g_vk->device() != VK_NULL_HANDLE) {
+            if (g_vk->supports_module_identifiers()) {
+                VkShaderModuleIdentifierEXT id{VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT};
+                g_vk->get_module_identifier()(g_vk->device(), fn->module, &id);
+                if (id.identifierSize > 0 && id.identifierSize <= sizeof(fn->module_id)) {
+                    std::memcpy(fn->module_id, id.identifier, id.identifierSize);
+                    fn->module_id_size = static_cast<uint8_t>(id.identifierSize);
+                }
+            }
             vkDestroyShaderModule(g_vk->device(), fn->module, nullptr);
             fn->module = VK_NULL_HANDLE;
             fn->module_on_disk = true;
@@ -213,8 +236,29 @@ VkShaderModule fn_module_for_compile(CypMTLFunction* fn, std::vector<VkShaderMod
     return m;
 }
 
+// VK_EXT_shader_module_identifier (DXVK / vkd3d-proton): a function whose module lives on disk names its stage by the
+// identifier the driver gave the module before it was destroyed (drop_fn_sources). Such a create call carries
+// FAIL_ON_PIPELINE_COMPILE_REQUIRED: a pipeline-cache hit needs no SPIR-V, a miss returns VK_PIPELINE_COMPILE_REQUIRED
+// and the caller compiles again from the module (fn_module_for_compile). A/B bit kAbLegacyModuleIds = always modules.
+std::atomic<uint64_t> g_stat_fn_id_hits{0}, g_stat_fn_id_misses{0};
+bool fn_has_identifier(const CypMTLFunction* fn) {
+    return fn && fn->module == VK_NULL_HANDLE && fn->module_on_disk && fn->module_id_size != 0 && g_vk &&
+           g_vk->supports_module_identifiers();
+}
+// Points `s` at fn's identifier: s.module = null, `idci` chained in front of s.pNext. `idci` must outlive the call.
+void fn_stage_by_identifier(const CypMTLFunction* fn, VkPipelineShaderStageCreateInfo& s,
+                            VkPipelineShaderStageModuleIdentifierCreateInfoEXT& idci) {
+    idci = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT};
+    idci.pNext = s.pNext;
+    idci.identifierSize = fn->module_id_size;
+    idci.pIdentifier = fn->module_id;
+    s.module = VK_NULL_HANDLE;
+    s.pNext = &idci;
+}
+
 void psolib_add_state_locked(const std::string& line) {
     if (!g_psolib_states.insert(line).second) return;
+    psolib_index_compute_line(line);
     if (FILE* f = std::fopen((g_debug_opts.pso_library_dir + "/states.txt").c_str(), "a")) {
         std::fprintf(f, "%s\n", line.c_str());
         std::fclose(f);
@@ -318,6 +362,107 @@ VkRenderPass compat_render_pass(const RtSignature& sig) {
     return rp;
 }
 
+// Fixed-function state of a graphics pipeline: everything but the stages, the layout and the render pass. One
+// definition for the full compile and for the pipeline-library parts (metal_runtime_pso_gpl.inl), so a linked pipeline
+// and the full one replacing it carry the same state. Holds pointers into itself: not copyable.
+struct GfxFixedState {
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    VkDynamicState dyn_states[24]{};
+    VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    BlendStates cbas{};
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    uint32_t n_color = 0;
+
+    GfxFixedState(bool rasterization_enabled, const RtSignature& sig, const BlendStates& blend,
+                  const VertexInputState* vin, bool depth_clamp) {
+        if (vin) {  // extra attributes are fine for stub / debug vertex shaders that read none
+            vi.vertexBindingDescriptionCount = static_cast<uint32_t>(vin->bindings.size());
+            vi.pVertexBindingDescriptions = vin->bindings.data();
+            vi.vertexAttributeDescriptionCount = static_cast<uint32_t>(vin->attrs.size());
+            vi.pVertexAttributeDescriptions = vin->attrs.data();
+        }
+        // Rasterization disabled: vertex-only buffer writers; point list = one invocation per vertex.
+        ia.topology = rasterization_enabled ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        vps.viewportCount = 1;
+        vps.scissorCount = 1;
+
+        uint32_t n_dyn = 0;
+        dyn_states[n_dyn++] = VK_DYNAMIC_STATE_VIEWPORT;
+        dyn_states[n_dyn++] = VK_DYNAMIC_STATE_SCISSOR;
+        if (g_dyn_topology) {
+            dyn_states[n_dyn++] = VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY;
+            dyn_states[n_dyn++] = VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE;
+        }
+        if (vin && vin->dyn_stride_mask) dyn_states[n_dyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+        if (g_dyn_ds.ok) {
+            // Every pipeline takes the same set, so the encoder's state survives pipeline switches.
+            for (VkDynamicState d : {VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
+                                     VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+                                     VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE,
+                                     VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
+                                     VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+                                     VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS,
+                                     VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_BLEND_CONSTANTS}) {
+                dyn_states[n_dyn++] = d;
+            }
+            if (g_dyn_ds.depth_clamp_enable) {
+                dyn_states[n_dyn++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
+            }
+        }
+        dyn.dynamicStateCount = n_dyn;
+        dyn.pDynamicStates = dyn_states;
+
+        rs.rasterizerDiscardEnable = rasterization_enabled ? VK_FALSE : VK_TRUE;
+        rs.depthClampEnable = depth_clamp ? VK_TRUE : VK_FALSE;  // ignored when the dynamic state is on
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+        // One blend state per subpass color slot. Blending is dropped where the format cannot blend (integer
+        // targets: Metal ignores blending there, Vulkan forbids it).
+        n_color = sig.color_count();
+        cbas = blend;
+        for (uint32_t i = 0; i < n_color; ++i) {
+            if (cbas[i].blendEnable &&
+                !(vk_format_features(sig.color[i]) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)) {
+                cbas[i].blendEnable = VK_FALSE;
+            }
+        }
+        cb.attachmentCount = n_color;
+        cb.pAttachments = n_color ? cbas.data() : nullptr;
+
+        // Depth/stencil values are dynamic (see dyn_states); these are the Metal defaults for the no-dynamic case.
+        dss.depthTestEnable = VK_FALSE;
+        dss.depthWriteEnable = VK_FALSE;
+        dss.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        dss.front = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xFFu, 0xFFu, 0};
+        dss.back = dss.front;
+        dss.minDepthBounds = 0.0f;
+        dss.maxDepthBounds = 1.0f;
+    }
+    GfxFixedState(const GfxFixedState&) = delete;
+    GfxFixedState& operator=(const GfxFixedState&) = delete;
+
+    void apply_all(VkGraphicsPipelineCreateInfo& g) const {
+        g.pVertexInputState = &vi;
+        g.pInputAssemblyState = &ia;
+        g.pViewportState = &vps;
+        g.pRasterizationState = &rs;
+        g.pMultisampleState = &ms;
+        g.pColorBlendState = &cb;
+        g.pDepthStencilState = &dss;
+        g.pDynamicState = &dyn;
+    }
+};
+
 VkPipeline compile_graphics_pipeline_for_rp(
     CypMTLFunction* vs_fn,
     CypMTLFunction* fs_fn,
@@ -328,10 +473,13 @@ VkPipeline compile_graphics_pipeline_for_rp(
     VkRenderPass rp,
     const VertexInputState* vin,
     bool debug_fullscreen_vs = false,
-    bool depth_clamp = false) {  // static depthClampEnable (g_static_depth_clamp drivers only)
+    bool depth_clamp = false,  // static depthClampEnable (g_static_depth_clamp drivers only)
+    bool cache_only = false,     // only a pipeline-cache hit, never a compile (null = not cached); no stub retry
+    bool no_stub_retry = false) {  // a failed compile returns null instead of a pipeline with stub stages
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE || rp == VK_NULL_HANDLE || layout == VK_NULL_HANDLE) {
         return VK_NULL_HANDLE;
     }
+    if (cache_only && !g_vk->supports_cache_control()) return VK_NULL_HANDLE;
     depth_clamp = depth_clamp && rasterization_enabled && g_vk->depth_clamp_enabled();
     if (vs_fn && vs_fn->isa != g_cls_function) vs_fn = nullptr;
     if (fs_fn && fs_fn->isa != g_cls_function) fs_fn = nullptr;
@@ -348,8 +496,13 @@ VkPipeline compile_graphics_pipeline_for_rp(
                          sig.color_count() >= 3 && sig.ds != VK_FORMAT_UNDEFINED &&
                          sig.color[0] == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
     const bool null_vs = null_fs && g_gbuffer_null_vs;
-    auto build_with_stages = [&](bool force_stub) -> VkPipeline {
+    // by_id: the game's stages are named by module identifier (fn_stage_by_identifier) with
+    // FAIL_ON_PIPELINE_COMPILE_REQUIRED; *id_miss = the cache did not have the pipeline (the caller compiles again
+    // without by_id). Not used for stub stages and the experiments.
+    bool id_miss = false;
+    auto build_with_stages = [&](bool force_stub, bool by_id = false) -> VkPipeline {
         std::vector<VkShaderModule> temp_modules;
+        VkPipelineShaderStageModuleIdentifierCreateInfoEXT vs_idci{}, fs_idci{};
         std::vector<VkPipelineShaderStageCreateInfo> stages;
         bool has_vs = false;
         if (!force_stub && debug_fullscreen_vs) {
@@ -394,23 +547,28 @@ VkPipeline compile_graphics_pipeline_for_rp(
             }
         }
         // The game's own stages: their modules may have to be made from the SPIR-V cache (fn_module_for_compile).
+        const bool vs_by_id = by_id && !force_stub && !has_vs && fn_has_identifier(vs_fn);
+        const bool fs_by_id = by_id && !force_stub && !null_fs && fn_has_identifier(fs_fn);
         const VkShaderModule vs_game =
-            (!force_stub && !has_vs) ? fn_module_for_compile(vs_fn, temp_modules) : VK_NULL_HANDLE;
-        const VkShaderModule fs_game = !force_stub ? fn_module_for_compile(fs_fn, temp_modules) : VK_NULL_HANDLE;
-        if (vs_game != VK_NULL_HANDLE) {
+            (!force_stub && !has_vs && !vs_by_id) ? fn_module_for_compile(vs_fn, temp_modules) : VK_NULL_HANDLE;
+        const VkShaderModule fs_game =
+            (!force_stub && !fs_by_id) ? fn_module_for_compile(fs_fn, temp_modules) : VK_NULL_HANDLE;
+        if (vs_game != VK_NULL_HANDLE || vs_by_id) {
             VkPipelineShaderStageCreateInfo s{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
             s.stage = VK_SHADER_STAGE_VERTEX_BIT;
             s.module = vs_game;
             s.pName = "main";
+            if (vs_by_id) fn_stage_by_identifier(vs_fn, s, vs_idci);
             stages.push_back(s);
             has_vs = true;
         }
-        if (fs_game != VK_NULL_HANDLE) {
+        if (fs_game != VK_NULL_HANDLE || fs_by_id) {
             VkPipelineShaderStageCreateInfo s{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
             s.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
             s.module = fs_game;
             s.pName = "main";
             s.pNext = g_vk->wave64_stage_pnext(VK_SHADER_STAGE_FRAGMENT_BIT);  // 64-lane waves (Adreno 6xx / 7xx)
+            if (fs_by_id) fn_stage_by_identifier(fs_fn, s, fs_idci);
             if (null_fs) {
                 const std::vector<uint32_t> words = build_null_fs_spirv(null_vs_used ? nullptr : fs_fn, sig);
                 VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -464,98 +622,23 @@ VkPipeline compile_graphics_pipeline_for_rp(
             }
         }
 
-        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        if (vin) {  // extra attributes are fine for stub / debug vertex shaders that read none
-            vi.vertexBindingDescriptionCount = static_cast<uint32_t>(vin->bindings.size());
-            vi.pVertexBindingDescriptions = vin->bindings.data();
-            vi.vertexAttributeDescriptionCount = static_cast<uint32_t>(vin->attrs.size());
-            vi.pVertexAttributeDescriptions = vin->attrs.data();
-        }
-        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-        // Rasterization disabled: vertex-only buffer writers; point list = one invocation per vertex.
-        ia.topology = rasterization_enabled ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
-
-        VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-        vps.viewportCount = 1;
-        vps.scissorCount = 1;
-
-        VkDynamicState dyn_states[24] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-        uint32_t n_dyn = 2;
-        if (g_dyn_topology) {
-            dyn_states[n_dyn++] = VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY;
-            dyn_states[n_dyn++] = VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE;
-        }
-        if (vin && vin->dyn_stride_mask) dyn_states[n_dyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
-        if (g_dyn_ds.ok) {
-            // Every pipeline takes the same set, so the encoder's state survives pipeline switches.
-            for (VkDynamicState d : {VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
-                                     VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
-                                     VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE,
-                                     VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
-                                     VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-                                     VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS,
-                                     VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_BLEND_CONSTANTS}) {
-                dyn_states[n_dyn++] = d;
-            }
-            if (g_dyn_ds.depth_clamp_enable) {
-                dyn_states[n_dyn++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
-            }
-        }
-        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        dyn.dynamicStateCount = n_dyn;
-        dyn.pDynamicStates = dyn_states;
-
-        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-        rs.rasterizerDiscardEnable = rasterization_enabled ? VK_FALSE : VK_TRUE;
-        rs.depthClampEnable = depth_clamp ? VK_TRUE : VK_FALSE;  // ignored when the dynamic state is on
-        rs.polygonMode = VK_POLYGON_MODE_FILL;
-        rs.cullMode = VK_CULL_MODE_NONE;
-        rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
-        rs.lineWidth = 1.0f;
-
-        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-        // One blend state per subpass color slot. Blending is dropped where the format cannot blend (integer
-        // targets: Metal ignores blending there, Vulkan forbids it).
-        const uint32_t n_color = sig.color_count();
-        BlendStates cbas = blend;
-        for (uint32_t i = 0; i < n_color; ++i) {
-            if (cbas[i].blendEnable &&
-                !(vk_format_features(sig.color[i]) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)) {
-                cbas[i].blendEnable = VK_FALSE;
-            }
-        }
-        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        cb.attachmentCount = n_color;
-        cb.pAttachments = n_color ? cbas.data() : nullptr;
-
-        // Depth/stencil values are dynamic (see dyn_states); these are the Metal defaults for the no-dynamic case.
-        VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-        dss.depthTestEnable = VK_FALSE;
-        dss.depthWriteEnable = VK_FALSE;
-        dss.depthCompareOp = VK_COMPARE_OP_ALWAYS;
-        dss.front = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xFFu, 0xFFu, 0};
-        dss.back = dss.front;
-        dss.minDepthBounds = 0.0f;
-        dss.maxDepthBounds = 1.0f;
+        GfxFixedState fx(rasterization_enabled, sig, blend, vin, depth_clamp);
+        const uint32_t n_color = fx.n_color;
+        const BlendStates& cbas = fx.cbas;
+        const uint32_t n_dyn = fx.dyn.dynamicStateCount;
 
         VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         gpci.stageCount = static_cast<uint32_t>(stages.size());
         gpci.pStages = stages.data();
-        gpci.pVertexInputState = &vi;
-        gpci.pInputAssemblyState = &ia;
-        gpci.pViewportState = &vps;
-        gpci.pRasterizationState = &rs;
-        gpci.pMultisampleState = &ms;
-        gpci.pColorBlendState = &cb;
-        gpci.pDepthStencilState = &dss;
-        gpci.pDynamicState = &dyn;
+        fx.apply_all(gpci);
         gpci.layout = layout;
         gpci.renderPass = rp;
-        if (g_perf_diag && g_vk->supports_executable_stats()) {
+        if (g_perf_diag && g_vk->supports_executable_stats() && !cache_only) {
             gpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
         }
+        // Only the pipeline cache is asked (metal_runtime_pso_gpl.inl): VK_PIPELINE_COMPILE_REQUIRED = not there.
+        const bool used_id = vs_by_id || fs_by_id;
+        if (cache_only || used_id) gpci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
 
         VkPipeline out_pipe = VK_NULL_HANDLE;
         InflightPipeline* inflight = inflight_begin();
@@ -592,7 +675,19 @@ VkPipeline compile_graphics_pipeline_for_rp(
         inflight_end(inflight);
         const int64_t dt = steady_now_ns() - t0;
         g_pipeline_compile_ns.fetch_add(static_cast<uint64_t>(dt), std::memory_order_relaxed);
-        if (res == VK_SUCCESS && !force_stub && !debug_fullscreen_vs && !t_psolib_warmup && !null_fs) {
+        if (used_id) {
+            (res == VK_SUCCESS ? g_stat_fn_id_hits : g_stat_fn_id_misses).fetch_add(1, std::memory_order_relaxed);
+        }
+        if (cache_only || (used_id && res != VK_SUCCESS)) {
+            for (VkShaderModule m : temp_modules) vkDestroyShaderModule(dev, m, nullptr);
+            if (res != VK_SUCCESS) {  // VK_PIPELINE_COMPILE_REQUIRED: not in the cache
+                if (used_id && res == VK_PIPELINE_COMPILE_REQUIRED) id_miss = true;
+                return VK_NULL_HANDLE;
+            }
+            g_pipelines_created.fetch_add(1, std::memory_order_relaxed);
+            return out_pipe;
+        }
+        if (res == VK_SUCCESS && !force_stub && !debug_fullscreen_vs && !t_psolib_warmup && !null_fs && !used_id) {
             // Driver statistics of the first pipeline of this shader pair; a heavy spiller also gets its
             // assembly logged (needs the shader modules, so before they are destroyed).
             const std::string key = trace_fn_tag(vs_fn) + "+" + trace_fn_tag(fs_fn);
@@ -616,6 +711,10 @@ VkPipeline compile_graphics_pipeline_for_rp(
 
     // Not logged per PSO any more: with a warm VkPipelineCache most of these are cache hits, and one line per
     // PSO read as "everything is compiled again". Real compile cost shows up as "Slow pipeline compile".
+    if (cache_only) {
+        if (null_fs || debug_fullscreen_vs) return VK_NULL_HANDLE;  // experiments compile in full
+        return build_with_stages(false, /*by_id=*/true);  // an identifier miss = not cached as well
+    }
     static std::atomic<uint64_t> gfx_pso_log{0};
     if (!t_psolib_warmup && (gfx_pso_log.fetch_add(1, std::memory_order_relaxed) < 20 ||
                              (vs_fn && vs_fn->is_fallback) || (fs_fn && fs_fn->is_fallback))) {
@@ -624,9 +723,15 @@ VkPipeline compile_graphics_pipeline_for_rp(
                  fn_name_or(fs_fn, "stub"), fn_words(fs_fn), fn_tag(fs_fn),
                  debug_fullscreen_vs ? " [DEBUG fullscreen VS]" : "");
     }
-    VkPipeline pipe = build_with_stages(false);
+    VkPipeline pipe = build_with_stages(false, /*by_id=*/!debug_fullscreen_vs && !null_fs);
+    if (pipe == VK_NULL_HANDLE && id_miss) pipe = build_with_stages(false);  // not cached: compile from the modules
     if (pipe != VK_NULL_HANDLE && !debug_fullscreen_vs) {
         psolib_record_graphics(vs_fn, fs_fn, rasterization_enabled, sig, blend, vin, depth_clamp);
+    }
+    if (pipe == VK_NULL_HANDLE && no_stub_retry) {
+        CYP_LOGW(kTag, "vkCreateGraphicsPipelines failed (vs=%s, fs=%s); the caller keeps its pipeline",
+                 fn_name_or(vs_fn, "none"), fn_name_or(fs_fn, "none"));
+        return VK_NULL_HANDLE;
     }
     if (pipe == VK_NULL_HANDLE) {
         CYP_LOGW(kTag, "vkCreateGraphicsPipelines failed (vs=%s, fs=%s) -> retrying with stub stages",
@@ -636,6 +741,11 @@ VkPipeline compile_graphics_pipeline_for_rp(
     }
     return pipe;
 }
+
+// Render PSO compile pool: metal_runtime_pso_compile_pool.inl
+#include "metal_runtime_pso_compile_pool.inl"
+// Pipeline libraries, cache-only lookups and the background compile thread: metal_runtime_pso_gpl.inl
+#include "metal_runtime_pso_gpl.inl"
 
 void* dev_new_render_pso(CypMTLDevice*, objc::SEL, CypMTLRenderPipelineDescriptor* desc, void** /*error*/) {
     if (!desc || !g_vk || g_vk->device() == VK_NULL_HANDLE) return nullptr;
@@ -705,6 +815,19 @@ void* dev_new_render_pso(CypMTLDevice*, objc::SEL, CypMTLRenderPipelineDescripto
     pso->render_pass = compat_render_pass(sig);  // shared, owned by the compat cache
     pso->pipeline_layout = g_shared_pipeline_layout;
     pso->vertex_input = build_vertex_input(desc->vertex_desc, pso->vertex_fn);
+    // Everything the compile needs is in the PSO now (its functions are held); the pool builds the pipeline unless it
+    // is off (marker cyport_sync_pso_compile) or stopped. Readers wait through render_pso_main_pipeline().
+    if (pso_pool_submit(pso)) return pso;
+    // 0.1.270: the full pipeline from the cache, or one linked from libraries now and the full compile in the
+    // background (metal_runtime_pso_gpl.inl). Either way the PSO is finished when the game's call returns.
+    bool linked = false;
+    pso->pipeline = gpl_fast_pipeline(pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, pso->sig,
+                                      pso->blend, pso->pipeline_layout, pso->render_pass, pso->vertex_input, false,
+                                      &linked);
+    if (pso->pipeline != VK_NULL_HANDLE) {
+        if (linked) gpl_queue_full_compile(pso);
+        return pso;
+    }
     pso->pipeline = compile_graphics_pipeline_for_rp(
         pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled,
         pso->sig, pso->blend, pso->pipeline_layout, pso->render_pass, pso->vertex_input);
@@ -760,13 +883,18 @@ VkPipeline create_compute_pipeline(CypMTLFunction* fn, uint32_t x, uint32_t y, u
             for (VkShaderModule m : v) vkDestroyShaderModule(g_vk->device(), m, nullptr);
         }
     } temp_modules;
-    cpci.stage.module = fn_module_for_compile(fn, temp_modules.v);
-    if (cpci.stage.module == VK_NULL_HANDLE) return VK_NULL_HANDLE;  // logged by fn_module_for_compile
+    // First by module identifier (a pipeline-cache hit reads no SPIR-V), then from the module.
+    VkPipelineShaderStageModuleIdentifierCreateInfoEXT idci{};
+    const bool by_id = fn_has_identifier(fn);
+    cpci.stage.module = by_id ? VK_NULL_HANDLE : fn_module_for_compile(fn, temp_modules.v);
+    if (!by_id && cpci.stage.module == VK_NULL_HANDLE) return VK_NULL_HANDLE;  // logged by fn_module_for_compile
     cpci.stage.pName = "main";
     cpci.stage.pSpecializationInfo = &spec;
     // 64-lane waves on GPUs that could run 128 (Adreno 6xx / 7xx; vk_context.hpp kTranslatorWave). compute_variant
     // keeps the workgroup within maxComputeWorkgroupSubgroups * 64.
     cpci.stage.pNext = g_vk->wave64_stage_pnext(VK_SHADER_STAGE_COMPUTE_BIT);
+    const void* const stage_pnext = cpci.stage.pNext;
+    if (by_id) fn_stage_by_identifier(fn, cpci.stage, idci);
     // A kernel translated with its linked ray tracing functions reads the set of top-level structures.
     cpci.layout = fn->rt_linked ? rt::pipeline_layout() : g_shared_pipeline_layout;
     if (g_perf_diag && g_vk->supports_executable_stats()) cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
@@ -780,7 +908,23 @@ VkPipeline create_compute_pipeline(CypMTLFunction* fn, uint32_t x, uint32_t y, u
     }
     const int64_t t0 = steady_now_ns();
     g_pipeline_compile_depth.fetch_add(1, std::memory_order_relaxed);
-    VkResult r = vkCreateComputePipelines(g_vk->device(), g_vk->pipeline_cache(), 1, &cpci, nullptr, &pipe);
+    VkResult r = VK_PIPELINE_COMPILE_REQUIRED;
+    if (by_id) {
+        const VkPipelineCreateFlags flags = cpci.flags;
+        cpci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        r = vkCreateComputePipelines(g_vk->device(), g_vk->pipeline_cache(), 1, &cpci, nullptr, &pipe);
+        (r == VK_SUCCESS ? g_stat_fn_id_hits : g_stat_fn_id_misses).fetch_add(1, std::memory_order_relaxed);
+        cpci.flags = flags;
+        if (r != VK_SUCCESS) {  // not cached: from the module
+            pipe = VK_NULL_HANDLE;
+            cpci.stage.pNext = stage_pnext;
+            cpci.stage.module = fn_module_for_compile(fn, temp_modules.v);
+            r = cpci.stage.module != VK_NULL_HANDLE ? VK_PIPELINE_COMPILE_REQUIRED : VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    if (r == VK_PIPELINE_COMPILE_REQUIRED) {
+        r = vkCreateComputePipelines(g_vk->device(), g_vk->pipeline_cache(), 1, &cpci, nullptr, &pipe);
+    }
     g_pipeline_compile_depth.fetch_sub(1, std::memory_order_relaxed);
     inflight_end(inflight);
     const int64_t dt = steady_now_ns() - t0;
@@ -801,7 +945,7 @@ VkPipeline create_compute_pipeline(CypMTLFunction* fn, uint32_t x, uint32_t y, u
     // linked functions, which the library does not record.
     if (!fn->rt_linked) psolib_record_compute(fn, x, y, z);
     if (!t_psolib_warmup) note_driver_stats(trace_fn_tag(fn), pipe);
-    maybe_dump_compute_ir(trace_fn_tag(fn), cpci);
+    if (cpci.stage.module != VK_NULL_HANDLE) maybe_dump_compute_ir(trace_fn_tag(fn), cpci);  // needs the module
     return pipe;
 }
 
@@ -825,17 +969,29 @@ std::unordered_map<CsVariantKey, VkPipeline, CsVariantKeyHash> g_cs_variants;  /
 // variant of a dead PSO enters g_cs_variants for a later PSO at the same address to inherit.
 std::unordered_multiset<const void*> g_cs_compiling;  // guarded by g_cs_variant_mtx
 std::condition_variable g_cs_compiled_cv;
+// 0.1.270: variants being compiled right now (a dispatch waits for a background compile of the same variant instead
+// of compiling it a second time), variants a background thread built that no dispatch has asked for yet, and how often
+// each threadgroup size was asked for by a dispatch (the guess for functions the PSO library does not know). All
+// guarded by g_cs_variant_mtx.
+std::unordered_set<CsVariantKey, CsVariantKeyHash> g_cs_inflight;
+std::unordered_set<CsVariantKey, CsVariantKeyHash> g_cs_pre_unused;
+std::unordered_map<uint64_t, uint32_t> g_cs_tg_hist;  // x | y << 21 | z << 42 -> new variants at a dispatch
+uint32_t g_cs_tg_hist_total = 0;
+std::atomic<uint64_t> g_cs_dispatch_compiles{0}, g_cs_dispatch_compile_ns{0};
+std::atomic<uint64_t> g_cs_precompiled{0}, g_cs_precompiled_used{0};
 
 // Compute PSO released by the game: drop its function and its cached variants (a later PSO at the same address
 // must not inherit them). Their VkPipelines go once command buffers in flight are done with them (retire_pipelines).
 // The PSO's variant_slots hold only pipelines that are also in g_cs_variants, so they are retired here too.
 void compute_pso_dtor(objc::ObjcObject* o) {
     auto* pso = static_cast<CypMTLComputePipelineState*>(o);
+    bg_cancel_owner(pso);  // queued background compiles of its variants are dropped, a running one finishes
     std::vector<VkPipeline> pipes{pso->pipeline};
     pso->pipeline = VK_NULL_HANDLE;
     {
         std::unique_lock lock(g_cs_variant_mtx);
         g_cs_compiled_cv.wait(lock, [pso] { return g_cs_compiling.count(pso) == 0; });
+        std::erase_if(g_cs_pre_unused, [pso](const CsVariantKey& k) { return k.pso == pso; });
         std::erase_if(g_cs_variants, [pso, &pipes](const auto& kv) {
             if (kv.first.pso != pso) return false;
             pipes.push_back(kv.second);
@@ -880,8 +1036,9 @@ VkPipeline compute_variant(CypMTLComputePipelineState* pso, MTLSize tg) {
         }
     }
     // Caches `pipe`, the value g_cs_variants holds for `key`, in a free slot (first claim wins; full = map only).
+    // A background compile leaves the slots alone, so the first dispatch takes the map path and is counted.
     auto remember = [pso, slot_key, use_slots](VkPipeline pipe) {
-        if (!use_slots) return;
+        if (!use_slots || t_bg_worker) return;
         for (auto& s : pso->variant_slots) {
             uint64_t expected = 0;
             if (s.key.compare_exchange_strong(expected, CypMTLComputePipelineState::kVariantClaiming,
@@ -894,23 +1051,45 @@ VkPipeline compute_variant(CypMTLComputePipelineState* pso, MTLSize tg) {
         }
     };
     {
-        std::lock_guard lock(g_cs_variant_mtx);
+        std::unique_lock lock(g_cs_variant_mtx);
+        // A background thread compiling this very variant: wait for it rather than compile it twice (0.1.270).
+        if (g_cs_inflight.count(key)) {
+            g_cs_compiled_cv.wait(lock, [&key] { return g_cs_inflight.count(key) == 0; });
+        }
         auto it = g_cs_variants.find(key);
         if (it != g_cs_variants.end()) {
             const VkPipeline found = it->second;
+            if (!t_bg_worker && g_cs_pre_unused.erase(key)) {
+                g_cs_precompiled_used.fetch_add(1, std::memory_order_relaxed);
+            }
             remember(found);
             return found;
         }
         g_cs_compiling.insert(pso);
+        g_cs_inflight.insert(key);
+        if (!t_bg_worker) {
+            ++g_cs_tg_hist[slot_key];
+            ++g_cs_tg_hist_total;
+        }
     }
     // Compiled outside the lock (until 0.1.187 a compile, tens of ms on a pipeline cache miss, held every other
-    // thread's variant lookup; docs/optimization-audit-5.md, Ch4). Two threads building the same new variant at once
-    // both compile; the second result is dropped (it was never recorded into a command buffer).
+    // thread's variant lookup; docs/optimization-audit-5.md, Ch4). Two dispatch threads building the same new variant
+    // at once both compile; the second result is dropped (it was never recorded into a command buffer).
+    const int64_t t0 = steady_now_ns();
     VkPipeline pipe = create_compute_pipeline(pso->fn, x, y, z);
+    if (!t_bg_worker) {
+        g_cs_dispatch_compiles.fetch_add(1, std::memory_order_relaxed);
+        g_cs_dispatch_compile_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
+    }
     std::lock_guard lock(g_cs_variant_mtx);
     g_cs_compiling.erase(g_cs_compiling.find(pso));
+    g_cs_inflight.erase(key);
     g_cs_compiled_cv.notify_all();
     auto [it, inserted] = g_cs_variants.emplace(key, pipe);  // failures are cached as VK_NULL_HANDLE (logged once)
+    if (inserted && t_bg_worker && pipe != VK_NULL_HANDLE) {
+        g_cs_pre_unused.insert(key);
+        g_cs_precompiled.fetch_add(1, std::memory_order_relaxed);
+    }
     if (!inserted) {
         if (pipe != VK_NULL_HANDLE && pipe != it->second) vkDestroyPipeline(g_vk->device(), pipe, nullptr);
         remember(it->second);
@@ -945,6 +1124,41 @@ void* dev_new_compute_pso(CypMTLDevice* dev, objc::SEL, CypMTLFunction* fn, void
     // Pipelines are compiled lazily at the first dispatch, specialised for the threadgroup size actually
     // used (compiling every PSO eagerly at 8x8x1 took ~2 minutes at startup and was mostly wasted).
     pso->pipeline = VK_NULL_HANDLE;
+    // 0.1.270: ...but the sizes the PSO library recorded for this function (earlier runs, earlier PSOs of this run), or
+    // failing that the size dispatches asked for most in this run, are compiled ahead by a background thread, so the
+    // first dispatch finds its pipeline (it waits for one still compiling) instead of compiling on the render thread.
+    if (g_debug_opts.compute_precompile && !fn->rt_linked) {
+        std::vector<std::array<uint32_t, 3>> sizes;
+        if (fn->lib_key) {
+            std::lock_guard lock(g_psolib_mtx);
+            if (auto it = g_psolib_cs_sizes.find(fn->lib_key); it != g_psolib_cs_sizes.end()) sizes = it->second;
+        }
+        bool guessed = false;
+        if (sizes.empty()) {
+            std::lock_guard lock(g_cs_variant_mtx);
+            // A guess only once the run has seen enough dispatches, and only when one size clearly leads.
+            uint64_t best = 0;
+            uint32_t best_n = 0;
+            for (const auto& [k, n] : g_cs_tg_hist) {
+                if (n > best_n) best = k, best_n = n;
+            }
+            if (g_cs_tg_hist_total >= 32 && best_n * 3 >= g_cs_tg_hist_total) {
+                sizes.push_back({static_cast<uint32_t>(best & 0x1FFFFF), static_cast<uint32_t>((best >> 21) & 0x1FFFFF),
+                                 static_cast<uint32_t>(best >> 42)});
+                guessed = true;
+            }
+        }
+        if (sizes.size() > 4) sizes.resize(4);
+        for (const auto& tg : sizes) {
+            bg_submit(pso, true, [pso, tg] { compute_variant(pso, MTLSize{tg[0], tg[1], tg[2]}); });
+        }
+        static std::atomic<uint32_t> s_log{0};
+        if (!sizes.empty() && s_log.fetch_add(1, std::memory_order_relaxed) < 5) {
+            CYP_LOGI(kTag, "Compute PSO %s: %zu threadgroup size(s) queued for a background compile (%s, first %ux%ux%u)",
+                     fn_tag(fn), sizes.size(), guessed ? "guessed from this run's dispatches" : "from the PSO library",
+                     sizes[0][0], sizes[0][1], sizes[0][2]);
+        }
+    }
     return pso;
 }
 

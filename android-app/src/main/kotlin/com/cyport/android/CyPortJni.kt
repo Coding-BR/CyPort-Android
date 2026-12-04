@@ -31,8 +31,7 @@ object CyPortJni {
         psoWarmup: Boolean,
         // GPU profiling, driver shader statistics and ir3 dumps in the log.
         perfDiagnostics: Boolean,
-        // Present-time upscaler when the surface is larger than the game: 0 = bilinear, 1 = FSR 1, 2 = SGSR 1.
-        outputUpscaler: Int,
+
         // Turnip TU_AUTOTUNE_ALGO (sysmem vs GMEM per render pass), empty = driver default.
         tuAutotuneAlgo: String,
         // Mesa ir3 IR3_SHADER_DEBUG flags (e.g. "nopreamble"), empty = unset; non-empty uses its own pipeline cache.
@@ -67,8 +66,10 @@ object CyPortJni {
     const val AB_LEGACY_VK_DISPATCH = 256
     const val AB_LEGACY_PRIVATE_MAPPED = 512   // phase 3 M2
     const val AB_LEGACY_ALLOCATION = 1024      // phase 3 M1/M3
+    const val AB_LEGACY_MODULE_IDS = 0x800     // 0.1.271: no VK_EXT_shader_module_identifier
     const val EXP_BIG_CORE_AFFINITY = 0x1000
     const val EXP_STAGED_YIELD = 0x2000
+    const val EXP_QCOM_UBO_CBUFFERS = 0x4000  // 0.1.272: constant buffers as push-descriptor UBOs (Qualcomm only)
     const val EXP_CPU_COUNT_SHIFT = 16  // 4 bits: CPU count told to the game, 0 = the system's
     const val EXP_CPU_COUNT_MASK = 0xF shl EXP_CPU_COUNT_SHIFT
 
@@ -123,25 +124,12 @@ object CyPortJni {
     @JvmStatic
     external fun nativeSurfaceAvailable(surface: Surface)
 
-    // The surface kept its window but got buffers of another size (upscaler switched on / off in the game).
+    // The surface kept its window but got buffers of another size (widescreen switched in the game).
     @JvmStatic
     external fun nativeSurfaceResized(width: Int, height: Int)
 
     // --- In-game settings panel: changed while the game runs ---
 
-    // Present-time upscaler: 0 = bilinear, 1 = FSR 1, 2 = SGSR 1. Only has an effect when the game was launched with
-    // an upscaler (the surface is larger than the render size).
-    @JvmStatic
-    external fun nativeSetPresentUpscaler(mode: Int)
-
-    // Sharpness 0..1 (soft..sharp) of upscaler `mode` (1 = FSR 1, 2 = SGSR 1). May be called before the game starts.
-    @JvmStatic
-    external fun nativeSetPresentSharpness(mode: Int, amount: Float)
-
-    // out (6 ints): [0] 1 = the last present scaled the frame up, [1] upscaler in use, [2..5] game frame w, h ->
-    // w, h on the surface.
-    @JvmStatic
-    external fun nativeGetPresentState(out: IntArray)
 
     // Implementation of the game's MetalFX temporal upscaler: LiveSettings.MTLFX_OURS / MTLFX_SGSR2. Before or while
     // the game runs; the switch restarts the upscaler's history.
@@ -175,6 +163,11 @@ object CyPortJni {
     // while the game runs.
     @JvmStatic
     external fun nativeSetLowLatency(on: Boolean)
+
+    // Presents stop waiting for the display's refresh (swapchain MAILBOX instead of FIFO): lifts the cap the game's
+    // FSR 3 frame generation gets from vsync (half the refresh rate in game frames). Before or while the game runs.
+    @JvmStatic
+    external fun nativeSetPresentUnlocked(on: Boolean)
 
     // The game's own frame generation (its "MetalFX" Frame Generation setting): engine 0 = auto (motion vectors, else
     // camera), 1 = camera, 2 = motion vectors, 3 = LSFG on the frame without the interface. Every generator

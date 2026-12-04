@@ -41,6 +41,11 @@ void surface_available(ANativeWindow* window);
 // "output size, the runtime upscales"): the swapchain is rebuilt at that size at the next drawable, and frames are
 // composited into it whenever it differs from the game's own size.
 void surface_resized(uint32_t width, uint32_t height);
+// In-game setting (0.1.271): presents stop waiting for the display's refresh (swapchain MAILBOX instead of FIFO). FIFO
+// caps the game's FSR 3 frame generation at half the refresh rate. Any thread, before or while the game runs; the
+// swapchain is rebuilt at the next drawable.
+void set_present_unlocked(bool on);
+bool present_unlocked_requested();  // the last set_present_unlocked value (the runner seeds VkContext with it)
 
 // Shader bring-up diagnostics. Must be set before register_metal_framework().
 struct MetalDebugOptions {
@@ -62,9 +67,7 @@ struct MetalDebugOptions {
     // Performance diagnostics (launcher switch): sampled GPU timestamps ("GPU profile" / "GPU top" log lines),
     // driver shader statistics and ir3 dumps of hot pipelines. Off removes their GPU and CPU cost.
     bool perf_diagnostics = true;
-    // Present-time upscaler (launcher choice): when the game's drawable is smaller than the Android surface, the
-    // frame is scaled into the swapchain with 0 = bilinear blit, 1 = AMD FSR 1 (EASU + RCAS), 2 = Qualcomm SGSR 1.
-    uint32_t output_upscaler = 0;
+
     // PSO library (empty = off): every pipeline state the game creates is recorded here, version independent,
     // so warm_up_pipelines() can rebuild them into the VkPipelineCache before the game starts.
     std::string pso_library_dir;
@@ -103,6 +106,24 @@ struct MetalDebugOptions {
     // the cache entry for that compile (fn_module_for_compile). false = the marker file cyport_keep_shader_modules
     // (every function keeps its module).
     bool shader_modules_on_disk = true;
+    // newRenderPipelineStateWithDescriptor: returns at once and a pool of compile threads builds the VkPipeline; the
+    // first draw with the PSO waits for it, or compiles it itself when no pool thread has started it yet. The game asks
+    // for PSOs one at a time from one loader thread, so new areas compiled on one core (log 102856: 27 windows of 10 s
+    // with ~10 s of compiling). Off by default since 0.1.269 (the marker file cyport_async_pso_compile turns it on):
+    // the game creates PSOs on its loader thread ahead of their use and waits for each, so a compile inside the call
+    // never reached the render thread; with the pool the game handed PSOs to the render thread before they were
+    // compiled and that thread waited instead (hitches while driving, 0.1.267 / 0.1.268).
+    bool async_render_pso = false;
+    // 0.1.270 (metal_runtime_pso_gpl.inl): a render PSO whose full pipeline is not in the pipeline cache (asked with
+    // FAIL_ON_PIPELINE_COMPILE_REQUIRED) is linked from per-stage pipeline libraries (VK_EXT_graphics_pipeline_library:
+    // each shader compiled once, the link takes milliseconds) and the full, optimised pipeline is compiled by a
+    // low-priority background thread and replaces it when ready. The game's call still returns a finished PSO.
+    // false = the marker file cyport_no_pipeline_library (every PSO compiled in full inside the call, as before).
+    bool pipeline_library = true;
+    // 0.1.270: newComputePipelineState queues background compiles of the threadgroup sizes the PSO library recorded
+    // for the function (or the most common size of this run), so the first dispatch finds them ready instead of
+    // compiling on the render thread. false = the marker file cyport_no_compute_precompile.
+    bool compute_precompile = true;
     // DIAGNOSTIC (marker file cyport_sync_test, idle black silhouettes, docs/optimization-audit-4.md P6): sites of
     // an extra full barrier, bits 1 = before every render pass, 2 = after every render pass, 4 = before every
     // dispatch, 8 = before every blit copy (word "barriers" = all four); 16 = at every render pass start only what the
@@ -198,18 +219,6 @@ void set_game_fg(uint32_t engine);
 // generation has not run in this session.
 std::string game_fg_status_text();
 
-// Present-time upscaler, changed while the game runs (in-game settings panel; any thread). They take effect at the
-// next present, and only while the game's frame is composited into a larger swapchain (launched with an upscaler).
-void set_present_upscaler(uint32_t mode);                 // 0 = bilinear blit, 1 = FSR 1, 2 = SGSR 1
-// amount 0..1 (soft..sharp) for upscaler `mode` (1 or 2). FSR 1: RCAS sharpness 2..0 stops (0.9 = its default 0.2);
-// SGSR 1: edge sharpness 1..2 (1.0 = the reference 2.0). May be called before the game starts.
-void set_present_sharpness(uint32_t mode, float amount);
-struct PresentUpscaleState {
-    uint32_t mode = 0;        // upscaler in use (0..2)
-    bool upscaling = false;   // the last present scaled the frame up: the mode and sharpness have an effect
-    uint32_t src_w = 0, src_h = 0, dst_w = 0, dst_h = 0;  // game frame -> rectangle in the swapchain (0 = no composite)
-};
-void get_present_upscale_state(PresentUpscaleState& out);
 
 // The game's MetalFX temporal upscaler (its "MetalFX" resolution scaling) has two implementations (0.1.237):
 // 0 = ours (TAAU + RCAS, shaders/mtlfx_upscale.comp + mtlfx_rcas.comp), 1 = Snapdragon Game Super Resolution 2

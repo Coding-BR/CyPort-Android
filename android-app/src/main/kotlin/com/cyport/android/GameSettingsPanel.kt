@@ -10,7 +10,6 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -18,7 +17,7 @@ import android.widget.Toast
 /**
  * In-game settings panel (opened by the gear of VirtualGamepadView): the values that can change while the game runs.
  * It sits inside GameActivity's own view tree (no Dialog: the window keeps its immersive mode and focus), on the right
- * side of the screen, so the picture stays visible on the left while the upscaler and its sharpness are tried out.
+ * side of the screen, so the picture stays visible on the left while settings are tried out.
  *
  * Every change goes to the runtime at once (CyPortJni.nativeSet*) and into LiveSettings, which the launcher reads
  * when it comes back to the front.
@@ -26,11 +25,6 @@ import android.widget.Toast
 class GameSettingsPanel(
     private val activity: Activity,
     private val live: LiveSettings,
-    /**
-     * Switches the upscaler (0 = off: the surface gets the render size and the phone scales; 1 / 2: the surface gets
-     * the output size and the runtime upscales). False = not possible (the render size is not below the screen's).
-     */
-    private val onUpscaler: (Int) -> Boolean,
     /** Switches the widescreen render (the screen's own aspect ratio). False = the screen is not wider than 16:9. */
     private val onWidescreen: (Boolean) -> Boolean,
     /** Frame generation (LSFG) can run in this run: the launcher passed a Lossless.dll and this is not the shader
@@ -45,7 +39,6 @@ class GameSettingsPanel(
 ) {
     private val ui = CyberFactory(activity)
     private val handler = Handler(Looper.getMainLooper())
-    private val presentState = IntArray(6)
 
     // The game's graphics groups page. Declared before `init`: the page is built there, and a property initialised
     // further down the class body would still be null at that point (0.1.107 crashed at launch on exactly that).
@@ -53,11 +46,8 @@ class GameSettingsPanel(
     private val gfxHints = HashMap<String, TextView>()
     private val gfxSelectors = HashMap<String, (Int) -> Unit>()
 
-    private lateinit var upscalerStatus: TextView
     private lateinit var mtlfxStatus: TextView
     private val mtlfxState = IntArray(6)
-    private lateinit var sharpBox: LinearLayout
-    private lateinit var sharpBar: SeekBar
     private lateinit var fgStatus: TextView
     private lateinit var gameFgStatus: TextView
     private lateinit var exitBtn: Button
@@ -105,66 +95,6 @@ class GameSettingsPanel(
     private fun section(parent: LinearLayout, title: String) {
         parent.addView(ui.divider())
         parent.addView(ui.label(title, Cyber.CYAN, 11f, top = 4))
-    }
-
-    private fun sharpTitle(): String = when (live.upscaler) {
-        1 -> tr("FSR 1 sharpness (RCAS)", "Резкость FSR 1 (RCAS)")
-        2 -> tr("SGSR 1 sharpness", "Резкость SGSR 1")
-        else -> tr("Sharpness", "Резкость")
-    }
-
-    private fun buildUpscaler(parent: LinearLayout) {
-        section(parent, tr("Output upscaler", "Апскейлер вывода"))
-        upscalerStatus = ui.body("", Cyber.MUTED, 11f)
-        parent.addView(upscalerStatus)
-        var select: (Int) -> Unit = {}
-        val (seg, setSelected) = ui.segmented(listOf(tr("OFF", "ВЫКЛ"), "FSR 1", "SGSR 1"), live.upscaler, Cyber.CYAN) { i ->
-            if (onUpscaler(i)) {
-                live.upscaler = i
-                live.save(activity)
-                syncSharpness()
-            } else {
-                select(live.upscaler)  // refused: the selection goes back
-            }
-            refreshStatus()
-        }
-        select = setSelected
-        parent.addView(seg, ui.full(seg, 8))
-        sharpBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        parent.addView(sharpBox)
-        syncSharpness()
-    }
-
-    /** The slider belongs to the selected upscaler (each keeps its own value); bilinear has none. */
-    private fun syncSharpness() {
-        sharpBox.removeAllViews()
-        val mode = live.upscaler
-        if (mode == 0) {
-            sharpBox.addView(ui.body(tr("Off: the game draws straight into a surface of the render size and the phone stretches it (soft, " +
-                "but costs no GPU time). FSR 1 / SGSR 1 take effect at once: the output is rebuilt in a fraction " +
-                "of a second.",
-                "Выкл: игра рисует прямо в поверхность размера рендера, растягивает телефон " +
-                "(мягко, но без затрат GPU). FSR 1 / SGSR 1 включаются сразу: вывод перестроится за долю секунды."),
-                Cyber.DIM, 11f))
-            return
-        }
-        val (box, bar) = ui.slider(sharpTitle(), 0, 100, live.sharpness(mode), { "$it %" },
-            onChange = { v ->
-                live.setSharpness(mode, v)
-                CyPortJni.nativeSetPresentSharpness(mode, v / 100f)
-            },
-            onDone = { live.save(activity) },
-            step = 5,
-        )
-        sharpBar = bar
-        sharpBox.addView(box)
-        sharpBox.addView(ui.body(
-            if (mode == 1) tr("Default 90 % (0.2 RCAS stops). 100 % is the maximum; halos are possible.",
-                "По умолчанию 90 % (0,2 ступени RCAS). 100 % — максимум, возможны ореолы.")
-            else tr("Default 100 % (Qualcomm's reference value). Lower gives softer edges.",
-                "По умолчанию 100 % (эталонное значение Qualcomm). Меньше — мягче края."),
-            Cyber.DIM, 10.5f,
-        ))
     }
 
     /** The game's own MetalFX upscaler: which implementation runs it (0.1.237). */
@@ -336,6 +266,19 @@ class GameSettingsPanel(
             live.save(activity)
         }
         parent.addView(row)
+        val (unlockRow, _) = ui.toggle(tr("Unlock the refresh-rate cap (no vsync)", "Снять лок частоты экрана (без vsync)"),
+            tr("Frames go to the screen without waiting for its refresh. With the game's FSR 3 frame generation the " +
+                "cap is otherwise half the refresh rate in game frames (60 at 120 Hz, 30 at 60 Hz). No tearing: a " +
+                "newer frame replaces a waiting one, so some shown frames are skipped. Takes effect at once.",
+                "Кадры уходят на экран, не дожидаясь его обновления. С генерацией кадров FSR 3 в игре иначе лок — " +
+                "половина частоты экрана в кадрах игры (60 при 120 Гц, 30 при 60 Гц). Без разрывов: новый кадр " +
+                "заменяет ждущий, часть показанных кадров пропускается. Работает сразу."),
+            live.unlockRefresh) { on ->
+            live.unlockRefresh = on
+            CyPortJni.nativeSetPresentUnlocked(on)
+            live.save(activity)
+        }
+        parent.addView(unlockRow)
     }
 
     private fun buildAdpf(parent: LinearLayout) {
@@ -546,16 +489,6 @@ class GameSettingsPanel(
     }
 
     private fun refreshStatus() {
-        CyPortJni.nativeGetPresentState(presentState)
-        val (active, _, sw, sh, dw, dh) = presentState
-        upscalerStatus.text = when {
-            live.upscaler == 0 -> tr("Now: the phone stretches the game's frame", "Сейчас: кадр игры растягивает телефон")
-            active == 1 -> tr("Now: game frame $sw×$sh → $dw×$dh on screen", "Сейчас: кадр игры $sw×$sh → $dw×$dh на экране")
-            sw == 0 -> tr("Rebuilding the output…", "Вывод перестраивается…")
-            else -> tr("Game frame $sw×$sh is not smaller than the output area $dw×$dh: nothing to upscale",
-                "Кадр игры $sw×$sh не меньше области вывода $dw×$dh: растягивать нечего")
-        }
-        upscalerStatus.setTextColor(if (live.upscaler != 0 && active == 1) Cyber.GREEN else Cyber.MUTED)
         CyPortJni.nativeGetMtlfxState(mtlfxState)
         val (mActive, mImpl, mw, mh, mow, moh) = mtlfxState
         val implName = LiveSettings.MTLFX_LABELS[if (mImpl == LiveSettings.MTLFX_SGSR2) 1 else 0]
@@ -618,7 +551,6 @@ class GameSettingsPanel(
             if (i == 1) refreshGraphics()
         }
         content.addView(tabs, ui.full(tabs, 8))
-        buildUpscaler(portPage)
         buildMtlfxUpscaler(portPage)
         buildWidescreen(portPage)
         buildFpsLimit(portPage)

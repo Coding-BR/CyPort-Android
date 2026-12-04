@@ -28,6 +28,27 @@ struct DynRasterValues {
     float blend[4]{};
 };
 
+// EXP kExpQcomUboCbuffers: the VkBuffer behind a [[buffer(0..7)]] slot (its start address and size), for the push
+// descriptor of a shader that reads that slot as a UBO. buf null = unknown (the null buffer is bound, logged).
+struct UboSlot {
+    VkBuffer buf = VK_NULL_HANDLE;
+    uint64_t start = 0;
+    uint64_t size = 0;
+};
+// Push statistics (Process memory line) and the warning budget of push_ubo_descriptors_locked.
+std::atomic<uint32_t> g_ubo_unknown_warn{0};
+std::atomic<uint64_t> g_stat_ubo_pushes{0}, g_stat_ubo_bindings{0}, g_stat_ubo_unknown{0};
+inline void ubo_slot_set_buffer(UboSlot* slots, uint64_t idx, const CypMTLBuffer* b) {
+    if (idx >= kPcInlineBufs) return;
+    slots[idx] = b ? UboSlot{b->vk_buf.buffer, b->vk_buf.device_address, b->vk_buf.size} : UboSlot{};
+}
+// A setBytes copy in the arguments ring: `vb` is the ring, `vo` the copy's offset in it, `bda` its address.
+inline void ubo_slot_set_ring(UboSlot* slots, uint64_t idx, VkBuffer vb, uint64_t bda, uint64_t vo,
+                              uint64_t ring_bytes) {
+    if (idx >= kPcInlineBufs) return;
+    slots[idx] = (vb != VK_NULL_HANDLE && bda) ? UboSlot{vb, bda - vo, ring_bytes} : UboSlot{};
+}
+
 struct CypMTLRenderCommandEncoder : objc::ObjcObject {
     CypMTLCommandBuffer* cmd_buf = nullptr;
     // Where draws and state are recorded (cmd, raster_owner, bound descriptor set, topology): cmd_buf itself, or
@@ -56,6 +77,8 @@ struct CypMTLRenderCommandEncoder : objc::ObjcObject {
     bool fs_args_dirty = true;
     uint64_t vs_buf_base[32]{};
     uint64_t fs_buf_base[32]{};
+    UboSlot vs_ubo[kPcInlineBufs]{};  // EXP kExpQcomUboCbuffers (UboSlot)
+    UboSlot fs_ubo[kPcInlineBufs]{};
     // Vertex buffers as VkBuffer + offset, for the PSO's vertex input bindings (vkCmdBindVertexBuffers).
     VkBuffer vb_buf[32]{};
     VkDeviceSize vb_off[32]{};
@@ -122,6 +145,7 @@ struct CypMTLComputeCommandEncoder : objc::ObjcObject {
     uint64_t cs_args_bda = 0;
     bool cs_args_dirty = false;
     uint64_t cs_buf_base[32]{};
+    UboSlot cs_ubo[kPcInlineBufs]{};  // EXP kExpQcomUboCbuffers (UboSlot)
     // Frame probe: shader tags of the dispatches recorded by this encoder in a probed frame.
     char probe_tags[240]{};
     uint32_t probe_ndisp = 0;

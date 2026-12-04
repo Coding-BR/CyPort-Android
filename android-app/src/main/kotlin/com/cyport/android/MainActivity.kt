@@ -32,7 +32,7 @@ import java.util.Locale
 
 /**
  * Launcher. Five tabs:
- *   GAME     — start, picture (render size, upscaler, sharpness), shader cache;
+ *   GAME     — start, picture (render size, widescreen, FPS limit), shader cache;
  *   GRAPHICS — Vulkan driver, GPU Turbo, frame generation (LSFG), a note on the in-game graphics presets;
  *   SYSTEM   — file access, game folder (its logs/ subfolder holds the logs) and the game file check, in-game HUD /
  *              on-screen controller, about;
@@ -85,7 +85,6 @@ class MainActivity : Activity() {
 
     // Persistent state (SharedPreferences: only the launcher writes these)
     private var renderHeight = GameActivity.DEFAULT_RENDER_HEIGHT
-    private var outputHeight = 1080
     private var alarmSec = 0
     private var driverId = DriverStore.SYSTEM_ID
     private val tuFlags = mutableSetOf<String>()
@@ -103,9 +102,6 @@ class MainActivity : Activity() {
 
     // Values the in-game panel changes too (a file both processes read; reloaded on every resume).
     private var live = LiveSettings()
-    private var upscaler: Int
-        get() = live.upscaler
-        set(v) { live.upscaler = v }
     private var widescreen: Boolean
         get() = live.widescreen
         set(v) { live.widescreen = v }
@@ -115,8 +111,6 @@ class MainActivity : Activity() {
     private val navItems = mutableListOf<LinearLayout>()
     private lateinit var playStatusBox: LinearLayout
     private lateinit var resolutionBtn: Button
-    private lateinit var upscalerBtn: Button
-    private lateinit var sharpBox: LinearLayout
     private lateinit var tuAutotuneBtn: Button
     private lateinit var ir3DebugBtn: Button
     private lateinit var driversBox: LinearLayout
@@ -214,9 +208,6 @@ class MainActivity : Activity() {
         renderHeight = GameActivity.resolutionForHeight(
             p.getInt(LogStorage.KEY_RENDER_HEIGHT, GameActivity.DEFAULT_RENDER_HEIGHT),
         ).third
-        outputHeight = p.getInt(LogStorage.KEY_OUTPUT_HEIGHT, 1080).let {
-            if (it == GameActivity.OUTPUT_NATIVE) it else GameActivity.resolutionForHeight(it).third
-        }
         alarmSec = when (p.getInt(LogStorage.KEY_ALARM_SEC, 0)) { 30 -> 30; 15 -> 15; else -> 0 }
         driverId = p.getString(LogStorage.KEY_VK_DRIVER, DriverStore.SYSTEM_ID) ?: DriverStore.SYSTEM_ID
         tuFlags.clear()
@@ -264,7 +255,6 @@ class MainActivity : Activity() {
             .putBoolean(LogStorage.KEY_DEBUG_LOG, debugLog)
             .putBoolean(LogStorage.KEY_SHADER_DEBUG, shaderDebug)
             .putInt(LogStorage.KEY_RENDER_HEIGHT, renderHeight)
-            .putInt(LogStorage.KEY_OUTPUT_HEIGHT, outputHeight)
             .putString(LogStorage.KEY_VK_DRIVER, driverId)
             .putBoolean(LogStorage.KEY_PERF_DIAG, perfDiag)
             .putBoolean(LogStorage.KEY_GPU_BREADCRUMBS, gpuBreadcrumbs)
@@ -488,16 +478,6 @@ class MainActivity : Activity() {
             if (wideSw.isChecked != live.widescreen) wideSw.isChecked = live.widescreen
             resolutionBtn.text = resolutionLabel()
         }
-        pic.addView(ui.label(tr("Output upscaler", "Апскейлер вывода")))
-        upscalerBtn = ui.ghost(upscalerLabel(), Cyber.CYAN) { chooseUpscalerDialog() }
-        pic.addView(upscalerBtn, ui.full(View(this), 0))
-        sharpBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        pic.addView(sharpBox)
-        pic.addView(ui.body(tr("The game renders at the render resolution; FSR 1 / SGSR 1 stretch the frame to the output size " +
-            "and restore the edges. The upscaler and sharpness can also be changed in the game itself (the " +
-            "gear).",
-            "Игра рендерит в разрешении рендера; FSR 1 / SGSR 1 растягивают кадр до вывода с " +
-            "восстановлением краёв. Апскейлер и резкость меняются и в самой игре (шестерёнка)."), Cyber.DIM, 11f))
         val (fpsBox, fpsBar) = ui.slider(tr("FPS limit", "Лимит FPS"), LiveSettings.FPS_SLIDER_OFF, LiveSettings.FPS_LIMIT_MAX,
             LiveSettings.fpsToSlider(live.fpsLimit), { LiveSettings.fpsSliderText(it) },
             onChange = { live.fpsLimit = LiveSettings.fpsFromSlider(it) },
@@ -509,10 +489,7 @@ class MainActivity : Activity() {
             "the game holds steadily.",
             "Ровный темп кадров игры. С генерацией кадров (вкладка «Графика») ставьте лимит чуть ниже " +
             "того, что игра держит стабильно."), Cyber.DIM, 11f))
-        syncSharpness()
         liveSync += {
-            upscalerBtn.text = upscalerLabel()
-            syncSharpness()
             syncBar(fpsBar, ui.sliderProgress(LiveSettings.fpsToSlider(live.fpsLimit), LiveSettings.FPS_SLIDER_OFF,
                 LiveSettings.FPS_LIMIT_MAX, LiveSettings.FPS_STEP))
         }
@@ -547,81 +524,6 @@ class MainActivity : Activity() {
         else "$name · $w×$h"
     }
 
-    private fun upscalerActive(): Boolean =
-        upscaler != 0 && (outputHeight == GameActivity.OUTPUT_NATIVE || outputHeight > renderHeight)
-
-    private fun upscalerLabel(): String {
-        if (upscaler == 0) return GameActivity.UPSCALERS[0]
-        if (outputHeight == GameActivity.OUTPUT_NATIVE) return tr("${GameActivity.UPSCALERS[upscaler]} → screen (native)", "${GameActivity.UPSCALERS[upscaler]} → экран (нативно)")
-        val (name, w, h) = GameActivity.resolutionForHeight(outputHeight)
-        val tail = when {
-            outputHeight <= renderHeight -> tr("(output $name ≤ render: off)", "(вывод $name ≤ рендера: выкл)")
-            // GameActivity uses the panel's own pixels for an output taller than the panel.
-            outputHeight > panelHeight() -> tr("→ screen (native: $name is above the screen)", "→ экран (нативно: $name выше экрана)")
-            else -> "→ $name · $w×$h"
-        }
-        return "${GameActivity.UPSCALERS[upscaler]} $tail"
-    }
-
-    private fun panelHeight(): Int = GameActivity.panelHeight(windowManager)
-
-    /** Sharpness slider of the selected upscaler (each keeps its own value; "off" has none). */
-    private fun syncSharpness() {
-        sharpBox.removeAllViews()
-        val mode = upscaler
-        if (mode == 0) return
-        sharpBox.addView(ui.slider(if (mode == 1) tr("FSR 1 sharpness", "Резкость FSR 1") else tr("SGSR 1 sharpness", "Резкость SGSR 1"), 0, 100,
-            live.sharpness(mode), { "$it %" },
-            onChange = { live.setSharpness(mode, it) },
-            onDone = { live.save(this) },
-            step = 5,
-        ).first)
-    }
-
-    private fun onUpscalerChosen() {
-        upscalerBtn.text = upscalerLabel()
-        syncSharpness()
-        savePrefs()
-        refreshStatus()
-    }
-
-    private fun chooseUpscalerDialog() {
-        val items = GameActivity.UPSCALERS.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle(tr("Output upscaler", "Апскейлер вывода"))
-            .setSingleChoiceItems(items, upscaler) { dlg, which ->
-                upscaler = which
-                dlg.dismiss()
-                if (which == 0) onUpscalerChosen() else chooseOutputDialog()
-            }
-            .setNegativeButton(tr("Cancel", "Отмена"), null)
-            .show()
-    }
-
-    private fun chooseOutputDialog() {
-        // First entry: the panel's own pixels (the frame is upscaled once, by FSR 1 / SGSR 1). The fixed sizes below
-        // are scaled to the panel a second time by the system compositor.
-        val outs = listOf(Triple(tr("Screen (native, no second scaling)", "Экран (нативно, без второго масштабирования)"), 0, GameActivity.OUTPUT_NATIVE)) +
-            GameActivity.RESOLUTIONS.filter { it.third > renderHeight }
-        val panel = panelHeight()
-        val items = outs.map { (name, w, h) ->
-            when {
-                h == GameActivity.OUTPUT_NATIVE -> name
-                h > panel -> tr("$name — $w×$h (above the ${panel}p screen: becomes \"native\")",
-                    "$name — $w×$h (выше экрана ${panel}p: будет «нативно»)")
-                else -> "$name — $w×$h"
-            }
-        }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle(tr("Output resolution (screen)", "Разрешение вывода (экран)"))
-            .setSingleChoiceItems(items, outs.indexOfFirst { it.third == outputHeight }) { dlg, which ->
-                outputHeight = outs[which].third
-                dlg.dismiss()
-            }
-            .setOnDismissListener { onUpscalerChosen() }
-            .show()
-    }
-
     private fun chooseResolutionDialog() {
         val items = GameActivity.RESOLUTIONS.map { (name, w, h) -> "$name — $w×$h" }.toTypedArray()
         val current = GameActivity.RESOLUTIONS.indexOfFirst { it.third == renderHeight }
@@ -630,7 +532,6 @@ class MainActivity : Activity() {
             .setSingleChoiceItems(items, current) { dlg, which ->
                 renderHeight = GameActivity.RESOLUTIONS[which].third
                 resolutionBtn.text = resolutionLabel()
-                upscalerBtn.text = upscalerLabel()
                 savePrefs()
                 refreshStatus()
                 dlg.dismiss()
@@ -1527,6 +1428,11 @@ class MainActivity : Activity() {
                 "texture pool), as up to 0.1.226, instead of ranges of shared blocks made in the background.",
                 "Каждый буфер и текстура снова получают свой vkAllocateMemory в потоке игры (плюс малый пул " +
                 "текстур), как до 0.1.226, вместо участков общих блоков, которые готовятся в фоне."))
+        abToggle(CyPortJni.AB_LEGACY_MODULE_IDS, tr("No shader module identifiers", "Без идентификаторов шейдеров"),
+            tr("Every pipeline build reads its shaders' SPIR-V from disk again, as up to 0.1.270, instead of first " +
+                "asking the pipeline cache by module identifier (VK_EXT_shader_module_identifier).",
+                "Каждая сборка pipeline снова читает SPIR-V шейдеров с диска, как до 0.1.270, а не сначала спрашивает " +
+                "кэш pipeline'ов по идентификатору модуля (VK_EXT_shader_module_identifier)."))
 
         // Thread policy matrix (docs/runtime-audit.md D4, D2): experiments, off by default.
         ab.addView(ui.label(tr("Experiments: thread policy", "Опыты: политика потоков"), top = 14))
@@ -1540,6 +1446,11 @@ class MainActivity : Activity() {
                 "waits.",
                 "sched_yield игры сначала ждёт без системного вызова, потом уступает ядро, а в долгих ожиданиях " +
                 "спит 50 мкс."))
+        abToggle(CyPortJni.EXP_QCOM_UBO_CBUFFERS, tr("Constant buffers as UBOs (Qualcomm)", "Константные буферы как UBO (Qualcomm)"),
+            tr("Shaders read small constant buffers through uniform buffers instead of buffer addresses. Only the " +
+                "Qualcomm system driver; ignored on Turnip.",
+                "Шейдеры читают небольшие константные буферы через uniform-буферы вместо адресов. Только системный " +
+                "драйвер Qualcomm; на Turnip не действует."))
         ab.addView(ui.label(tr("CPU count told to the game", "Число ядер для игры"), top = 10))
         // "System" = the cores the game may use (all, or the "CPU cores" choice); then this phone's own count and the
         // two below it (the field holds up to 15).
@@ -1679,7 +1590,6 @@ class MainActivity : Activity() {
             playStatusBox.addView(filesStat)
         }
         playStatusBox.addView(ui.stat(tr("Render", "Рендер"), resolutionLabel(), Cyber.TEXT))
-        playStatusBox.addView(ui.stat(tr("Upscaler", "Апскейлер"), upscalerLabel(), if (upscalerActive()) Cyber.CYAN else Cyber.MUTED))
         playStatusBox.addView(ui.stat(tr("Driver", "Драйвер"), driver?.name ?: tr("System", "Системный"), if (driver != null) Cyber.CYAN else Cyber.TEXT))
         if (live.frameGen != 0) {
             // LSFG needs the player's Lossless.dll.
@@ -1853,8 +1763,6 @@ class MainActivity : Activity() {
             val (_, w, h) = GameActivity.resolutionForHeight(renderHeight)
             putExtra(GameActivity.EXTRA_RENDER_WIDTH, w)
             putExtra(GameActivity.EXTRA_RENDER_HEIGHT, h)
-            putExtra(GameActivity.EXTRA_UPSCALER, if (psoWarmupOnly) 0 else upscaler)
-            putExtra(GameActivity.EXTRA_OUTPUT_HEIGHT, outputHeight)
             putExtra(GameActivity.EXTRA_VK_DRIVER_DIR, driver?.dir?.absolutePath ?: "")
             putExtra(GameActivity.EXTRA_VK_DRIVER_LIB, driver?.libraryName ?: "")
             putExtra(GameActivity.EXTRA_TU_DEBUG, if (dbg) tuDebugString() else "")

@@ -171,6 +171,10 @@ public:
     // took get a range of a shared block instead of a vkAllocateMemory of their own, and dedicated memory is freed on
     // the allocator's thread. Set before init(); off = one allocation per resource (the launcher's A/B switch).
     void set_suballocation(bool on) { suballoc_requested_ = on; }
+    // VK_EXT_shader_module_identifier wanted (A/B bit kAbLegacyModuleIds = off); read in init().
+    void set_module_identifiers_requested(bool on) { module_ids_requested_ = on; }
+    // EXP kExpQcomUboCbuffers: constant buffers through push-descriptor UBOs (Qualcomm's driver only); read in init().
+    void set_ubo_cbuffers_requested(bool on) { ubo_cbuffers_requested_ = on; }
     bool suballocation_enabled() const { return allocator_ != nullptr; }
     GpuAllocator* allocator() { return allocator_.get(); }
     // The block buffer over a sub-allocated resource's range (GPU fills of a new texture's memory).
@@ -280,6 +284,12 @@ public:
     uint32_t swapchain_rotation() const { return swapchain_rotation_; }
     // Off: preTransform IDENTITY as before 0.1.172 (marker cyport_no_prerotate). Call before init().
     void set_prerotate(bool on) { prerotate_ = on; }
+    // Present without waiting for the display's refresh (in-game setting "Unlock the refresh-rate cap", 0.1.271):
+    // MAILBOX (no tearing: the newest image replaces a queued one) if the surface offers it, else IMMEDIATE, else
+    // FIFO. Takes effect at the next create_swapchain / recreate_swapchain. present_mode() = the mode in use.
+    void set_present_unlocked(bool on) { present_unlocked_ = on; }
+    bool present_unlocked() const { return present_unlocked_; }
+    VkPresentModeKHR present_mode() const { return present_mode_; }
     // True once after the display orientation stopped matching the swapchain's pre-rotation (the phone was turned
     // over): the caller rebuilds the swapchain.
     bool take_rotation_stale() { return rotation_stale_.exchange(false, std::memory_order_acq_rel); }
@@ -311,11 +321,27 @@ public:
     // VK_KHR_pipeline_executable_properties enabled: pipelines created with
     // VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR report the driver's compile statistics.
     bool supports_executable_stats() const { return has_exec_props_; }
+    // VK_EXT_graphics_pipeline_library (+ VK_KHR_pipeline_library) enabled: pipelines linked from per-stage libraries
+    // (metal_runtime_pso_gpl.inl). fast_linking: the driver says a link without link-time optimisation is cheap.
+    bool supports_pipeline_library() const { return has_gpl_; }
+    bool pipeline_library_fast_linking() const { return gpl_fast_linking_; }
+    // pipelineCreationCacheControl (Vulkan 1.3): VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT asks the
+    // pipeline cache only and returns VK_PIPELINE_COMPILE_REQUIRED instead of compiling.
+    bool supports_cache_control() const { return has_cache_control_; }
+    // VK_EXT_shader_module_identifier enabled (with cache control): a pipeline stage can name its module by the
+    // identifier the driver gave it, so a pipeline-cache hit needs no SPIR-V (metal_runtime_pso_library.inl).
+    bool supports_module_identifiers() const { return has_module_ids_; }
+    PFN_vkGetShaderModuleIdentifierEXT get_module_identifier() const { return get_module_identifier_; }
     // VK_AMD_buffer_marker enabled: vkCmdWriteBufferMarkerAMD, allowed inside a render pass (null when not enabled).
     PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker() const { return write_buffer_marker_; }
     // The driver the runtime was developed against (Mesa Turnip). Used only to leave its shaders exactly as they
     // are where another driver needs something requested explicitly.
     bool is_mesa_turnip() const { return driver_is_turnip_; }
+    bool is_qualcomm_driver() const { return driver_is_qualcomm_; }
+    // Constant buffers as UBOs is on (requested, Qualcomm's driver, every feature present); buffers with uniform usage
+    // are then 256-byte aligned.
+    bool ubo_cbuffers() const { return ubo_cbuffers_; }
+    PFN_vkCmdPushDescriptorSetKHR push_descriptor_set() const { return push_descriptor_set_; }
 
     // Wave width of translated shaders. The translator models Metal's 32-lane SIMD-groups as the two halves of a
     // 64-lane wave (air_lower_builtins.cpp, var_sg_lane: ballot words x / y, cluster reads of lanes 0-31 / 32-63).
@@ -393,6 +419,8 @@ private:
     VkSurfaceTransformFlagBitsKHR swapchain_pre_transform_ = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     VkSurfaceTransformFlagBitsKHR swapchain_created_for_ = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;  // currentTransform then
     bool prerotate_ = true;
+    bool present_unlocked_ = false;
+    VkPresentModeKHR present_mode_ = VK_PRESENT_MODE_FIFO_KHR;
     std::atomic<bool> rotation_stale_{false};
     std::atomic<int64_t> last_transform_check_ns_{0};
     std::vector<VkImage> swapchain_images_;
@@ -412,6 +440,16 @@ private:
     bool has_headless_ = false;
     bool has_device_fault_ = false;
     bool has_exec_props_ = false;
+    bool has_gpl_ = false;
+    bool gpl_fast_linking_ = false;
+    bool has_cache_control_ = false;
+    bool module_ids_requested_ = true;
+    bool has_module_ids_ = false;
+    bool ubo_cbuffers_requested_ = false;
+    bool ubo_cbuffers_ = false;
+    bool driver_is_qualcomm_ = false;
+    PFN_vkCmdPushDescriptorSetKHR push_descriptor_set_ = nullptr;
+    PFN_vkGetShaderModuleIdentifierEXT get_module_identifier_ = nullptr;
     bool has_buffer_marker_ = false;
     PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker_ = nullptr;
     bool ray_query_requested_ = false;

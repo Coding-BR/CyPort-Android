@@ -37,8 +37,7 @@ struct RunnerConfig {
     // Launcher switch (Debug tab): forensic GPU breadcrumbs for DEVICE_LOST hunting, every run while it is on
     // (MetalDebugOptions::gpu_breadcrumbs). It replaced the marker file cyport_gpu_breadcrumbs.
     bool gpu_breadcrumbs = false;
-    // Launcher choice: present-time upscaler of a game frame smaller than the surface (MetalDebugOptions).
-    uint32_t output_upscaler = 0;
+
     // Custom Vulkan driver (launcher "Drivers" section). Empty driver_lib = system driver.
     std::string vk_driver_dir;
     std::string vk_driver_lib;
@@ -75,16 +74,21 @@ struct RunnerConfig {
     // Phase 3 (memory).
     static constexpr uint32_t kAbLegacyPrivateMapped = 512u;   // MetalDebugOptions::legacy_private_mapped (M2)
     static constexpr uint32_t kAbLegacyAllocation = 1024u;     // VkContext::set_suballocation(false): dedicated + P10 (M1/M3)
+    // 0.1.271 (DXVK / vkd3d-proton review): pipelines named by shader module identifier (old = always from SPIR-V).
+    static constexpr uint32_t kAbLegacyModuleIds = 0x800u;     // VkContext::set_module_identifiers_requested(false)
     // kExp*: experiments of the thread policy matrix (D4b, D2, D4c), off by default; a set bit turns one on.
     static constexpr uint32_t kExpBigCoreAffinity = 0x1000u;   // darwin::set_big_core_affinity
     static constexpr uint32_t kExpStagedYield = 0x2000u;       // darwin::set_staged_yield
+    // 0.1.272: [[buffer(0..7)]] constant buffers read as push-descriptor UBOs, Qualcomm proprietary driver only.
+    static constexpr uint32_t kExpQcomUboCbuffers = 0x4000u;   // VkContext::set_ubo_cbuffers_requested(true)
     static constexpr uint32_t kExpCpuCountShift = 16u;         // bits 16-19: darwin::set_reported_cpu_count, 0 = system
     static constexpr uint32_t kExpCpuCountMask = 0xFu << kExpCpuCountShift;
     static constexpr uint32_t exp_cpu_count(uint32_t flags) { return (flags & kExpCpuCountMask) >> kExpCpuCountShift; }
     static constexpr uint32_t kAbKnown = kAbLegacyRecordingLock | kAbLegacyDarwinSync | kAbLegacyRecordPaths |
                                          kAbLegacyRwlock | kAbLegacyObjc | kAbLegacyAdpfMeasure |
                                          kAbLegacyRuntimeThreads | kAbLegacySpatialAudio | kAbLegacyVkDispatch |
-                                         kAbLegacyPrivateMapped | kAbLegacyAllocation | kExpBigCoreAffinity | kExpStagedYield | kExpCpuCountMask;
+                                         kAbLegacyPrivateMapped | kAbLegacyAllocation | kAbLegacyModuleIds | kExpBigCoreAffinity |
+                                         kExpStagedYield | kExpQcomUboCbuffers | kExpCpuCountMask;
     uint32_t ab_flags = 0;
 };
 
