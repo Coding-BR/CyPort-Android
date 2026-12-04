@@ -348,6 +348,46 @@ void reap_released_resources() CYP_EXCLUDES(g_init_mtx, g_submit_mtx) {
     }
 }
 
+// Does the driver keep its framebuffer compression (UBWC on Adreno) on this kind of image? Logged once per pixel format
+// and usage class (storage / attachment / sampled only), from VK_EXT_image_compression_control's query. Storage usage
+// is the usual reason a driver drops it; an uncompressed render target costs memory bandwidth on every pass.
+void log_image_compression(VkImage img, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                           uint64_t mtl_fmt) {
+    const PFN_vkGetImageSubresourceLayout2EXT get = g_vk ? g_vk->get_image_layout2() : nullptr;
+    if (!get || img == VK_NULL_HANDLE) return;
+    const uint32_t cls = (usage & VK_IMAGE_USAGE_STORAGE_BIT) ? 2u
+                         : (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+                             ? 1u : 0u;
+    static std::mutex s_mtx;
+    static std::unordered_set<uint64_t> s_seen;
+    {
+        std::lock_guard lock(s_mtx);
+        if (!s_seen.insert((static_cast<uint64_t>(fmt) << 2) | cls).second) return;
+    }
+    VkImageCompressionPropertiesEXT cp{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT};
+    VkSubresourceLayout2EXT layout{VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_EXT};
+    layout.pNext = &cp;
+    VkImageSubresource2EXT sub{VK_STRUCTURE_TYPE_IMAGE_SUBRESOURCE_2_EXT};
+    // Depth / stencil formats: one aspect per query.
+    sub.imageSubresource.aspectMask = (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                      : (aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? VK_IMAGE_ASPECT_STENCIL_BIT
+                                                                                : VK_IMAGE_ASPECT_COLOR_BIT;
+    get(g_vk->device(), img, &sub, &layout);
+    const char* what = cp.imageCompressionFlags == VK_IMAGE_COMPRESSION_DISABLED_EXT ? "NONE"
+                       : (cp.imageCompressionFlags & VK_IMAGE_COMPRESSION_FIXED_RATE_EXPLICIT_EXT) ? "fixed-rate"
+                       : (cp.imageCompressionFlags & VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT) ? "fixed-rate"
+                                                                                                    : "default (lossless)";
+    static const char* const kCls[] = {"sampled only", "attachment", "storage"};
+    if (cp.imageCompressionFlags == VK_IMAGE_COMPRESSION_DISABLED_EXT && cls != 0) {
+        CYP_LOGW(kTag, "Image compression: %s (VkFormat %d), %s, usage 0x%x: NONE - the driver keeps it uncompressed",
+                 mtl_pixel_format_name(mtl_fmt), static_cast<int>(fmt), kCls[cls], static_cast<unsigned>(usage));
+    } else {
+        CYP_LOGI(kTag, "Image compression: %s (VkFormat %d), %s, usage 0x%x: %s (flags 0x%x)",
+                 mtl_pixel_format_name(mtl_fmt), static_cast<int>(fmt), kCls[cls], static_cast<unsigned>(usage), what,
+                 static_cast<unsigned>(cp.imageCompressionFlags));
+    }
+}
+
 void vk_format_block_info(VkFormat fmt, uint32_t& out_block_bytes, uint32_t& out_block_dim) {
     out_block_dim = 1;
     // Covers every VkFormat the MTLPixelFormat table maps to (16-bit and integer formats used to fall into the
@@ -924,6 +964,7 @@ void* dev_new_texture(CypMTLDevice* dev, objc::SEL, CypMTLTextureDescriptor* des
                 own_view_usage,
                 reinterpret,
                 heapmem::t_heap ? &placer : pooled ? &pool : nullptr)) {
+            log_image_compression(tex->vk_img.image, vk_fmt, u, view_aspect, desc->pixel_format);
             tex->array_view = is_3d ? VK_NULL_HANDLE
                                     : create_2d_array_view(tex->vk_img.image, vk_fmt, view_aspect,
                                                            tex->vk_img.mip_levels, tex->vk_img.array_layers, 0, 0,

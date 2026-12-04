@@ -52,6 +52,18 @@ void draw_breadcrumb_locked(CypMTLRenderCommandEncoder* enc, const char* kind, u
     enc->bc_draws->push_back(seq);
 }
 
+// Vertex source statistics (g_stat_draws_vin / g_stat_draws_pulled).
+void count_vertex_source(const CypMTLRenderCommandEncoder* enc, uint64_t verts) {
+    if (!enc->active_pso) return;
+    if (enc->active_pso->vertex_input) {
+        g_stat_draws_vin.fetch_add(1, std::memory_order_relaxed);
+        g_stat_verts_vin.fetch_add(verts, std::memory_order_relaxed);
+    } else {
+        g_stat_draws_pulled.fetch_add(1, std::memory_order_relaxed);
+        g_stat_verts_pulled.fetch_add(verts, std::memory_order_relaxed);
+    }
+}
+
 void enc_draw_primitives_impl(
     CypMTLRenderCommandEncoder* enc,
     uint64_t prim,
@@ -84,6 +96,7 @@ void enc_draw_primitives_impl(
     ++enc->prof_draws;  // added to g_total_draw_count when the pass ends (enc_end_encoding)
     enc->prof_verts += vcount * std::max<uint64_t>(1, inst_count);
     skin_stats::count_draw(enc, vcount * std::max<uint64_t>(1, inst_count));
+    count_vertex_source(enc, vcount * std::max<uint64_t>(1, inst_count));
     lrz_stats::count_draw(enc);
     if (enc->is_swapchain_pass) {
         g_swap_draw_count.fetch_add(1, std::memory_order_relaxed);
@@ -153,6 +166,7 @@ void enc_draw_indexed_impl(
     ++enc->prof_draws;  // added to g_total_draw_count when the pass ends (enc_end_encoding)
     enc->prof_verts += idx_count * std::max<uint64_t>(1, inst_count);
     skin_stats::count_draw(enc, idx_count * std::max<uint64_t>(1, inst_count));
+    count_vertex_source(enc, idx_count * std::max<uint64_t>(1, inst_count));
     lrz_stats::count_draw(enc);
     if (enc->is_swapchain_pass) {
         g_swap_draw_count.fetch_add(1, std::memory_order_relaxed);

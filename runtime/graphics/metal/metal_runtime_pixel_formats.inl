@@ -89,8 +89,13 @@ const MtlFormatEntry* find_mtl_format(uint64_t mtl_fmt) {
     return nullptr;
 }
 
+namespace bcn {
+VkFormat decoded_format(uint64_t mtl_fmt, VkFormat vk);  // metal_runtime_bcn.inl
+}
+
 VkFormat mtl_pixel_format_to_vk(uint64_t mtl_fmt) {
-    if (const auto* e = find_mtl_format(mtl_fmt)) return e->vk;
+    // BC formats on a driver without BC: the uncompressed format the GPU decoder writes (metal_runtime_bcn.inl).
+    if (const auto* e = find_mtl_format(mtl_fmt)) return bcn::decoded_format(mtl_fmt, e->vk);
     static std::atomic<uint32_t> warn{0};
     if (warn.fetch_add(1, std::memory_order_relaxed) < 20) {
         CYP_LOGW(kTag, "Unmapped MTLPixelFormat %llu -> RGBA8Unorm (add it to kMtlFormats)",

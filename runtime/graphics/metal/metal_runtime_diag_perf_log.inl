@@ -1049,6 +1049,17 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         const loader::TlvStats tlv = loader::tlv_stats();
         uint64_t big_n = 0, big_bytes = 0;
         darwin_large_malloc_stats(&big_n, &big_bytes);
+        {
+            const uint64_t dv = g_stat_draws_vin.load(std::memory_order_relaxed);
+            const uint64_t dp = g_stat_draws_pulled.load(std::memory_order_relaxed);
+            const uint64_t vv = g_stat_verts_vin.load(std::memory_order_relaxed);
+            const uint64_t vp = g_stat_verts_pulled.load(std::memory_order_relaxed);
+            CYP_LOGI(kTag, "Vertex sources (whole run): vertex descriptor %llu draws / %llu M vertices, shader-read (no "
+                     "descriptor) %llu draws / %llu M vertices (%.0f %% of vertices)",
+                     static_cast<unsigned long long>(dv), static_cast<unsigned long long>(vv / 1000000),
+                     static_cast<unsigned long long>(dp), static_cast<unsigned long long>(vp / 1000000),
+                     vv + vp ? 100.0 * static_cast<double>(vp) / static_cast<double>(vv + vp) : 0.0);
+        }
         CYP_LOGI(kTag, "Process memory: RSS %ld MiB (anonymous %ld, file %ld), swapped %ld MiB | shader sources "
                  "dropped: %llu SPIR-V + %llu AIR = %.1f MiB; shader modules dropped %llu = %.1f MiB of SPIR-V in the "
                  "driver, made again for a compile %llu x (%llu translated again, %llu failed), compiles by identifier %llu hit / "

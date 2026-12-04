@@ -1841,7 +1841,8 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
              "(rwlock = OLD), Darwin semaphores and os_unfair_lock %s, recording paths %s, ObjC paths %s, "
              "ADPF measure %s, runtime thread priority %s, audio output %s, Vulkan dispatch %s, Private "
              "buffers %s, memory allocation %s, shader module identifiers %s | experiments: "
-             "big-core affinity %s, staged sched_yield %s, constant buffers as UBOs (Qualcomm) %s, CPU count told to the game %s",
+             "big-core affinity %s, staged sched_yield %s, robustImageAccess off %s, CPU count "
+             "told to the game %s",
              f, old_new(RunnerConfig::kAbLegacyRecordingLock), old_new(RunnerConfig::kAbLegacyRwlock),
              old_new(RunnerConfig::kAbLegacyDarwinSync), old_new(RunnerConfig::kAbLegacyRecordPaths),
              old_new(RunnerConfig::kAbLegacyObjc), old_new(RunnerConfig::kAbLegacyAdpfMeasure),
@@ -1849,7 +1850,8 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
              old_new(RunnerConfig::kAbLegacyVkDispatch), old_new(RunnerConfig::kAbLegacyPrivateMapped),
              old_new(RunnerConfig::kAbLegacyAllocation), old_new(RunnerConfig::kAbLegacyModuleIds),
              on_off(RunnerConfig::kExpBigCoreAffinity),
-             on_off(RunnerConfig::kExpStagedYield), on_off(RunnerConfig::kExpQcomUboCbuffers), cpu_text);
+             on_off(RunnerConfig::kExpStagedYield),
+             on_off(RunnerConfig::kExpNoRobustImage), cpu_text);
 }
 
 // Options of the Metal layer: shader dump folder, launcher switches, A/B switches, markers, the RelaxedPrecision
@@ -2026,7 +2028,7 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     vk_ctx.set_suballocation((cfg.ab_flags & RunnerConfig::kAbLegacyAllocation) == 0);
     // DXVK / vkd3d-proton review item 1: pipelines named by module identifier (A/B bit: always from SPIR-V).
     vk_ctx.set_module_identifiers_requested((cfg.ab_flags & RunnerConfig::kAbLegacyModuleIds) == 0);
-    vk_ctx.set_ubo_cbuffers_requested((cfg.ab_flags & RunnerConfig::kExpQcomUboCbuffers) != 0);
+    vk_ctx.set_robust_image_off((cfg.ab_flags & RunnerConfig::kExpNoRobustImage) != 0);
     if (!vk_ctx.init(cfg.window, cfg.width, cfg.height, &vk_driver)) {
         CYP_LOGE(kTag, "VkContext init failed (window=%p)", static_cast<void*>(cfg.window));
         return false;

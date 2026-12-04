@@ -891,6 +891,57 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             t->vk_img.image == VK_NULL_HANDLE || region.size.width == 0 || region.size.height == 0) {
             return;
         }
+        // BC texture stored decoded (driver without BC, metal_runtime_bcn.inl): one staging buffer holds the blocks
+        // and, after them, the decoded texels; the decode is recorded into the init batch now, its copy is queued
+        // like every replaceRegion copy (the batch's pre-copy barrier orders the shader's writes before it).
+        if (bcn::Kind bk; bcn::upload_kind(t, bk)) {
+            const bool is3d = t->vk_img.depth > 1;
+            const uint32_t dn = is3d ? static_cast<uint32_t>(std::max<uint64_t>(1, region.size.depth)) : 1u;
+            bcn::Job job;
+            uint64_t in_bytes = 0;
+            // Planned with address 0 for the checks; the staging address is filled in below.
+            const uint64_t out_bytes = bcn::plan(bk, 0, bytes_per_row, is3d ? bytes_per_image : 0, region.size.width,
+                                                 region.size.height, dn, job, in_bytes);
+            const VkPipeline pipe = out_bytes ? bcn::pipeline() : VK_NULL_HANDLE;
+            if (pipe == VK_NULL_HANDLE) return;  // logged
+            const uint64_t out_off = (in_bytes + 255) & ~uint64_t(255);
+            vk::VkAllocatedBuffer staging{};
+            if (!staging_acquire(out_off + out_bytes, staging) || staging.device_address == 0) {
+                if (staging.buffer != VK_NULL_HANDLE) staging_recycle(staging);
+                bcn::g_stat_skipped.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            std::memcpy(staging.mapped, bytes, static_cast<size_t>(in_bytes));
+            job.src_addr = staging.device_address;
+            job.dst_addr = staging.device_address + out_off;
+            VkBufferImageCopy bic{};
+            bic.bufferOffset = out_off;
+            bic.bufferRowLength = job.blocks_x * 4u;
+            bic.bufferImageHeight = job.blocks_y * 4u;
+            bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, t->view_base_mip + static_cast<uint32_t>(level),
+                                    is3d ? 0u : t->view_base_layer + static_cast<uint32_t>(slice), 1};
+            bic.imageOffset = {static_cast<int32_t>(region.origin.x), static_cast<int32_t>(region.origin.y),
+                               is3d ? static_cast<int32_t>(region.origin.z) : 0};
+            bic.imageExtent = {static_cast<uint32_t>(region.size.width), static_cast<uint32_t>(region.size.height), dn};
+            {
+                SharedOrExclusive rec_lock(legacy_recording_lock(), kExReplaceRegion);
+                std::lock_guard init_lock(g_init_mtx);
+                const VkCommandBuffer ic = init_cmd_locked();
+                if (ic == VK_NULL_HANDLE) {  // logged by init_begin_locked
+                    g_init_staging.push_back(staging);
+                    return;
+                }
+                bcn::record(ic, pipe, job);
+                init_image_upload_locked(t->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, t->vk_img.mip_levels,
+                                         t->vk_img.array_layers, layout_now(t->vk_img), tex_home_layout(t),
+                                         staging.buffer, bic);
+                g_init_staging.push_back(staging);
+                set_layout(t->vk_img, tex_home_layout(t));
+            }
+            bcn::note("replaceRegion", bk, job, in_bytes, out_bytes,
+                      bcn::g_stat_replace.fetch_add(1, std::memory_order_relaxed) + 1);
+            return;
+        }
         uint32_t blk_bytes = 4, blk_dim = 1;
         vk_format_block_info(t->vk_img.format, blk_bytes, blk_dim);
         uint64_t row_blocks = std::max<uint64_t>(1, (region.size.width + blk_dim - 1) / blk_dim);
@@ -1604,6 +1655,49 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             ssize.width == 0 || ssize.height == 0) {
             return;
         }
+        // BC texture stored decoded (driver without BC, metal_runtime_bcn.inl): the blocks are decoded into a
+        // temporary Private buffer first, which then is the source of the copy below (texels, not blocks).
+        if (bcn::Kind bk; bcn::upload_kind(dst, bk)) {
+            const uint32_t dn = dst->vk_img.depth > 1 ? static_cast<uint32_t>(std::max<uint64_t>(1, ssize.depth)) : 1u;
+            bcn::Job job;
+            uint64_t in_bytes = 0;
+            const uint64_t out_bytes = bcn::plan(bk, src->vk_buf.device_address + soff, sbpr, sbpi, ssize.width,
+                                                 ssize.height, dn, job, in_bytes);
+            if (out_bytes == 0) return;  // logged
+            if (soff + in_bytes > src->vk_buf.size) {
+                bcn::g_stat_skipped.fetch_add(1, std::memory_order_relaxed);
+                static std::atomic<uint32_t> s_warn{0};
+                if (s_warn.fetch_add(1, std::memory_order_relaxed) < 10) {
+                    CYP_LOGW(kTag, "blit copyFromBuffer->Tex (BC decode): %llu bytes at +%llu past the buffer (%llu), "
+                             "skipped", static_cast<unsigned long long>(in_bytes),
+                             static_cast<unsigned long long>(soff), static_cast<unsigned long long>(src->vk_buf.size));
+                }
+                return;
+            }
+            const VkPipeline pipe = bcn::pipeline();
+            // Private, not zeroed (the shader writes every byte). zero_from != 0 keeps a host mapping (new_mtl_buffer);
+            // on the phones this path is for (Mali) that memory type is device-local as well.
+            CypMTLBuffer* dec = pipe != VK_NULL_HANDLE ? new_mtl_buffer(dst->device, out_bytes, 0x20, out_bytes)
+                                                       : nullptr;
+            if (!dec || dec->vk_buf.buffer == VK_NULL_HANDLE || dec->vk_buf.device_address == 0) {
+                if (dec) objc::release_object(dec);
+                bcn::g_stat_skipped.fetch_add(1, std::memory_order_relaxed);
+                return;  // pipeline failure logged; a failed allocation is logged by new_mtl_buffer
+            }
+            job.dst_addr = dec->vk_buf.device_address;
+            {
+                RecOrExclusive cmd_lock(be->cmd_buf, blit_needs_exclusive(dst), kExBlitUpload);
+                flush_compute_writes_locked(be->cmd_buf);  // closes an open upload run, flushes deferred work
+                bcn::record(be->cmd_buf->cmd, pipe, job);
+                adopt_cb_transient(be->cmd_buf, dec, /*returned_to_game=*/false);  // freed once the buffer completed
+            }
+            bcn::note("blit", bk, job, in_bytes, out_bytes,
+                      bcn::g_stat_blits.fetch_add(1, std::memory_order_relaxed) + 1);
+            src = dec;
+            soff = 0;
+            sbpr = job.dst_row;
+            sbpi = job.dst_slice;
+        }
         uint32_t blk_bytes = 4, blk_dim = 1;
         vk_format_block_info(dst->vk_img.format, blk_bytes, blk_dim);
         uint64_t row_blocks = std::max<uint64_t>(1, (ssize.width + blk_dim - 1) / blk_dim);
@@ -1708,6 +1802,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                       ssize.width * bpp);
             return;
         }
+        if (bcn::refuse_readback(src, "blit copyFromTexture:toBuffer:")) return;  // decoded BC texture (logged)
         if (!be || !be->cmd_buf || be->cmd_buf->cmd == VK_NULL_HANDLE || !src || src->vk_img.image == VK_NULL_HANDLE ||
             !dst || dst->vk_buf.buffer == VK_NULL_HANDLE || ssize.width == 0 || ssize.height == 0) {
             static std::atomic<uint32_t> s_warn{0};

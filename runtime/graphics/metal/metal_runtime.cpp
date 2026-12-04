@@ -326,7 +326,12 @@ void get_perf_stats(MetalPerfStats& out) {
     out.gpu_fault_stubs = gpu_fault_stub_count();
 }
 
+namespace bcn {
+void set_force(bool on);  // metal_runtime_bcn.inl
+}
+
 void set_debug_options(const MetalDebugOptions& opts) {
+    bcn::set_force(opts.bc_decode_force);
     {
         std::lock_guard lock(g_dump_mtx);
         g_debug_opts = opts;
@@ -492,6 +497,8 @@ void get_startup_progress(int& stage, uint32_t& done, uint32_t& total) {
 
 // MTLPixelFormat -> VkFormat table: metal_runtime_pixel_formats.inl
 #include "metal_runtime_pixel_formats.inl"
+// BC textures decoded on the GPU where the driver has no BC: metal_runtime_bcn.inl
+#include "metal_runtime_bcn.inl"
 // MetalFX temporal / spatial scaler: metal_runtime_mtlfx.inl
 #include "metal_runtime_mtlfx.inl"
 

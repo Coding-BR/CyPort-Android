@@ -64,6 +64,10 @@ struct MetalDebugOptions {
     // execution barrier), so a DEVICE_LOST report names the faulting unit; per-unit timestamps in every frame.
     // Costs GPU time (serializes the GPU at every unit). Off: timestamps only, sampled every 8th frame.
     bool gpu_breadcrumbs = false;
+    // BC textures decoded on the GPU even though the driver samples BC: the path a driver without
+    // textureCompressionBC (Mali) always takes. No launcher switch since 0.1.282 (developer use only); read when the
+    // first texture is created.
+    bool bc_decode_force = false;
     // Performance diagnostics (launcher switch): sampled GPU timestamps ("GPU profile" / "GPU top" log lines),
     // driver shader statistics and ir3 dumps of hot pipelines. Off removes their GPU and CPU cost.
     bool perf_diagnostics = true;

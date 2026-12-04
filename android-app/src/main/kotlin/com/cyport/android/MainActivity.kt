@@ -1446,11 +1446,11 @@ class MainActivity : Activity() {
                 "waits.",
                 "sched_yield игры сначала ждёт без системного вызова, потом уступает ядро, а в долгих ожиданиях " +
                 "спит 50 мкс."))
-        abToggle(CyPortJni.EXP_QCOM_UBO_CBUFFERS, tr("Constant buffers as UBOs (Qualcomm)", "Константные буферы как UBO (Qualcomm)"),
-            tr("Shaders read small constant buffers through uniform buffers instead of buffer addresses. Only the " +
-                "Qualcomm system driver; ignored on Turnip.",
-                "Шейдеры читают небольшие константные буферы через uniform-буферы вместо адресов. Только системный " +
-                "драйвер Qualcomm; на Turnip не действует."))
+        abToggle(CyPortJni.EXP_NO_ROBUST_IMAGE, tr("robustImageAccess off", "robustImageAccess выключен"),
+            tr("The driver no longer bounds-checks image reads and writes. May be faster on the Qualcomm driver; " +
+                "if the GPU device is lost, turn it back on.",
+                "Драйвер перестаёт проверять границы при чтении и записи текстур. Может быть быстрее на драйвере " +
+                "Qualcomm; если устройство GPU теряется, включите обратно."))
         ab.addView(ui.label(tr("CPU count told to the game", "Число ядер для игры"), top = 10))
         // "System" = the cores the game may use (all, or the "CPU cores" choice); then this phone's own count and the
         // two below it (the field holds up to 15).

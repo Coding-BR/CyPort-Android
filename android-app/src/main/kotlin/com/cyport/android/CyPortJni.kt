@@ -69,7 +69,9 @@ object CyPortJni {
     const val AB_LEGACY_MODULE_IDS = 0x800     // 0.1.271: no VK_EXT_shader_module_identifier
     const val EXP_BIG_CORE_AFFINITY = 0x1000
     const val EXP_STAGED_YIELD = 0x2000
-    const val EXP_QCOM_UBO_CBUFFERS = 0x4000  // 0.1.272: constant buffers as push-descriptor UBOs (Qualcomm only)
+    const val EXP_QCOM_UBO_CBUFFERS = 0x4000  // 0.1.272-0.1.278 switch; since 0.1.279 the default, bit ignored
+    const val EXP_BC_DECODE = 0x8000  // 0.1.278-0.1.281 test switch; since 0.1.282 the GPU decode runs only when the driver lacks BC (Mali), bit ignored
+    const val EXP_NO_ROBUST_IMAGE = 0x100000  // 0.1.280: robustImageAccess left off (Qualcomm driver fps test)
     const val EXP_CPU_COUNT_SHIFT = 16  // 4 bits: CPU count told to the game, 0 = the system's
     const val EXP_CPU_COUNT_MASK = 0xF shl EXP_CPU_COUNT_SHIFT
 

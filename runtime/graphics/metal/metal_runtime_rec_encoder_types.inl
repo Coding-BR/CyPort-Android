@@ -38,6 +38,10 @@ struct UboSlot {
 // Push statistics (Process memory line) and the warning budget of push_ubo_descriptors_locked.
 std::atomic<uint32_t> g_ubo_unknown_warn{0};
 std::atomic<uint64_t> g_stat_ubo_pushes{0}, g_stat_ubo_bindings{0}, g_stat_ubo_unknown{0};
+// Draws whose pipeline has a vertex descriptor (fixed-function vertex input) against those without one, whose vertex
+// shader reads its vertices itself (through buffer addresses, or none: full-screen passes); vertices of each. Like the
+// constant buffers that went to UBOs, address loads may be slow on Qualcomm's driver ("Vertex sources" log line).
+std::atomic<uint64_t> g_stat_draws_vin{0}, g_stat_draws_pulled{0}, g_stat_verts_vin{0}, g_stat_verts_pulled{0};
 inline void ubo_slot_set_buffer(UboSlot* slots, uint64_t idx, const CypMTLBuffer* b) {
     if (idx >= kPcInlineBufs) return;
     slots[idx] = b ? UboSlot{b->vk_buf.buffer, b->vk_buf.device_address, b->vk_buf.size} : UboSlot{};

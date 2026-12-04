@@ -319,6 +319,15 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         *query_tail = &smi_feat;
         query_tail = &smi_feat.pNext;
     }
+    // Image compression control: only its query (vkGetImageSubresourceLayout2EXT + VkImageCompressionPropertiesEXT), to log
+    // whether the driver keeps its framebuffer compression (UBWC on Adreno) on the game's images. Defaults unchanged.
+    const bool icc_ext = avail_set.count(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME) != 0;
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT icc_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT};
+    if (icc_ext) {
+        *query_tail = &icc_feat;
+        query_tail = &icc_feat.pNext;
+    }
     // Ray tracing (docs/raytracing.md): ray queries over acceleration structures. VK_KHR_deferred_host_operations
     // is a dependency of VK_KHR_acceleration_structure and has to be enabled with it.
     const bool rt_ext = avail_set.count(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) != 0 &&
@@ -454,7 +463,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     en13.subgroupSizeControl = wave64_pinned_stages_ ? VK_TRUE : VK_FALSE;  // wave size pin (see above)
     // Out-of-bounds image reads/writes (e.g. a shader writing a full-size grid into a 1x1 fallback
     // descriptor) become well defined instead of faulting the GPU.
-    en13.robustImageAccess = vk13.robustImageAccess;
+    en13.robustImageAccess = robust_image_off_ ? VK_FALSE : vk13.robustImageAccess;
     // Fragment discard is translated to OpDemoteToHelperInvocation (air_lower_builtins.cpp, demote_fn).
     en13.shaderDemoteToHelperInvocation = vk13.shaderDemoteToHelperInvocation;
     // FAIL_ON_PIPELINE_COMPILE_REQUIRED: "is this pipeline in the cache?" without compiling it (vkd3d-proton's trick).
@@ -464,7 +473,8 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     if (!vk13.shaderDemoteToHelperInvocation) {
         CYP_LOGW(kTag, "shaderDemoteToHelperInvocation unsupported: fragment shaders with discard will fail to build");
     }
-    CYP_LOGI(kTag, "robustImageAccess=%u", vk13.robustImageAccess);
+    CYP_LOGI(kTag, "robustImageAccess=%u -> %s", vk13.robustImageAccess,
+             robust_image_off_ ? "OFF (launcher A/B experiment)" : vk13.robustImageAccess ? "on" : "unsupported");
     en12.pNext = &en13;
     VkPhysicalDeviceFaultFeaturesEXT en_fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
     void** enable_tail = &en13.pNext;
@@ -522,7 +532,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
              "bufferMarker=%u (per-draw breadcrumbs)",
              fault_ext ? 1u : 0u, fault_ext ? fault_feat.deviceFault : 0u, has_dyn_depth_clamp_ ? 1u : 0u,
              has_exec_props_ ? 1u : 0u, has_buffer_marker_ ? 1u : 0u);
-    // EXP kExpQcomUboCbuffers (metal_shaders.hpp kUboSet): constant buffers through push-descriptor UBOs, on Qualcomm's
+    // Constant buffers through push-descriptor UBOs (metal_shaders.hpp kUboSet; default since 0.1.279), on Qualcomm's
     // proprietary driver only. Needs VK_KHR_push_descriptor, std430 / scalar uniform blocks (uint arrays of stride 4),
     // 64 KiB per binding and an offset alignment the runtime's 256-byte rounding satisfies.
     if (ubo_cbuffers_requested_) {
@@ -535,7 +545,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
             en12.uniformBufferStandardLayout = vk12.uniformBufferStandardLayout;
             ubo_cbuffers_ = true;
         }
-        CYP_LOGI(kTag, "Constant buffers as UBOs (EXP): requested; Qualcomm driver=%u push_descriptor=%u "
+        CYP_LOGI(kTag, "Constant buffers as UBOs: Qualcomm driver=%u push_descriptor=%u "
                  "uniformBufferStandardLayout=%u scalarBlockLayout=%u maxUniformBufferRange=%u "
                  "minUniformBufferOffsetAlignment=%llu -> %s",
                  driver_is_qualcomm_ ? 1u : 0u, pd_ext ? 1u : 0u, vk12.uniformBufferStandardLayout,
@@ -555,6 +565,17 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     CYP_LOGI(kTag, "Shader module identifiers: extension=%u feature=%u requested=%u -> %s", smi_ext ? 1u : 0u,
              smi_ext ? smi_feat.shaderModuleIdentifier : 0u, module_ids_requested_ ? 1u : 0u,
              has_module_ids_ ? "ON (cache hits need no SPIR-V)" : "off");
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT en_icc{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT};
+    if (icc_ext && icc_feat.imageCompressionControl) {
+        en_icc.imageCompressionControl = VK_TRUE;
+        *enable_tail = &en_icc;
+        enable_tail = &en_icc.pNext;
+        dev_exts.push_back(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
+        has_img_compression_query_ = true;
+    }
+    CYP_LOGI(kTag, "Image compression query (VK_EXT_image_compression_control): %s",
+             has_img_compression_query_ ? "on (log lines \"Image compression\")" : "unavailable");
     VkPhysicalDeviceAccelerationStructureFeaturesKHR en_as{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
     VkPhysicalDeviceRayQueryFeaturesKHR en_rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
@@ -633,6 +654,11 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
             CYP_LOGW(kTag, "Shader module identifiers: vkGetShaderModuleIdentifierEXT = NULL, not used");
             has_module_ids_ = false;
         }
+    }
+    if (has_img_compression_query_) {
+        get_image_layout2_ = reinterpret_cast<PFN_vkGetImageSubresourceLayout2EXT>(
+            vkGetDeviceProcAddr(device_, "vkGetImageSubresourceLayout2EXT"));
+        has_img_compression_query_ = get_image_layout2_ != nullptr;
     }
     if (has_buffer_marker_) {
         write_buffer_marker_ = reinterpret_cast<PFN_vkCmdWriteBufferMarkerAMD>(

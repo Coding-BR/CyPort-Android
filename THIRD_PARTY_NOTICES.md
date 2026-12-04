@@ -30,6 +30,7 @@ Not part of this project, and never in the repository or the APK: the game files
 | LLVM libc++ / libc++abi (Android NDK) | Apache-2.0 WITH LLVM-exception | statically linked | yes, in every `.so` |
 | CyPort (Thijs2004/CyPort) | MIT | reference and specification; see below | no code |
 | libadrenotools, liblinkernsbypass | BSD-2-Clause | technique reference only | no code |
+| Mesa BPTC tables (BC6H / BC7 partitions, anchors, modes) | MIT | `runtime/graphics/metal/shaders/bcn_decode_tables.glsl` | yes, as SPIR-V inside `libcyport.so` |
 | Mesa (Turnip, ir3) | MIT | reference only | no code |
 
 ---
@@ -144,6 +145,37 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
+## Mesa BPTC tables: MIT
+
+- Where: `runtime/graphics/metal/shaders/bcn_decode_tables.glsl` holds the BC6H / BC7 partition, anchor and mode
+  tables of Mesa's `src/util/format/texcompress_bptc_tmp.h`, repacked for GLSL. They are part of the GPU decoder
+  `bcn_decode.comp` (written for this project), which unpacks BC textures on GPUs without BC support. Compiled to
+  SPIR-V and embedded in `libcyport.so`.
+- Original: <https://gitlab.freedesktop.org/mesa/mesa>, `src/util/format/texcompress_bptc_tmp.h`.
+
+```
+Copyright (C) 2014 Intel Corporation
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice (including the next
+paragraph) shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
 ## Qualcomm Snapdragon Game Super Resolution 2: BSD-3-Clause
 
 - Where: `runtime/graphics/metal/shaders/sgsr2_convert.comp` and `sgsr2_upscale.comp` are adapted from the two-pass
@@ -253,7 +285,8 @@ format.
 
 <https://gitlab.freedesktop.org/mesa/mesa>. The source of the Turnip Vulkan driver and the ir3 shader compiler was read
 to explain driver behaviour and to name the `TU_DEBUG`, `TU_AUTOTUNE_ALGO` and `IR3_SHADER_DEBUG` options the
-launcher offers. No Mesa code is in this repository. Turnip drivers are installed by the user.
+launcher offers. Apart from the BPTC tables listed above, no Mesa code is in this repository. Turnip drivers are
+installed by the user.
 
 ### Others
 
