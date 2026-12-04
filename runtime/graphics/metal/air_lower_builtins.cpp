@@ -105,6 +105,24 @@ void AirLowering::emit_aux_functions() {
     spv.end_function();
 }
 
+// Emulated clip distances (fragment stage, kClipEmulLocation): demote when any interpolated distance is negative,
+// like the clipper would have cut the primitive there. Emitted at the start of main.
+void AirLowering::emit_clip_emulation_test() {
+    if (fn.stage != ShaderStage::Fragment || in_clip_emul == 0 || demote_fn == 0) return;
+    const uint32_t v = spv.alloc_id();
+    spv.emit_op(61 /* OpLoad */, {t_v4f32, v, in_clip_emul});
+    const uint32_t zero = spv.const_f32(0.0f);
+    const uint32_t zeros = spv.alloc_id();
+    spv.emit_op(80 /* OpCompositeConstruct */, {t_v4f32, zeros, zero, zero, zero, zero});
+    const uint32_t t_v4bool = spv.type_vector(t_bool, 4);
+    const uint32_t lt = spv.alloc_id();
+    spv.emit_op(184 /* OpFOrdLessThan */, {t_v4bool, lt, v, zeros});
+    const uint32_t any = spv.alloc_id();
+    spv.emit_op(154 /* OpAny */, {t_bool, any, lt});
+    const uint32_t r = spv.alloc_id();
+    spv.emit_op(57 /* OpFunctionCall */, {t_void, r, demote_fn, any});
+}
+
 // 32-lane SIMD-group model (var_sg_lane): wave lane, lane within the cluster, first wave lane of the cluster.
 uint32_t AirLowering::sg_wave_lane() {
     uint32_t id = spv.alloc_id();
@@ -1512,6 +1530,10 @@ void AirLowering::declare_subgroup_and_demote() {
                 demote_fn_t = spv.type_function(t_void, {t_bool});
                 break;
             }
+        }
+        if (demote_fn == 0 && in_clip_emul != 0) {  // emulated clip distances demote too
+            demote_fn = spv.alloc_id();
+            demote_fn_t = spv.type_function(t_void, {t_bool});
         }
     }
     if (demote_fn != 0 || fs_helper_query) {

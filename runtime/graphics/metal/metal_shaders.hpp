@@ -97,6 +97,11 @@ constexpr uint32_t kUboWords = 16384;  // 64 KiB bound per slot
 constexpr uint32_t kUboFragmentBindingBase = 8;
 void set_ubo_cbuffers(bool on);
 bool ubo_cbuffers();
+// Driver without shaderClipDistance (Mali): [[clip_distance]] is emulated with a varying at kClipEmulLocation and a
+// fragment demote (air_lower.hpp). Every vertex and fragment shader changes, so a cache variant of its own (_q32).
+// Must be set before the first shader is translated.
+void set_clip_distance_emulated(bool on);
+bool clip_distance_emulated();
 // The kUboSet bindings a module declares (bit b = binding b).
 uint32_t spirv_ubo_binding_mask(const std::vector<uint32_t>& words);
 

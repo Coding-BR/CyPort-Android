@@ -291,6 +291,7 @@ bool ensure_bindless_infra() {
     // compute: bindings 0-7, fragment: 8-15); set 1 stays empty (ray tracing layouts use it for structures, and their
     // kernels get no UBOs). Must be known before the first shader is translated (its own cache variant).
     set_ubo_cbuffers(g_vk->ubo_cbuffers());
+    set_clip_distance_emulated(g_vk->clip_distance_emulated());  // Mali: no shaderClipDistance
     VkDescriptorSetLayout set_layouts[3] = {g_bindless_set_layout, VK_NULL_HANDLE, VK_NULL_HANDLE};
     uint32_t n_set_layouts = 1;
     if (g_vk->ubo_cbuffers()) {

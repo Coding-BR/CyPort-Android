@@ -115,6 +115,11 @@ inline uint32_t varying_location(const std::string& name) {
 // First free Location for a varying whose name varying_location() does not know (logged by the caller).
 constexpr uint32_t kVaryingFallbackBase = 26;
 constexpr uint32_t kVaryingMaxLocation = 30;
+// Drivers without shaderClipDistance (Mali; clip_distance_emulated()): every vertex shader writes its first 4
+// [[clip_distance]] values (1.0 = keep where it has none) to a vec4 at this Location, and every fragment shader reads
+// it and demotes the fragment when a value is negative. Above kVaryingMaxLocation, so no game varying uses it.
+constexpr uint32_t kClipEmulLocation = 31;
+constexpr uint32_t kClipEmulMax = 4;
 
 // Integer varyings (air.arg_type_name "uint", "int2", "bool", "ushort4", ...) travel as flat uvec4 in both stages;
 // the 32-bit lanes carry the AIR value's bits. "float*" / "half*" travel as vec4.
@@ -297,8 +302,10 @@ private:
     bool frag_writes_depth{};
     uint32_t frag_depth_mode{};  // DepthGreater / DepthLess execution mode (0 = any)
     std::vector<VsOut> vs_out_kind{};  // vertex stage: per struct field (parallel to out_targets)
-    uint32_t out_clip{};  // BuiltIn ClipDistance array
+    uint32_t out_clip{};  // BuiltIn ClipDistance array, or the kClipEmulLocation vec4 (clip_emul)
     uint32_t out_clip_count{};
+    bool clip_emul{};          // clip_distance_emulated() for this vertex / fragment shader
+    uint32_t in_clip_emul{};   // fragment stage: the kClipEmulLocation input
     std::unordered_map<uint32_t, FragInputVar> frag_in_locs{};  // arg_idx -> [[stage_in]] fragment input
     std::unordered_map<uint32_t, VertexInputVar> vertex_inputs{};  // arg_idx -> [[attribute(n)]] input
     uint32_t in_front_facing{};
@@ -709,6 +716,7 @@ private:
     bool call_simd_shuffle(const AirInst& inst, const std::string& cname);
     void lower_call(const AirInst& inst);
     void declare_subgroup_and_demote();
+    void emit_clip_emulation_test();
 };
 
 }  // namespace cyport::gfx::metal::air

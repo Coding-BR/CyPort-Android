@@ -66,6 +66,8 @@ int main(int argc, char** argv) {
     if (std::getenv("CYP_CORPUS_NO_U64_BITCAST")) cyport::gfx::metal::set_u64_split_by_bitcast_ok(false);
     // CYP_CORPUS_SG_ACTIVE_SOURCE=1: subgroup broadcasts never name a lane that is not running.
     if (std::getenv("CYP_CORPUS_SG_ACTIVE_SOURCE")) cyport::gfx::metal::set_subgroup_inactive_source_unsafe(true);
+    // CYP_CORPUS_CLIP_EMUL=1: clip distances emulated (driver without shaderClipDistance, Mali).
+    if (std::getenv("CYP_CORPUS_CLIP_EMUL")) cyport::gfx::metal::set_clip_distance_emulated(true);
     fs::path in_dir = argv[1];
     fs::path out_dir = argv[2];
     std::string filter = argc > 3 ? argv[3] : "";

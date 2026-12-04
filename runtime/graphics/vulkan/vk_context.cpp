@@ -427,8 +427,17 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
              "maxFragmentInputComponents=%u (translator uses Locations <= 30)", feat2.features.shaderClipDistance,
              props.limits.maxClipDistances, props.limits.maxVertexOutputComponents,
              props.limits.maxFragmentInputComponents);
-    if (!feat2.features.shaderClipDistance) {
-        CYP_LOGW(kTag, "shaderClipDistance unsupported: pipelines with clip-distance vertex shaders will fail");
+    // Without it (Mali) the translator emulates clip distances: a vec4 varying at Location 31 and a fragment demote
+    // (metal_shaders.hpp set_clip_distance_emulated). Location 31 needs 32 vec4 varyings in both stages.
+    clip_distance_emulated_ = !feat2.features.shaderClipDistance &&
+                              props.limits.maxVertexOutputComponents >= 128 &&
+                              props.limits.maxFragmentInputComponents >= 128;
+    if (clip_distance_emulated_) {
+        CYP_LOGW(kTag, "shaderClipDistance unsupported: clip distances EMULATED (varying at Location 31 + fragment "
+                 "demote; shader cache variant _q32)");
+    } else if (!feat2.features.shaderClipDistance) {
+        CYP_LOGE(kTag, "shaderClipDistance unsupported and too few varyings to emulate it: pipelines with "
+                 "clip-distance vertex shaders will fail");
     }
     CYP_LOGI(kTag, "Features: BC=%u ETC2=%u ASTC=%u cubeArray=%u gatherExt=%u storageWriteNoFmt=%u storageReadNoFmt=%u "
              "fragStores=%u int64=%u int16=%u float16=%u",

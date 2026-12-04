@@ -847,16 +847,18 @@ std::atomic<bool> g_subgroup_clustered{true};
 std::atomic<bool> g_u64_bitcast_split{true};
 std::atomic<bool> g_sg_inactive_unsafe{false};
 std::atomic<bool> g_ubo_cbuffers{false};
+std::atomic<bool> g_clip_emulated{false};
 
 std::string disk_cache_file(const std::string& dir, const MetallibFunction& fn) {
     // "_q<mask>": 1 = no clustered subgroup operations, 2 = no u64 -> uvec2 bitcast, 8 = broadcasts never name a
     // lane that is not running (4 was a withdrawn experiment of 0.1.121), 16 = constant buffers through UBOs (0.1.272,
-    // EXP bit). No suffix = none of them (Turnip).
+    // EXP bit), 32 = clip distances emulated (driver without shaderClipDistance). No suffix = none of them (Turnip).
     // "_e<mask>": translator_env_switches() (developer environment switches; none in a normal run).
     const int quirks = (g_subgroup_clustered.load(std::memory_order_relaxed) ? 0 : 1) |
                        (g_u64_bitcast_split.load(std::memory_order_relaxed) ? 0 : 2) |
                        (g_sg_inactive_unsafe.load(std::memory_order_relaxed) ? 8 : 0) |
-                       (g_ubo_cbuffers.load(std::memory_order_relaxed) ? 16 : 0);
+                       (g_ubo_cbuffers.load(std::memory_order_relaxed) ? 16 : 0) |
+                       (g_clip_emulated.load(std::memory_order_relaxed) ? 32 : 0);
     const uint32_t env = translator_env_switches();
     char suffix[24] = "";
     int n = 0;
@@ -1101,6 +1103,10 @@ bool subgroup_inactive_source_unsafe() { return g_sg_inactive_unsafe.load(std::m
 void set_ubo_cbuffers(bool on) { g_ubo_cbuffers.store(on, std::memory_order_relaxed); }
 
 bool ubo_cbuffers() { return g_ubo_cbuffers.load(std::memory_order_relaxed); }
+
+void set_clip_distance_emulated(bool on) { g_clip_emulated.store(on, std::memory_order_relaxed); }
+
+bool clip_distance_emulated() { return g_clip_emulated.load(std::memory_order_relaxed); }
 
 uint32_t spirv_ubo_binding_mask(const std::vector<uint32_t>& words) {
     // OpDecorate <id> DescriptorSet kUboSet, then OpDecorate <id> Binding b of the same id.

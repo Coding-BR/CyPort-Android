@@ -25,7 +25,8 @@ bool AirLowering::run() {
     declare_images();
     declare_subgroup_and_demote();
     begin_entry_function();
-    setup_memory_guard();
+    setup_memory_guard();          // marks where late entry-block variables go (entry_var_pos)
+    emit_clip_emulation_test();
     bind_parameters();
     setup_grid_clip();
     if (!plan_control_flow()) return false;

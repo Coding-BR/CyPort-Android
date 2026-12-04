@@ -347,6 +347,8 @@ public:
     // Constant buffers as UBOs is on (requested, Qualcomm's driver, every feature present); buffers with uniform usage
     // are then 256-byte aligned.
     bool ubo_cbuffers() const { return ubo_cbuffers_; }
+    // No shaderClipDistance (Mali): the translator emulates [[clip_distance]] (metal_shaders.hpp).
+    bool clip_distance_emulated() const { return clip_distance_emulated_; }
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_set() const { return push_descriptor_set_; }
 
     // Wave width of translated shaders. The translator models Metal's 32-lane SIMD-groups as the two halves of a
@@ -452,6 +454,7 @@ private:
     bool module_ids_requested_ = true;
     bool has_module_ids_ = false;
     bool ubo_cbuffers_requested_ = true;
+    bool clip_distance_emulated_ = false;
     bool robust_image_off_ = false;
     bool ubo_cbuffers_ = false;
     bool driver_is_qualcomm_ = false;

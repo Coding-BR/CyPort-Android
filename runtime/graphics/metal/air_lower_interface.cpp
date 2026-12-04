@@ -261,6 +261,13 @@ void AirLowering::lower_ret(const AirInst& inst) {
                 return;
         }
     };
+    if (fn.stage == ShaderStage::Vertex && clip_emul && out_clip != 0) {
+        // Emulated clip distances: 1.0 (keep) first, the shader's own [[clip_distance]] values overwrite below.
+        const uint32_t one = spv.const_f32(1.0f);
+        const uint32_t keep = spv.alloc_id();
+        spv.emit_op(80 /* OpCompositeConstruct */, {t_v4f32, keep, one, one, one, one});
+        spv.emit_op(62 /* OpStore */, {out_clip, keep});
+    }
     if (!inst.args.empty()) {
         uint32_t rv = get_val(inst.args[0]);
         uint32_t rt_air = mod.values[inst.args[0]].type_id;
@@ -357,11 +364,31 @@ void AirLowering::declare_stage_interface() {
         // was a vec4 at the next Location (written as 0), so the game's clip planes never clipped anything.
         uint32_t used_locs = 0;
         uint32_t next_fallback = kVaryingFallbackBase;
+        clip_emul = clip_distance_emulated();
+        if (clip_emul) {
+            // Every vertex shader writes the vec4 (1.0 where it has no clip distance): every fragment shader reads it.
+            out_clip = spv.add_variable(spv.type_pointer(kSpvStorageOutput, t_v4f32), kSpvStorageOutput);
+            spv.add_decorate(out_clip, kSpvDecLocation, {kClipEmulLocation});
+            iface_vars.push_back(out_clip);
+        }
         for (const auto& om : mod.output_meta) {
             if (om.semantic == "air.position") continue;
             if (out_targets.size() <= om.field_idx) {
                 out_targets.resize(om.field_idx + 1, 0);
                 vs_out_kind.resize(om.field_idx + 1, VsOut::Float);
+            }
+            if (om.semantic == "air.clip_distance" && clip_emul) {
+                const uint32_t n = std::clamp<uint32_t>(om.clip_array_size, 1, 8);
+                if (out_clip_count == 0) {
+                    out_clip_count = std::min(n, kClipEmulMax);
+                    if (n > kClipEmulMax) {
+                        CYP_LOGW("AIR2SPV", "%s: %u clip distances, the emulation keeps the first %u", fn.name.c_str(),
+                                 n, kClipEmulMax);
+                    }
+                }
+                out_targets[om.field_idx] = out_clip;
+                vs_out_kind[om.field_idx] = VsOut::Clip;
+                continue;
             }
             if (om.semantic == "air.clip_distance") {
                 const uint32_t n = std::clamp<uint32_t>(om.clip_array_size, 1, 8);
@@ -569,6 +596,12 @@ void AirLowering::declare_stage_interface() {
                 spv.add_decorate(in_front_facing, kSpvDecBuiltIn, {17 /* FrontFacing */});
                 iface_vars.push_back(in_front_facing);
             }
+        }
+        clip_emul = clip_distance_emulated();
+        if (clip_emul) {  // tested at the start of main (emit_clip_emulation_test)
+            in_clip_emul = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_v4f32), kSpvStorageInput);
+            spv.add_decorate(in_clip_emul, kSpvDecLocation, {kClipEmulLocation});
+            iface_vars.push_back(in_clip_emul);
         }
     } else {
         in_gid = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_v3u32), kSpvStorageInput);
