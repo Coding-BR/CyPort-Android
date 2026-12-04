@@ -83,20 +83,30 @@ bool operands_are_sinks(uint16_t op) {
            (op >= 207 && op <= 215) ||                                       // derivatives
            (op >= 86 && op <= 107) ||                                        // image instructions
            (op >= 227 && op <= 242) ||                                       // atomics
+           op == 140 || op == 141 ||                                         // FRem, FMod (see glsl_operands_are_sinks)
            op == kOpFunctionCall || op == 60;                                // calls, OpImageTexelPointer
 }
 
 // GLSL.std.450 instructions with pointer, integer or interpolation operands: every operand stays full.
+// So does every operand of an instruction that is periodic or has a jump (2026-12-03): rounding, fract, sign, step and
+// trigonometry, and FRem / FMod above. There an fp16 operand changes the result by up to its whole range, not by a
+// rounding error: fract(x) of x near 100 has 16 possible values, of x above 2048 it is always 0. fs:7249 (deferred
+// lighting, in the default list since 0.1.219) ends with the anti-banding dither colour *= 1 + (hash33(pixel) - 0.5)
+// * 0.02; its hash was computed in fp16 and came out constant, so the dither was off and the picture 1-2 % darker.
+// These instructions are not relaxed themselves either (glsl_relaxable, core_relaxable): the decoration of a result
+// makes Mesa convert the operands to 16 bits first (vtn_handle_glsl450_alu, mediump_16bit_alu).
 bool glsl_operands_are_sinks(uint32_t inst) {
-    return inst == 35 || inst == 36 || inst == 51 || inst == 52 || inst == 53 || (inst >= 76 && inst <= 78);
+    return inst == 35 || inst == 36 || inst == 51 || inst == 52 || inst == 53 || (inst >= 76 && inst <= 78) ||
+           (inst >= 1 && inst <= 3) || inst == 6 || (inst >= 8 && inst <= 10) || (inst >= 13 && inst <= 15) ||
+           inst == 48;
 }
 
 // GLSL.std.450 instructions the pass relaxes (no trigonometry: its fp16 error is large).
 bool glsl_relaxable(uint32_t inst) {
     switch (inst) {
-    case 1: case 2: case 3: case 4: case 6: case 8: case 9: case 10: case 11: case 12:  // rounding, abs, sign, fract
+    case 4: case 11: case 12:                                                          // abs, radians, degrees
     case 26: case 27: case 28: case 29: case 30: case 31: case 32:                     // pow, exp, log, sqrt
-    case 37: case 40: case 43: case 46: case 48: case 49: case 50:                     // min, max, clamp, mix, step, fma
+    case 37: case 40: case 43: case 46: case 49: case 50:                              // min, max, clamp, mix, fma
     case 66: case 67: case 68: case 69: case 70: case 71: case 72:                     // length ... refract
     case 79: case 80: case 81:                                                         // NMin, NMax, NClamp
         return true;
@@ -106,9 +116,8 @@ bool glsl_relaxable(uint32_t inst) {
 }
 
 bool core_relaxable(uint16_t op) {
-    // FNegate, FAdd, FSub, FMul, FDiv, FRem, FMod, VectorTimesScalar, Dot
-    return op == 127 || op == 129 || op == 131 || op == 133 || op == 136 || op == 140 || op == 141 || op == 142 ||
-           op == 148;
+    // FNegate, FAdd, FSub, FMul, FDiv, VectorTimesScalar, Dot
+    return op == 127 || op == 129 || op == 131 || op == 133 || op == 136 || op == 142 || op == 148;
 }
 
 // Annotation-or-earlier sections: decorations go in front of the first instruction after them.
@@ -412,6 +421,17 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
         ++candidates;
         if (full[id]) continue;
         if (wide[id]) {
+            ++kept_range;
+            continue;
+        }
+        // The decoration converts the operands to 16 bits, so one that fp16 does not hold keeps the instruction
+        // 32-bit even when its result is in range whatever the operand (normalize; until 2026-12-03 such an
+        // instruction was relaxed).
+        bool wide_operand = false;
+        for (uint32_t k = in.op == kOpExtInst ? 5 : 3; k < in.wc && !wide_operand; ++k) {
+            wide_operand = iw[k] < bound && wide[iw[k]];
+        }
+        if (wide_operand) {
             ++kept_range;
             continue;
         }

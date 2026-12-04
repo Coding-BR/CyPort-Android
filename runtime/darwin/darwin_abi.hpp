@@ -251,5 +251,9 @@ std::string remap_darwin_path(const char* path);
 // (ASCII case-insensitive), so a game file can be changed without touching the read-only game folder. Logged once per
 // suffix when first served.
 void set_game_file_override(const std::string& suffix, const std::string& host_path);
+// Logs what <game_root>/archive holds as the host lists it: every folder with its exact letter case (archive/Mac and
+// archive/mac can both exist where the storage tells case apart) and per archive folder the number of entries and
+// .archive files, with the names of the .archive files. Evidence for runs where the game opens only some archives.
+void log_game_archive_tree(const std::string& game_root);
 
 }  // namespace cyport::darwin

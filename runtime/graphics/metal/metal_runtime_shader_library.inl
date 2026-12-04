@@ -259,6 +259,11 @@ std::vector<uint32_t> build_null_vs_spirv() {
 // --- Shader diagnostics: fallback tagging and SPIR-V / AIR dumps ---
 bool psolib_load_fn(const std::string& dir, uint64_t key, MetallibFunction& out);  // PSO library, below
 void drop_fn_sources(CypMTLFunction* fn);
+// Whether pipelines can be compiled from the function: it has a VkShaderModule, or one can be made from the SPIR-V
+// disk cache for each compile (CypMTLFunction::module_on_disk).
+inline bool fn_has_module(const CypMTLFunction* fn) {
+    return fn && (fn->module != VK_NULL_HANDLE || fn->module_on_disk);
+}
 
 // Ray tracing hooks, defined in metal_runtime_raytracing.inl.
 namespace rt {

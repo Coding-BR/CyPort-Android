@@ -114,6 +114,13 @@ struct CypMTLFunction : objc::ObjcObject {
     MetallibFunction meta;  // meta.bitcode is dropped once the PSO library holds it (drop_fn_sources)
     std::vector<uint32_t> spirv;  // dropped once the module exists and the SPIR-V disk cache holds it
     VkShaderModule module = VK_NULL_HANDLE;
+    // The driver's VkShaderModule keeps its own copy of the SPIR-V (Mesa: vk_shader_module::data), so a module per
+    // live function is a second copy of every shader (~35 KiB each, ~90 MiB with 2600 functions). spv_cache_exact:
+    // the SPIR-V disk cache entry holds exactly the words the module was made from. module_on_disk: the module was
+    // destroyed for that reason (drop_fn_sources); pipelines are compiled from a module made for that one compile
+    // (fn_module_for_compile). Both are set before the function is published and never change afterwards.
+    bool spv_cache_exact = false;
+    bool module_on_disk = false;
     // What the two vectors held before they were dropped (logs), and where to read them back for a dump:
     // spv_cache_path = entry of the SPIR-V disk cache ("" = only in `spirv`), AIR = PSO library fn_<lib_key>.bin.
     uint32_t spirv_words = 0;

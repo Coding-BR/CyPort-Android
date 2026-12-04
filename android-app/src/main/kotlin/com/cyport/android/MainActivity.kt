@@ -94,6 +94,7 @@ class MainActivity : Activity() {
     private var debugMode = false
     private var debugLog = false
     private var shaderDebug = false
+    private var gpuBreadcrumbs = false
     private var perfDiag = true
     private var psoWarmup = true
     private var abFlags = 0  // CyPortJni.AB_*: old code paths for A/B runs (debug mode only)
@@ -227,6 +228,7 @@ class MainActivity : Activity() {
         debugLog = p.getBoolean(LogStorage.KEY_DEBUG_LOG, false)
         shaderDebug = p.getBoolean(LogStorage.KEY_SHADER_DEBUG, false)
         perfDiag = p.getBoolean(LogStorage.KEY_PERF_DIAG, true)
+        gpuBreadcrumbs = p.getBoolean(LogStorage.KEY_GPU_BREADCRUMBS, false)
         psoWarmup = p.getBoolean(LogStorage.KEY_PSO_WARMUP, true)
         abFlags = p.getInt(LogStorage.KEY_AB_FLAGS, 0).let { f ->
             // A CPU count above this phone's cores (settings carried over from another phone) falls back to "System".
@@ -265,6 +267,7 @@ class MainActivity : Activity() {
             .putInt(LogStorage.KEY_OUTPUT_HEIGHT, outputHeight)
             .putString(LogStorage.KEY_VK_DRIVER, driverId)
             .putBoolean(LogStorage.KEY_PERF_DIAG, perfDiag)
+            .putBoolean(LogStorage.KEY_GPU_BREADCRUMBS, gpuBreadcrumbs)
             .putBoolean(LogStorage.KEY_PSO_WARMUP, psoWarmup)
             .putInt(LogStorage.KEY_AB_FLAGS, abFlags)
             .putInt(LogStorage.KEY_GAME_RAM_MB, gameRamMb)
@@ -1383,6 +1386,14 @@ class MainActivity : Activity() {
             tr("AIR dump of all stubs and a purple screen-output test", "Дамп AIR всех заглушек и фиолетовый тест вывода на экран"), shaderDebug) {
             shaderDebug = it; savePrefs(); refreshStatus()
         }.first)
+        diag.addView(ui.toggle(tr("GPU breadcrumbs", "GPU breadcrumbs"),
+            tr("For GPU crashes (DEVICE_LOST): marks every pass, dispatch and draw on the GPU, so the log names the one " +
+                "that crashed and its buffers. Slower. Without it, only the run right after a crash records them.",
+                "Для падений GPU (DEVICE_LOST): метка после каждого прохода, dispatch и draw, и лог называет тот, на " +
+                "котором GPU упал, и его буферы. Медленнее. Без неё метки пишет только запуск сразу после падения."),
+            gpuBreadcrumbs) {
+            gpuBreadcrumbs = it; savePrefs(); refreshStatus()
+        }.first)
         debugBody.addView(diag, ui.panelLp())
 
         val tu = ui.panel(Cyber.YELLOW)
@@ -1564,6 +1575,7 @@ class MainActivity : Activity() {
         if (perfDiag) parts += tr("diagnostics", "диагностика")
         if (debugLog) parts += tr("debug log", "debug-лог")
         if (shaderDebug) parts += tr("shader debugging", "отладка шейдеров")
+        if (gpuBreadcrumbs) parts += "GPU breadcrumbs"
         if (abFlags != 0) parts += "A/B 0x" + Integer.toHexString(abFlags)
         return parts.joinToString(" · ")
     }
@@ -1782,13 +1794,17 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- launch
 
-    private fun launchGame(psoWarmupOnly: Boolean = false) {
+    private fun launchGame(psoWarmupOnly: Boolean = false, freshCheck: Boolean = false) {
         savePrefs()
         val gameRoot = pathEdit.text.toString().trim()
         val exe = File(gameRoot, GameFiles.EXE)
         if (!psoWarmupOnly) {
-            // A game with missing or cut-short files stops itself within a second; say what is wrong instead.
-            val files = filesCheck?.takeIf { filesCheckRoot == gameRoot }
+            // A game with missing or cut-short files stops itself within a second; say what is wrong instead. The
+            // files are checked again right before every start (about 90 stat calls): a result from before files were
+            // moved in a file manager must not let a start through (the re-check on return runs in the background
+            // and the old result stood until it ended).
+            val files = if (freshCheck) filesCheck?.takeIf { filesCheckRoot == gameRoot } else null
+            if (freshCheck && files == null) return  // the folder field changed meanwhile: the user starts again
             val blocker = startBlocker(gameRoot, files)
             if (blocker != null) {
                 if (files == null || files.ok) {
@@ -1798,8 +1814,8 @@ class MainActivity : Activity() {
                 return
             }
             if (files == null) {
-                // Not checked yet (a fraction of a second): check, then start or show the list.
-                checkGameFiles { launchGame() }
+                // Check now (a fraction of a second), then start or show the list.
+                checkGameFiles(force = true) { launchGame(freshCheck = true) }
                 return
             }
         }
@@ -1847,9 +1863,12 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_GPU_TURBO, live.gpuTurbo)
             putExtra(GameActivity.EXTRA_PSO_WARMUP, psoWarmup)
             putExtra(GameActivity.EXTRA_PERF_DIAG, dbg && perfDiag)
+            putExtra(GameActivity.EXTRA_GPU_BREADCRUMBS, dbg && gpuBreadcrumbs)
             putExtra(GameActivity.EXTRA_AB_FLAGS, if (dbg) abFlags else 0)
             putExtra(GameActivity.EXTRA_LSFG_DLL, lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, gameRamMb)
+            putExtra(GameActivity.EXTRA_FILES_CHECK,
+                filesCheck?.takeIf { filesCheckRoot == gameRoot }?.let { GameFiles.logLine(it) } ?: "")
         }
         startActivity(intent)
     }

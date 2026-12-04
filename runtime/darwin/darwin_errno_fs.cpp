@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <strings.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
@@ -89,7 +90,51 @@ struct DarwinDirWrapper {
     // Virtual entry listed after the host entries (engine config override, see kPlatformUserIni).
     std::string extra_name;
     bool saw_extra = false;
+    // Listing evidence for the game's archive folders (log_dir_listing): the folder and the names handed out.
+    std::string path;
+    bool record = false;
+    bool read_error = false;
+    std::vector<std::string> names;
 };
+
+// One line per archive folder listing the game reads, again only when the names change. The game finds its .archive
+// files by listing archive/<platform>/content and ep1; a phone where it opened only some of them while the launcher's
+// check (stat by name) found them all (nubia NX741J, log cyport_20261203_162116) needs to show what the listing held.
+bool is_archive_listing(const std::string& dir) {
+    std::string low(dir);
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return low.find("/archive") != std::string::npos;
+}
+
+void log_dir_listing(const DarwinDirWrapper& w) {
+    static std::mutex s_mutex;
+    static std::vector<std::pair<std::string, std::string>> s_seen;  // folder -> joined names last logged
+    std::vector<std::string> sorted = w.names;
+    std::sort(sorted.begin(), sorted.end());
+    std::string joined;
+    size_t archives = 0;
+    for (const auto& n : sorted) {
+        if (n == "." || n == "..") continue;
+        if (!joined.empty()) joined += ' ';
+        joined += n;
+        if (n.size() > 8 && strcasecmp(n.c_str() + n.size() - 8, ".archive") == 0) ++archives;
+    }
+    {
+        std::lock_guard lock(s_mutex);
+        auto it = std::find_if(s_seen.begin(), s_seen.end(), [&](const auto& s) { return s.first == w.path; });
+        if (it != s_seen.end()) {
+            if (it->second == joined) return;
+            it->second = joined;
+        } else {
+            if (s_seen.size() >= 32) return;
+            s_seen.emplace_back(w.path, joined);
+        }
+    }
+    const size_t entries = sorted.size() - static_cast<size_t>(std::count(sorted.begin(), sorted.end(), ".")) -
+                           static_cast<size_t>(std::count(sorted.begin(), sorted.end(), ".."));
+    CYP_LOGI(kTag, "Listing read by the game: '%s': %zu entries (%zu .archive)%s: %s", w.path.c_str(), entries,
+             archives, w.read_error ? " - ENDED BY A READ ERROR" : "", joined.c_str());
+}
 
 // Host (bionic / Linux) errno <-> Darwin errno, matched by name. 1..34 share their numbers except 11 (Linux EAGAIN,
 // Darwin EDEADLK). Linux has one value for EOPNOTSUPP and ENOTSUP (95); it maps to Darwin ENOTSUP (45), the value
@@ -295,6 +340,77 @@ void set_path_mappings(const std::string& app_bundle_dir, const std::string& use
     std::lock_guard lock(g_path_mutex);
     g_app_bundle_dir = app_bundle_dir;
     g_user_data_dir = user_data_dir;
+}
+
+void log_game_archive_tree(const std::string& game_root) {
+    auto list = [](const std::string& dir, std::vector<std::string>* names, int* err) -> bool {
+        *err = 0;
+        DIR* d = ::opendir(dir.c_str());
+        if (!d) {
+            *err = errno;
+            return false;
+        }
+        errno = 0;
+        while (struct dirent* e = ::readdir(d)) {
+            if (std::strcmp(e->d_name, ".") != 0 && std::strcmp(e->d_name, "..") != 0) names->emplace_back(e->d_name);
+            errno = 0;
+        }
+        *err = errno;
+        ::closedir(d);
+        std::sort(names->begin(), names->end());
+        return true;
+    };
+    auto join = [](const std::vector<std::string>& v) {
+        std::string s;
+        for (const auto& n : v) {
+            if (!s.empty()) s += ' ';
+            s += n;
+        }
+        return s;
+    };
+    // The archive folder in whatever case it has.
+    std::vector<std::string> top;
+    int err = 0;
+    if (!list(game_root, &top, &err)) {
+        CYP_LOGW(kTag, "Game archives: cannot list '%s' (errno=%d)", game_root.c_str(), err);
+        return;
+    }
+    std::vector<std::string> archive_dirs;
+    for (const auto& n : top) {
+        if (strcasecmp(n.c_str(), "archive") == 0) archive_dirs.push_back(n);
+    }
+    if (archive_dirs.empty()) {
+        CYP_LOGW(kTag, "Game archives: '%s' has no archive folder (entries: %s)", game_root.c_str(), join(top).c_str());
+        return;
+    }
+    for (const auto& a : archive_dirs) {
+        const std::string adir = game_root + "/" + a;
+        std::vector<std::string> platforms;
+        list(adir, &platforms, &err);
+        CYP_LOGI(kTag, "Game archives: '%s' holds: %s%s", adir.c_str(), join(platforms).c_str(),
+                 err ? " - LISTING ENDED BY A READ ERROR" : "");
+        for (const auto& p : platforms) {
+            const std::string pdir = adir + "/" + p;
+            std::vector<std::string> subs;
+            if (!list(pdir, &subs, &err)) continue;
+            for (const auto& s : subs) {
+                const std::string sdir = pdir + "/" + s;
+                std::vector<std::string> files;
+                if (!list(sdir, &files, &err)) continue;
+                std::vector<std::string> archives;
+                long long bytes = 0;
+                for (const auto& f : files) {
+                    if (f.size() <= 8 || strcasecmp(f.c_str() + f.size() - 8, ".archive") != 0) continue;
+                    archives.push_back(f);
+                    struct stat st {};
+                    if (::stat((sdir + "/" + f).c_str(), &st) == 0) bytes += st.st_size;
+                }
+                CYP_LOGI(kTag, "Game archives: '%s': %zu entries, %zu .archive (%.2f GB)%s: %s", sdir.c_str(),
+                         files.size(), archives.size(), static_cast<double>(bytes) / 1e9,
+                         err ? " - LISTING ENDED BY A READ ERROR" : "", join(archives).c_str());
+            }
+        }
+    }
 }
 
 void set_game_file_override(const std::string& suffix, const std::string& host_path) {
@@ -973,6 +1089,10 @@ extern "C" void* darwin_opendir(const char* name) {
     CYP_LOGI(kTag, "opendir ok: '%s'", mapped.c_str());
     auto* wrap = new DarwinDirWrapper();
     wrap->host_dir = d;
+    if (is_archive_listing(mapped)) {
+        wrap->record = true;
+        wrap->path = mapped;
+    }
     // Engine config override: list user.ini in the platform config folder (served by remap_darwin_path).
     std::string dir = mapped;
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
@@ -1002,6 +1122,11 @@ extern "C" DarwinDirent* darwin_readdir(void* raw_dir) {
     if (e && !wrap->extra_name.empty() && ascii_ieq(e->d_name, wrap->extra_name.c_str())) wrap->saw_extra = true;
     if (!e) {
         if (errno != 0) {
+            const int err = errno;
+            CYP_LOGW(kTag, "readdir failed after %zu entries: '%s' (errno=%d): the listing the game gets is cut short",
+                     wrap->names.size(), wrap->path.empty() ? "?" : wrap->path.c_str(), err);
+            wrap->read_error = true;
+            errno = err;
             sync_darwin_errno_from_host();
             return nullptr;
         }
@@ -1016,6 +1141,7 @@ extern "C" DarwinDirent* darwin_readdir(void* raw_dir) {
         wrap->current.d_reclen = static_cast<uint16_t>(sizeof(DarwinDirent));
         return &wrap->current;
     }
+    if (wrap->record && wrap->names.size() < 4096) wrap->names.emplace_back(e->d_name);
     std::memset(&wrap->current, 0, sizeof(wrap->current));
     wrap->current.d_ino = e->d_ino;
     wrap->current.d_seekoff = static_cast<uint64_t>(e->d_off);
@@ -1043,6 +1169,7 @@ extern "C" int darwin_readdir_r(void* raw_dir, DarwinDirent* entry, DarwinDirent
 extern "C" int darwin_closedir(void* raw_dir) {
     auto* wrap = static_cast<DarwinDirWrapper*>(raw_dir);
     if (!wrap) return -1;
+    if (wrap->record) log_dir_listing(*wrap);
     int r = ::closedir(wrap->host_dir);
     delete wrap;
     if (r < 0) sync_darwin_errno_from_host();

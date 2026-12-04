@@ -93,7 +93,7 @@ std::string trace_fn_tag(const CypMTLFunction* fn) {
 //
 // Cost: the slot write is a transfer command behind an execution barrier after EVERY dispatch / render pass, which
 // splits the driver's merged barriers and drains the GPU hundreds of times per frame. It is therefore only on in
-// forensic mode (MetalDebugOptions::gpu_breadcrumbs, marker file "cyport_gpu_breadcrumbs"); otherwise
+// forensic mode (MetalDebugOptions::gpu_breadcrumbs: the launcher's Debug switch, or one run after a lost device); otherwise
 // breadcrumbs only carry GPU timestamps, and only in one frame out of kProfileEvery (CypMTLCommandBuffer::profiled).
 constexpr uint32_t kBcSlots = 16384;
 constexpr uint32_t kProfileEvery = 8;
@@ -924,8 +924,8 @@ void dump_pass_draws(uint32_t pass_seq) {
 void dump_breadcrumbs(bool from_hang_watchdog = false) {
     if (!g_breadcrumb_buf.mapped) return;
     if (!g_bc_forensic) {
-        CYP_LOGW(kTag, "GPU breadcrumbs are off: no faulting-unit report. Create an empty file "
-                       "\"cyport_gpu_breadcrumbs\" next to the game folder and reproduce to get one.");
+        CYP_LOGW(kTag, "GPU breadcrumbs are off: no faulting-unit report. Turn on the launcher's Debug -> \"GPU "
+                       "breadcrumbs\" (or just start the game again: the next run records them once) and reproduce.");
         return;
     }
     const auto* slots = static_cast<const uint32_t*>(g_breadcrumb_buf.mapped);

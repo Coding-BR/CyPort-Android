@@ -62,21 +62,20 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
 
     // Forensic GPU breadcrumbs. One-shot: the previous run lost the GPU device without breadcrumbs (the runtime left
     // this file next to the logs), so this run records them and the next loss names the faulting unit without anyone
-    // having to create a marker by hand. Typical for a first run on another Vulkan driver.
-    m.gpu_breadcrumbs = file_exists(marker("cyport_gpu_breadcrumbs"));
+    // having to switch them on. Typical for a first run on another Vulkan driver. For every run: the launcher's Debug
+    // switch (RunnerConfig::gpu_breadcrumbs, logged by the runner); the marker file it replaced is ignored.
+    if (const std::string p = marker("cyport_gpu_breadcrumbs"); file_exists(p)) {
+        CYP_LOGW(kTag, "%s is ignored: GPU breadcrumbs are the launcher's Debug -> \"GPU breadcrumbs\" switch now", p.c_str());
+    }
     if (!log_dir.empty()) {
         const std::string once = log_dir + "/cyport_breadcrumbs_next_run";
         if (file_exists(once)) {
             ::unlink(once.c_str());
-            m.gpu_breadcrumbs = true;
+            m.breadcrumbs_next_run = true;
             CYP_LOGW(kTag, "The previous run ended with a lost GPU device: forensic GPU breadcrumbs are on for this "
                      "run only (slower)");
         }
     }
-    CYP_LOGI(kTag, "GPU breadcrumbs: %s", m.gpu_breadcrumbs
-                                              ? "forensic (every unit, every frame; slower)"
-                                              : "off (timestamps in 1 of 8 frames; create cyport_gpu_breadcrumbs next "
-                                                "to the game folder for DEVICE_LOST hunting)");
 
     if (const std::string p = marker("cyport_no_autorelease"); file_exists(p)) {
         m.no_autorelease = true;
@@ -112,9 +111,16 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         m.texture_pool = false;
         CYP_LOGW(kTag, "%s exists: texture memory pool off (one allocation per texture)", p.c_str());
     }
+    // Every shader function keeps its VkShaderModule (and the driver's copy of the SPIR-V) for its whole life.
+    if (const std::string p = marker("cyport_keep_shader_modules"); file_exists(p)) {
+        m.shader_modules_on_disk = false;
+        CYP_LOGW(kTag, "%s exists: shader modules stay in memory (not rebuilt from the SPIR-V cache per compile)",
+                 p.c_str());
+    }
     // Experiment (0.1.195): RelaxedPrecision on float math of fragment / compute shaders (fp16 on Turnip); words
     // choose the shaders: "fs", "cs" or tag prefixes such as "fs:7249". By default (0.1.219) on for the hottest
-    // register-bound G-buffer material fragment shaders. docs/optimization-audit-4.md P3.
+    // register-bound G-buffer material fragment shaders. docs/optimization-audit-4.md P3; the list was checked
+    // against the real Turnip compiler in docs/optimization-audit-9.md, section 6.
     if (const std::string p = marker("cyport_relaxed_precision"); file_exists(p)) {
         const std::string words = read_words(p, 1024);
         const bool off = has_word(words, "off") || has_word(words, "none");

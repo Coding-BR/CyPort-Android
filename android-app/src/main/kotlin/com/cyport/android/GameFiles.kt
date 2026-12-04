@@ -122,6 +122,15 @@ object GameFiles {
     /** Only the executable differs, everything else is there: another version of the game rather than a cut copy. */
     fun anotherVersion(r: Result): Boolean = wrongExecutable(r) && r.missingCount == 0
 
+    /** One line for the game's log: what the check that let this start through found. */
+    fun logLine(r: Result): String = when {
+        r.noList -> "no file list in the APK, nothing checked"
+        else -> "${r.checkedFiles} files (${gib(r.checkedBytes)}) in ${r.root}: " +
+            (if (r.ok) "all present with the expected sizes" else "${r.missingCount} missing, ${r.wrongSizeCount} wrong size") +
+            ", Phantom Liberty ${if (r.ep1Installed) "checked" else "not installed (archive/mac/ep1 missing)"}" +
+            (if (r.voicesAbsent.isNotEmpty()) ", ${r.voicesAbsent.size} voice packs not installed" else "")
+    }
+
     private fun gib(b: Long): String = String.format(java.util.Locale.US, "%.2f GB", b / 1e9)
 
     private fun size(b: Long): String = when {

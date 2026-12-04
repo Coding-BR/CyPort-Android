@@ -1160,14 +1160,20 @@ bool translate_air_to_spirv(
                          fn.name.c_str(), shader_hash_hex(fn).c_str(), info.reason.c_str());
             } else {
                 ctr.translated[si].fetch_add(1, std::memory_order_relaxed);
+                const size_t words_before = out_spirv.size();
                 maybe_relax_precision(fn, out_spirv);  // P3 experiment; the cache keeps the unrelaxed module
+                info.post_processed = out_spirv.size() != words_before;  // every relaxed result adds an OpDecorate
             }
             return true;
         }
     }
     if (!translate_air_to_spirv_uncached(fn, out_spirv, out_error, info)) return false;
     if (!path.empty() && !info.passthrough && disk_cache_store(path, fn, out_spirv, info)) info.cache_path = path;
-    if (!info.fallback && !info.passthrough) maybe_relax_precision(fn, out_spirv);
+    if (!info.fallback && !info.passthrough) {
+        const size_t words_before = out_spirv.size();
+        maybe_relax_precision(fn, out_spirv);
+        info.post_processed = out_spirv.size() != words_before;
+    }
     return true;
 }
 

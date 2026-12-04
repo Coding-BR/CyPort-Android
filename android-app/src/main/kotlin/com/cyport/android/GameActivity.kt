@@ -63,9 +63,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_GPU_TURBO = "gpu_turbo"
         const val EXTRA_PSO_WARMUP = "pso_warmup"
         const val EXTRA_PERF_DIAG = "perf_diagnostics"
+        const val EXTRA_GPU_BREADCRUMBS = "gpu_breadcrumbs"
         const val EXTRA_AB_FLAGS = "ab_flags"
         const val EXTRA_LSFG_DLL = "lsfg_dll"                 // path of the player's Lossless.dll, "" = no frame gen
         const val EXTRA_GAME_RAM_MB = "game_ram_mb"           // memory the game is told the machine has; 0 = real
+        const val EXTRA_FILES_CHECK = "files_check"           // the launcher's game file check of this start, for the log
 
         /** Render width for `height` at the screen's aspect ratio (a multiple of 8). */
         fun wideWidth(height: Int, aspect: Double): Int =
@@ -291,6 +293,53 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /** Sensor value in degrees C (sysfs reports millidegrees on Qualcomm, degrees on some sensors). */
+    /**
+     * Once per run, into the runtime log: the launcher's game file check that let this start through, and how the
+     * previous game process ended. A log that stops without a crash report (friends' logs 2026-11-30 and 2026-12-03:
+     * the first intro frames, then back to the launcher) can be an outside kill, the game's own exit or a lost tail;
+     * the system keeps the reason (ApplicationExitInfo), so the next run's log says which it was.
+     */
+    private fun logStartFacts() {
+        intent.getStringExtra(EXTRA_FILES_CHECK)?.takeIf { it.isNotEmpty() }?.let {
+            CyPortJni.nativeLogLine("Launcher file check before this start: $it")
+        }
+        try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+            val me = android.os.Process.myPid()
+            val prev = am.getHistoricalProcessExitReasons(packageName, 0, 16)
+                .firstOrNull { it.processName.endsWith(":game") && it.pid != me }
+            if (prev == null) {
+                CyPortJni.nativeLogLine("Previous game process: no exit record kept by the system")
+                return
+            }
+            val reason = when (prev.reason) {
+                android.app.ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF (the process called exit)"
+                android.app.ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED (killed by a signal)"
+                android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY (low memory killer)"
+                android.app.ApplicationExitInfo.REASON_CRASH -> "CRASH (Java)"
+                android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
+                android.app.ApplicationExitInfo.REASON_ANR -> "ANR"
+                android.app.ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INITIALIZATION_FAILURE"
+                android.app.ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "PERMISSION_CHANGE"
+                android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
+                android.app.ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+                android.app.ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
+                android.app.ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY_DIED"
+                android.app.ApplicationExitInfo.REASON_OTHER -> "OTHER"
+                else -> "reason ${prev.reason}"
+            }
+            val at = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(java.util.Date(prev.timestamp))
+            CyPortJni.nativeLogLine(
+                "Previous game process (pid ${prev.pid}) ended at $at: $reason, status ${prev.status}" +
+                    " (for SIGNALED / CRASH_NATIVE the signal number), importance ${prev.importance}," +
+                    " rss ${prev.rss / 1024} MiB, pss ${prev.pss / 1024} MiB" +
+                    (prev.description?.let { " | $it" } ?: ""),
+            )
+        } catch (e: Exception) {
+            CyPortJni.nativeLogLine("Previous game process: exit record not readable ($e)")
+        }
+    }
+
     private fun readTempC(f: File): Double? = try {
         val raw = f.readText().trim().toLong()
         val c = if (raw > 1000 || raw < -1000) raw / 1000.0 else raw.toDouble()
@@ -320,7 +369,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
      * shown; it goes to the log when it changes.
      */
     private fun updateTemps() {
-        if (cpuTempZones == null) findTempZones()
+        if (cpuTempZones == null) {
+            findTempZones()
+            logStartFacts()
+        }
         val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val battTenths = battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
         val cpu = maxTempC(cpuTempZones)
@@ -986,6 +1038,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val ir3Debug = intent.getStringExtra(EXTRA_IR3_DEBUG) ?: ""
         val gpuTurbo = intent.getIntExtra(EXTRA_GPU_TURBO, LiveSettings.TURBO_OFF)
         val psoWarmup = intent.getBooleanExtra(EXTRA_PSO_WARMUP, true)
+        val gpuBreadcrumbs = !psoWarmupOnly && intent.getBooleanExtra(EXTRA_GPU_BREADCRUMBS, false)
         val lsfgDll = if (psoWarmupOnly) "" else intent.getStringExtra(EXTRA_LSFG_DLL) ?: ""
         val displayHz = (display?.refreshRate ?: 60f).let { if (it >= 24f && it <= 480f) it else 60f }
         sentDisplayHz = displayHz  // the start value goes through nativeRunGame; changes through checkDisplayRate
@@ -1035,6 +1088,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 live.fgPerformance,
                 displayHz,
                 abFlags,
+                gpuBreadcrumbs,
             )
             // The runtime is gone once nativeRunGame returned (it saved the pipeline cache and flushed the log
             // itself): nothing native may be called from here on.

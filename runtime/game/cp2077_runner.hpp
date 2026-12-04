@@ -34,6 +34,9 @@ struct RunnerConfig {
     bool pso_warmup = true;
     // Launcher switch: GPU profiling, driver shader statistics, ir3 dumps (MetalDebugOptions::perf_diagnostics).
     bool perf_diagnostics = true;
+    // Launcher switch (Debug tab): forensic GPU breadcrumbs for DEVICE_LOST hunting, every run while it is on
+    // (MetalDebugOptions::gpu_breadcrumbs). It replaced the marker file cyport_gpu_breadcrumbs.
+    bool gpu_breadcrumbs = false;
     // Launcher choice: present-time upscaler of a game frame smaller than the surface (MetalDebugOptions).
     uint32_t output_upscaler = 0;
     // Custom Vulkan driver (launcher "Drivers" section). Empty driver_lib = system driver.

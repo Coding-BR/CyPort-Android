@@ -98,6 +98,11 @@ struct MetalDebugOptions {
     // vkAllocateMemory each; a freed range is zeroed on the GPU before reuse. false = the marker file
     // cyport_no_texture_pool (one allocation per texture, as up to 0.1.188).
     bool texture_pool = true;
+    // A game function whose SPIR-V is in the shader disk cache does not keep its VkShaderModule: the driver's module
+    // is a second copy of the SPIR-V (~90 MiB over 2600 functions). Pipelines are compiled from a module made from
+    // the cache entry for that compile (fn_module_for_compile). false = the marker file cyport_keep_shader_modules
+    // (every function keeps its module).
+    bool shader_modules_on_disk = true;
     // DIAGNOSTIC (marker file cyport_sync_test, idle black silhouettes, docs/optimization-audit-4.md P6): sites of
     // an extra full barrier, bits 1 = before every render pass, 2 = after every render pass, 4 = before every
     // dispatch, 8 = before every blit copy (word "barriers" = all four); 16 = at every render pass start only what the

@@ -87,14 +87,25 @@ constexpr unsigned long kIoctlDrawctxtDestroy = _IOW(kKgslIocType, 0x14, KgslDra
 constexpr unsigned long kIoctlGpumemAllocId = _IOWR(kKgslIocType, 0x34, KgslGpumemAllocId);
 constexpr unsigned long kIoctlGpumemFreeId = _IOWR(kKgslIocType, 0x35, KgslGpumemFreeId);
 constexpr unsigned long kIoctlGpuCommand = _IOWR(kKgslIocType, 0x4A, KgslGpuCommand);
+struct KgslReadTimestampCtxtid {  // struct kgsl_cmdstream_readtimestamp_ctxtid
+    unsigned int context_id;
+    unsigned int type;
+    unsigned int timestamp;
+};
+constexpr unsigned long kIoctlReadTimestampCtxtid = _IOWR(kKgslIocType, 0x16, KgslReadTimestampCtxtid);
+constexpr unsigned kTimestampRetired = 2;  // KGSL_TIMESTAMP_RETIRED
 constexpr unsigned kPropPwrctrl = 0x0E;
 constexpr unsigned kPropPwrConstraint = 0x12;
 constexpr unsigned kConstraintNone = 0;
 constexpr unsigned kConstraintPwrlevel = 1;
 constexpr unsigned kConstraintPwrMax = 1;
-// Turnip's context flags (SAVE_GMEM | NO_GMEM_ALLOC | PREAMBLE: the kernel wants the last two) + PWR_CONSTRAINT,
-// lowest priority (15): the one-NOP buffer must never preempt the game's work.
-constexpr unsigned kContextFlags = 0x1 | 0x2 | 0x10 | 0x800 | (15u << 12);
+// Turnip's context flags (SAVE_GMEM | NO_GMEM_ALLOC | PREAMBLE: the kernel wants the last two) + PWR_CONSTRAINT, with
+// the default priority (bits 12-15 = 0, the kernel's MEDIUM, as the game's own contexts). Up to 0.1.262 it was the
+// lowest priority (15): while the game kept the GPU busy, the dispatcher did not send that context's NOPs to the GPU
+// for seconds, and the kernel applies the constraint only when it sends a command, so MAX CLOCK did nothing exactly
+// under load. The queue then filled and GPU_COMMAND blocked ~2 s and failed with ETIMEDOUT (errno 110 in the logs),
+// with g_turbo_mtx held, which also froze the in-game Turbo switch. A one-NOP IB costs the game nothing measurable.
+constexpr unsigned kContextFlags = 0x1 | 0x2 | 0x10 | 0x800;
 constexpr unsigned kCmdbatchPwrConstraint = 0x800;
 constexpr unsigned kCmdlistIb = 0x1;
 
@@ -136,6 +147,11 @@ std::thread g_refresher;
 // Counters for the log (refresher thread only, read under the lock at mode changes).
 uint64_t g_submits CYP_GUARDED_BY(g_turbo_mtx) = 0;
 uint64_t g_submit_failures CYP_GUARDED_BY(g_turbo_mtx) = 0;
+// Refreshes skipped because the previous NOP had not retired yet (never queue a second one behind it).
+uint64_t g_submit_skipped CYP_GUARDED_BY(g_turbo_mtx) = 0;
+// Timestamp the kernel gave the last NOP; valid once one was submitted.
+unsigned g_last_ts CYP_GUARDED_BY(g_turbo_mtx) = 0;
+bool g_last_ts_valid CYP_GUARDED_BY(g_turbo_mtx) = false;
 
 std::atomic<int64_t> g_last_present_ns{0};
 // Lock-free copies for the signal-safe restore: the descriptor (never closed once open) and whether KEEP AWAKE is on.
@@ -206,21 +222,42 @@ bool create_context_locked() CYP_REQUIRES(g_turbo_mtx) {
     g_ctx = cc.drawctxt_id;
     g_bo = a.id;
     g_bo_iova = a.gpuaddr;
-    CYP_LOGI(kTag, "MAX CLOCK: KGSL context %u (lowest priority), one-NOP command buffer id %u at 0x%llx", g_ctx, g_bo,
+    CYP_LOGI(kTag, "MAX CLOCK: KGSL context %u (default priority), one-NOP command buffer id %u at 0x%llx", g_ctx, g_bo,
              (unsigned long long)g_bo_iova);
     return true;
 }
 
-// One submission of the NOP buffer on our context: the kernel applies the context's constraint with it. 0 or errno.
-int submit_nop_locked() CYP_REQUIRES(g_turbo_mtx) {
-    KgslCommandObject obj{0, g_bo_iova, 4, kCmdlistIb, g_bo};
+// One submission of the NOP buffer on a context: the kernel applies the context's constraint with it. 0 or errno;
+// *ts = the kernel's timestamp of the submission. Needs no lock (fd, context and buffer never change once created), so
+// the refresher does not hold g_turbo_mtx while the kernel may block.
+int submit_nop_raw(int fd, unsigned ctx, unsigned bo, uint64_t iova, unsigned* ts) {
+    KgslCommandObject obj{0, iova, 4, kCmdlistIb, bo};
     KgslGpuCommand gc{};
     gc.flags = kCmdbatchPwrConstraint;
     gc.cmdlist = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&obj));
     gc.cmdsize = sizeof(obj);
     gc.numcmds = 1;
-    gc.context_id = g_ctx;
-    return ioctl(g_kgsl_fd, kIoctlGpuCommand, &gc) == 0 ? 0 : errno;
+    gc.context_id = ctx;
+    if (ioctl(fd, kIoctlGpuCommand, &gc) != 0) return errno;
+    *ts = gc.timestamp;
+    return 0;
+}
+
+// True when the context's NOP with timestamp `ts` has retired (or the kernel cannot tell: then submit anyway).
+bool nop_retired(int fd, unsigned ctx, unsigned ts) {
+    KgslReadTimestampCtxtid r{ctx, kTimestampRetired, 0};
+    if (ioctl(fd, kIoctlReadTimestampCtxtid, &r) != 0) return true;
+    return static_cast<int>(r.timestamp - ts) >= 0;  // KGSL timestamps wrap: compare as the kernel does
+}
+
+int submit_nop_locked() CYP_REQUIRES(g_turbo_mtx) {
+    unsigned ts = 0;
+    const int err = submit_nop_raw(g_kgsl_fd, g_ctx, g_bo, g_bo_iova, &ts);
+    if (err == 0) {
+        g_last_ts = ts;
+        g_last_ts_valid = true;
+    }
+    return err;
 }
 
 void refresher_main() {
@@ -233,7 +270,27 @@ void refresher_main() {
             continue;
         }
         if (steady_ns() - g_last_present_ns.load(std::memory_order_relaxed) < kPresentRecentNs) {
-            if (const int err = submit_nop_locked(); err == 0) {
+            const int fd = g_kgsl_fd;
+            const unsigned ctx = g_ctx, bo = g_bo, prev_ts = g_last_ts;
+            const uint64_t iova = g_bo_iova;
+            const bool have_prev = g_last_ts_valid;
+            // The kernel calls (they may wait) run without the lock: the in-game switch must never wait for them.
+            lock.unlock();
+            int err = 0;
+            bool skipped = false;
+            unsigned ts = 0;
+            if (have_prev && !nop_retired(fd, ctx, prev_ts)) {
+                skipped = true;  // the last NOP is still queued: its constraint is still pending, add nothing
+            } else {
+                err = submit_nop_raw(fd, ctx, bo, iova, &ts);
+            }
+            lock.lock();
+            if (g_refresher_stop) break;
+            if (skipped) {
+                ++g_submit_skipped;
+            } else if (err == 0) {
+                g_last_ts = ts;
+                g_last_ts_valid = true;
                 ++g_submits;
                 consecutive_failures = 0;
             } else {
@@ -243,6 +300,7 @@ void refresher_main() {
                              strerror(err), err, (long long)kRefreshPeriod.count());
                 }
             }
+            if (g_mode != kGpuTurboMaxClock) continue;
         }
         // A notify (mode change, exit) ends the wait early; the loop head checks why.
         g_turbo_cv.wait_for(lock.std_lock(), kRefreshPeriod);
@@ -311,7 +369,9 @@ bool set_gpu_turbo(int mode) {
         CYP_LOGI(kTag, "GPU turbo: keep awake (KGSL_PROP_PWRCTRL=0: GPU never powers down, DCVS off)");
     } else {
         CYP_LOGI(kTag, "GPU turbo: off (was %s; normal power management, %llu constraint submissions so far, %llu "
-                 "failed)", mode_name(old), (unsigned long long)g_submits, (unsigned long long)g_submit_failures);
+                 "failed, %llu skipped while the previous one was queued)", mode_name(old),
+                 (unsigned long long)g_submits, (unsigned long long)g_submit_failures,
+                 (unsigned long long)g_submit_skipped);
     }
     return true;
 }
@@ -339,8 +399,9 @@ void restore_gpu_power() {
         if (g_kgsl_fd < 0) return;
         if (g_mode == kGpuTurboMaxClock) {
             set_constraint_locked(false);
-            CYP_LOGI(kTag, "GPU turbo max clock off at exit (%llu constraint submissions, %llu failed)",
-                     (unsigned long long)g_submits, (unsigned long long)g_submit_failures);
+            CYP_LOGI(kTag, "GPU turbo max clock off at exit (%llu constraint submissions, %llu failed, %llu skipped)",
+                     (unsigned long long)g_submits, (unsigned long long)g_submit_failures,
+                     (unsigned long long)g_submit_skipped);
         }
         g_mode = kGpuTurboOff;
         g_refresher_stop = true;

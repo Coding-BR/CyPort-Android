@@ -52,6 +52,9 @@ struct ShaderTranslateInfo {
     bool fallback = false;     // AIR lowering failed; out_spirv holds a constant-output stub
     std::string reason;        // lowering error when fallback == true
     std::string cache_path;    // SPIR-V disk cache entry that holds out_spirv ("" = it is not on disk)
+    // out_spirv is no longer what the cache entry holds: RelaxedPrecision decorations were added after the entry was
+    // read / stored (maybe_relax_precision). Such a module cannot be rebuilt from the entry alone.
+    bool post_processed = false;
 };
 
 // Reads the SPIR-V words of a disk cache entry (ShaderTranslateInfo::cache_path) back, e.g. for a shader dump of a

@@ -1050,12 +1050,19 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         uint64_t big_n = 0, big_bytes = 0;
         darwin_large_malloc_stats(&big_n, &big_bytes);
         CYP_LOGI(kTag, "Process memory: RSS %ld MiB (anonymous %ld, file %ld), swapped %ld MiB | shader sources "
-                 "dropped: %llu SPIR-V + %llu AIR = %.1f MiB | TLV slow path %.1f/frame (%llu blocks) | zero-filled "
-                 "large malloc %.2f/frame (%.2f MiB/frame; %llu in the run)",
+                 "dropped: %llu SPIR-V + %llu AIR = %.1f MiB; shader modules dropped %llu = %.1f MiB of SPIR-V in the "
+                 "driver, made again for a compile %llu x (%llu translated again, %llu failed) | TLV slow path "
+                 "%.1f/frame (%llu blocks) | zero-filled large malloc %.2f/frame (%.2f MiB/frame; %llu in the run)",
                  rss / 1024, anon / 1024, file / 1024, swap / 1024,
                  static_cast<unsigned long long>(g_stat_fn_spv_dropped.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_fn_air_dropped.load(std::memory_order_relaxed)),
                  static_cast<double>(g_stat_fn_src_bytes_dropped.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
+                 static_cast<unsigned long long>(g_stat_fn_modules_dropped.load(std::memory_order_relaxed)),
+                 static_cast<double>(g_stat_fn_module_bytes_dropped.load(std::memory_order_relaxed)) /
+                     (1024.0 * 1024.0),
+                 static_cast<unsigned long long>(g_stat_fn_module_rebuilds.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_fn_module_retranslated.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_fn_module_failed.load(std::memory_order_relaxed)),
                  static_cast<double>(tlv.slow_calls - s_prev_tlv) / static_cast<double>(df),
                  static_cast<unsigned long long>(tlv.blocks),
                  static_cast<double>(big_n - s_prev_big_n) / static_cast<double>(df),

@@ -48,6 +48,8 @@ object CyPortJni {
         // A/B switches of the runtime audit, phase 2 (debug mode only; 0 = every new path, no experiment):
         // the AB_LEGACY_* bits, the EXP_* bits and the reported CPU count in EXP_CPU_COUNT_SHIFT.
         abFlags: Int,
+        // Forensic GPU breadcrumbs for DEVICE_LOST hunting, every run (Debug tab switch; slower).
+        gpuBreadcrumbs: Boolean,
     ): Int
 
     /**

@@ -132,13 +132,32 @@ bool psolib_load_fn(const std::string& dir, uint64_t key, MetallibFunction& out)
 // holds them: the pipeline needs just the VkShaderModule. The SPIR-V stays on disk in the shader cache, the bitcode
 // in the PSO library (written here, at creation, instead of at the function's first pipeline); dumps read them back
 // (dump_function_locked). Shader debugging keeps both in memory.
+//
+// The VkShaderModule goes as well (2026-12-03) when the cache entry holds exactly its SPIR-V: the driver's module is
+// one more copy of the same words (Mesa keeps them in vk_shader_module::data for the module's whole life). A pipeline of
+// such a function is compiled from a module made for that compile alone (fn_module_for_compile); the module's hash,
+// which keys the driver's pipeline cache, depends only on the words, so cache hits are unchanged. Marker file
+// cyport_keep_shader_modules = every function keeps its module, as before.
 std::atomic<uint64_t> g_stat_fn_spv_dropped{0}, g_stat_fn_air_dropped{0}, g_stat_fn_src_bytes_dropped{0};
+// Modules destroyed at creation (and their SPIR-V bytes), modules made again for one compile, and such compiles that
+// found no usable cache entry and translated the PSO library's AIR again / failed.
+std::atomic<uint64_t> g_stat_fn_modules_dropped{0}, g_stat_fn_module_bytes_dropped{0};
+std::atomic<uint64_t> g_stat_fn_module_rebuilds{0}, g_stat_fn_module_retranslated{0}, g_stat_fn_module_failed{0};
 void drop_fn_sources(CypMTLFunction* fn) {
     if (!fn || fn->module == VK_NULL_HANDLE || g_debug_opts.dump_all_fallback_air || t_psolib_warmup) return;
     if (!fn->spirv.empty() && !fn->spv_cache_path.empty()) {
-        g_stat_fn_src_bytes_dropped.fetch_add(fn->spirv.size() * sizeof(uint32_t), std::memory_order_relaxed);
+        const uint64_t spv_bytes = fn->spirv.size() * sizeof(uint32_t);
+        g_stat_fn_src_bytes_dropped.fetch_add(spv_bytes, std::memory_order_relaxed);
         std::vector<uint32_t>().swap(fn->spirv);
         g_stat_fn_spv_dropped.fetch_add(1, std::memory_order_relaxed);
+        // The function is not published yet (make_function_object): nothing else can be using the module.
+        if (fn->spv_cache_exact && g_debug_opts.shader_modules_on_disk && g_vk && g_vk->device() != VK_NULL_HANDLE) {
+            vkDestroyShaderModule(g_vk->device(), fn->module, nullptr);
+            fn->module = VK_NULL_HANDLE;
+            fn->module_on_disk = true;
+            g_stat_fn_modules_dropped.fetch_add(1, std::memory_order_relaxed);
+            g_stat_fn_module_bytes_dropped.fetch_add(spv_bytes, std::memory_order_relaxed);
+        }
     }
     if (!fn->meta.bitcode.empty() && !g_debug_opts.pso_library_dir.empty()) {
         uint64_t key = 0;
@@ -152,6 +171,46 @@ void drop_fn_sources(CypMTLFunction* fn) {
             g_stat_fn_air_dropped.fetch_add(1, std::memory_order_relaxed);
         }
     }
+}
+
+// The module to compile one pipeline stage from. A function that kept its module gives that one. A function whose
+// module lives on disk (module_on_disk) gets a module made from its SPIR-V cache entry; it is added to `temp`, and the
+// caller destroys those after the pipeline is created. If the entry cannot be read back (deleted or damaged while the
+// game runs), the AIR the PSO library keeps is translated again, which also rewrites the entry. VK_NULL_HANDLE = no
+// module (the caller's existing "no shader" path). Any thread; touches nothing shared but the statistics.
+VkShaderModule fn_module_for_compile(CypMTLFunction* fn, std::vector<VkShaderModule>& temp) {
+    if (!fn) return VK_NULL_HANDLE;
+    if (fn->module != VK_NULL_HANDLE || !fn->module_on_disk) return fn->module;
+    if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    std::vector<uint32_t> words;
+    bool ok = read_cached_spirv(fn->spv_cache_path, words);
+    if (!ok && fn->lib_key && !g_debug_opts.pso_library_dir.empty()) {
+        MetallibFunction air;
+        std::string err;
+        ShaderTranslateInfo info;
+        ok = psolib_load_fn(g_debug_opts.pso_library_dir, fn->lib_key, air) &&
+             translate_air_to_spirv(air, words, err, &info) && info.fallback == fn->is_fallback;
+        if (ok) g_stat_fn_module_retranslated.fetch_add(1, std::memory_order_relaxed);
+    }
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (ok && !words.empty()) {
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smci.codeSize = words.size() * sizeof(uint32_t);
+        smci.pCode = words.data();
+        if (vkCreateShaderModule(g_vk->device(), &smci, nullptr, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
+    }
+    if (m == VK_NULL_HANDLE) {
+        if (g_stat_fn_module_failed.fetch_add(1, std::memory_order_relaxed) < 32) {
+            CYP_LOGE(kTag, "Shader module of %s (%s) cannot be made again: SPIR-V cache entry %s %s; its pipeline is "
+                     "not built (marker cyport_keep_shader_modules keeps every module in memory)",
+                     trace_fn_tag(fn).c_str(), fn_name_or(fn, "?"), fn->spv_cache_path.c_str(),
+                     ok ? "was read, vkCreateShaderModule failed" : "is unreadable and the PSO library has no AIR");
+        }
+        return VK_NULL_HANDLE;
+    }
+    temp.push_back(m);
+    g_stat_fn_module_rebuilds.fetch_add(1, std::memory_order_relaxed);
+    return m;
 }
 
 void psolib_add_state_locked(const std::string& line) {
@@ -285,7 +344,7 @@ VkPipeline compile_graphics_pipeline_for_rp(
     // The null-VS experiment (build_null_vs_spirv) takes the same pipelines and replaces both stages; its FS has no
     // inputs, since the null VS writes no varyings.
     const bool null_fs = (g_gbuffer_null_fs || g_gbuffer_null_vs) && !t_psolib_warmup && !debug_fullscreen_vs &&
-                         rasterization_enabled && fs_fn && fs_fn->module != VK_NULL_HANDLE && !fs_fn->is_fallback &&
+                         rasterization_enabled && fn_has_module(fs_fn) && !fs_fn->is_fallback &&
                          sig.color_count() >= 3 && sig.ds != VK_FORMAT_UNDEFINED &&
                          sig.color[0] == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
     const bool null_vs = null_fs && g_gbuffer_null_vs;
@@ -334,18 +393,22 @@ VkPipeline compile_graphics_pipeline_for_rp(
                          fn_tag(vs_fn));
             }
         }
-        if (!force_stub && !has_vs && vs_fn && vs_fn->module != VK_NULL_HANDLE) {
+        // The game's own stages: their modules may have to be made from the SPIR-V cache (fn_module_for_compile).
+        const VkShaderModule vs_game =
+            (!force_stub && !has_vs) ? fn_module_for_compile(vs_fn, temp_modules) : VK_NULL_HANDLE;
+        const VkShaderModule fs_game = !force_stub ? fn_module_for_compile(fs_fn, temp_modules) : VK_NULL_HANDLE;
+        if (vs_game != VK_NULL_HANDLE) {
             VkPipelineShaderStageCreateInfo s{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
             s.stage = VK_SHADER_STAGE_VERTEX_BIT;
-            s.module = vs_fn->module;
+            s.module = vs_game;
             s.pName = "main";
             stages.push_back(s);
             has_vs = true;
         }
-        if (!force_stub && fs_fn && fs_fn->module != VK_NULL_HANDLE) {
+        if (fs_game != VK_NULL_HANDLE) {
             VkPipelineShaderStageCreateInfo s{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
             s.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-            s.module = fs_fn->module;
+            s.module = fs_game;
             s.pName = "main";
             s.pNext = g_vk->wave64_stage_pnext(VK_SHADER_STAGE_FRAGMENT_BIT);  // 64-lane waves (Adreno 6xx / 7xx)
             if (null_fs) {
@@ -689,7 +752,16 @@ VkPipeline create_compute_pipeline(CypMTLFunction* fn, uint32_t x, uint32_t y, u
     VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    cpci.stage.module = fn->module;
+    // The function's module, or one made from the SPIR-V cache for this compile (fn_module_for_compile); the latter
+    // is destroyed when this function returns, after the driver statistics / IR dump below have used the pipeline.
+    struct TempModules {
+        std::vector<VkShaderModule> v;
+        ~TempModules() {
+            for (VkShaderModule m : v) vkDestroyShaderModule(g_vk->device(), m, nullptr);
+        }
+    } temp_modules;
+    cpci.stage.module = fn_module_for_compile(fn, temp_modules.v);
+    if (cpci.stage.module == VK_NULL_HANDLE) return VK_NULL_HANDLE;  // logged by fn_module_for_compile
     cpci.stage.pName = "main";
     cpci.stage.pSpecializationInfo = &spec;
     // 64-lane waves on GPUs that could run 128 (Adreno 6xx / 7xx; vk_context.hpp kTranslatorWave). compute_variant
@@ -778,7 +850,7 @@ void compute_pso_dtor(objc::ObjcObject* o) {
 // Pipeline specialised for Metal's threadsPerThreadgroup (translated shaders take WorkgroupSize from
 // SpecIds 0..2). Returns VK_NULL_HANDLE when the size is not supported by the device.
 VkPipeline compute_variant(CypMTLComputePipelineState* pso, MTLSize tg) {
-    if (!pso || !pso->fn || pso->fn->module == VK_NULL_HANDLE) return pso ? pso->pipeline : VK_NULL_HANDLE;
+    if (!pso || !fn_has_module(pso->fn)) return pso ? pso->pipeline : VK_NULL_HANDLE;
     uint32_t x = static_cast<uint32_t>(std::max<uint64_t>(1, tg.width));
     uint32_t y = static_cast<uint32_t>(std::max<uint64_t>(1, tg.height));
     uint32_t z = static_cast<uint32_t>(std::max<uint64_t>(1, tg.depth));
@@ -851,12 +923,12 @@ VkPipeline compute_variant(CypMTLComputePipelineState* pso, MTLSize tg) {
 void* dev_new_compute_pso(CypMTLDevice* dev, objc::SEL, CypMTLFunction* fn, void** error) {
     // A kernel that traces rays, asked for without a descriptor: no linked functions.
     if (fn && fn->rt_kernel) return rt::new_pipeline_state(dev, fn, nullptr, error);
-    if (!fn || fn->module == VK_NULL_HANDLE || !g_vk || g_vk->device() == VK_NULL_HANDLE || !ensure_bindless_infra()) {
+    if (!fn_has_module(fn) || !g_vk || g_vk->device() == VK_NULL_HANDLE || !ensure_bindless_infra()) {
         static std::atomic<uint32_t> s_warn{0};
         if (s_warn.fetch_add(1, std::memory_order_relaxed) < 32) {
             CYP_LOGE(kTag, "newComputePipelineState -> nil: fn=%p %s (%s); the game's dispatches with it are dropped",
                      static_cast<void*>(fn), fn ? trace_fn_tag(fn).c_str() : "-",
-                     !fn ? "no function" : fn->module == VK_NULL_HANDLE ? "no VkShaderModule" : "Vulkan not ready");
+                     !fn ? "no function" : !fn_has_module(fn) ? "no VkShaderModule" : "Vulkan not ready");
         }
         return nullptr;
     }

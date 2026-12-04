@@ -405,6 +405,7 @@ CypMTLFunction* make_function_object(const MetallibFunction& f) {
     fn_obj->is_fallback = tinfo.fallback;
     fn_obj->is_passthrough = tinfo.passthrough;
     fn_obj->spv_cache_path = tinfo.cache_path;
+    fn_obj->spv_cache_exact = !tinfo.cache_path.empty() && !tinfo.post_processed;
     fn_obj->spirv_words = static_cast<uint32_t>(fn_obj->spirv.size());
     fn_obj->air_bytes = static_cast<uint32_t>(fn_obj->meta.bitcode.size());
     set_fn_trace_tag(fn_obj);

@@ -1621,6 +1621,9 @@ GamePaths prepare_process(const RunnerConfig& cfg) {
     CYP_LOGI(kTag, "data_dir=%s", cfg.data_dir.c_str());
     CYP_LOGI(kTag, "window=%p (%ux%u), alarm=%us, run_loop_max=%ums", static_cast<void*>(cfg.window), cfg.width,
              cfg.height, cfg.alarm_seconds, cfg.run_loop_max_ms);
+    // What archive/ holds as this process lists it (case, counts, names): runs where the game opened only some
+    // archives although the launcher's check found them all (log cyport_20261203_162116).
+    darwin::log_game_archive_tree(cfg.game_root);
 
     setenv("HOME", home_dir.c_str(), 1);
     setenv("TMPDIR", tmp_dir.c_str(), 1);
@@ -1713,12 +1716,18 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     mdo.output_upscaler = cfg.output_upscaler;
     apply_ab_switches(cfg, mdo);
 
-    mdo.gpu_breadcrumbs = m.gpu_breadcrumbs;
+    mdo.gpu_breadcrumbs = cfg.gpu_breadcrumbs || m.breadcrumbs_next_run;
+    CYP_LOGI(kTag, "GPU breadcrumbs: %s", cfg.gpu_breadcrumbs ? "forensic, every run (launcher Debug switch; slower)"
+                                          : m.breadcrumbs_next_run
+                                              ? "forensic, this run only (the previous run lost the GPU device; slower)"
+                                              : "off (timestamps in 1 of 8 frames; launcher Debug -> \"GPU breadcrumbs\" "
+                                                "for DEVICE_LOST hunting)");
     mdo.gbuffer_null_fs = m.gbuffer_null_fs;
     mdo.gbuffer_null_vs = m.gbuffer_null_vs;
     mdo.heap_placement = m.heap_placement;
     mdo.heap_aliasing = m.heap_aliasing;
     mdo.texture_pool = m.texture_pool;
+    mdo.shader_modules_on_disk = m.shader_modules_on_disk;
     mdo.sync_test_sites = m.sync_test_sites;
     mdo.sync_test_serial = m.sync_test_serial;
     mdo.depth_clamp = m.depth_clamp;

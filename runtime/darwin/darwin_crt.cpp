@@ -852,7 +852,10 @@ void register_darwin_symbols(
     reg("_localeconv", &localeconv);
     reg("_abort", &std::abort);
     reg("_exit", +[](int code) {
-        CYP_LOGW("CYP_CRT", "Guest called exit(%d)", code);
+        CYP_LOGW("CYP_CRT", "Guest called exit(%d) from %p", code, __builtin_return_address(0));
+        // The logger writes from its own thread; without this the line (and the ones before it) can be lost when the
+        // process ends, and a run that the game ended itself looks like a silent kill.
+        cyport::flush_log();
         std::exit(code);
     });
     reg("_atexit", &std::atexit);
