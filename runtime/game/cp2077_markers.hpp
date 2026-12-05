@@ -26,6 +26,7 @@ struct MarkerSettings {
     bool gbuffer_null_fs = false;  // cyport_gbuffer_null_fs: G-buffer fragment shaders replaced (measurement)
     bool gbuffer_null_vs = false;  // cyport_gbuffer_null_vs: G-buffer vertex shaders replaced too (measurement)
     bool heap_placement = false;   // cyport_heap_placement: MTLHeap resources placed in the heap's blocks
+    bool heap_placement_off = false;  // the word "off" in it: not even the low-memory default (0.1.287)
     bool heap_aliasing = false;    //   ... with the word "alias": makeAliasable gives memory back to the heap
     bool texture_pool = true;      // cyport_no_texture_pool = false: one allocation per texture (P10)
     bool shader_modules_on_disk = true;  // cyport_keep_shader_modules = false: every function keeps its VkShaderModule
@@ -45,6 +46,12 @@ struct MarkerSettings {
     bool prerotate = true;          // cyport_no_prerotate = false: the compositor rotates every frame
     bool raw_galaxy = false;        // cyport_raw_galaxy: guest libGalaxy.dylib instead of the offline GOG shim
     bool turnip_gmem = false;       // cyport_turnip_gmem: Turnip chooses GMEM / sysmem itself (no TU_DEBUG sysmem)
+    uint32_t args_ring_delay = 0;   // cyport_args_ring_delay [N]: args ring chunks idle N presents before reuse (16)
+    // cyport_vk_validation: Khronos validation layer (debug APK only) with synchronization validation; the word
+    // "core" adds the core checks. Passed to the Vulkan context as CYPORT_VK_VALIDATION=sync|core.
+    std::string vk_validation;
+    // cyport_no_shader_pretranslate: no background translation of the game's whole shader caches (0.1.292).
+    bool no_shader_pretranslate = false;
 
     // --- Files in the log folder ---
     std::vector<std::string> game_args;  // cyport_game_args.txt: extra command-line arguments, one per line

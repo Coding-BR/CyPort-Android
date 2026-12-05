@@ -37,9 +37,11 @@ Budget compute() {
     if (b.game_bytes >= 10 * kGiB) {
         b.texture_mip_floor = 0;
     } else if (b.game_bytes >= 7 * kGiB) {
-        b.texture_mip_floor = 1;  // 8 GB (and an 8 GB phone on Auto, ~7.4 GiB)
+        // 8 GB (and an 8 GB phone on Auto, ~7.4 GiB): at most Low since 0.1.289 (Medium until then). The 8 GB phone
+        // simulation died entering the world with Medium-sized streaming (docs/memory-8gb.md).
+        b.texture_mip_floor = 2;
     } else if (b.game_bytes >= 5 * kGiB) {
-        b.texture_mip_floor = 2;  // 6 GB
+        b.texture_mip_floor = 3;  // 6 GB (Low until 0.1.289)
     } else {
         b.texture_mip_floor = 3;  // 4 GB
     }
@@ -70,20 +72,42 @@ void apply(const Budget& b, bool mip_floor_patched) {
              mib(b.device_bytes), mib(b.game_bytes),
              b.low_memory_mode ? "ON (below 10 GiB: resource cache 5 s, smaller caches, shorter streaming)" : "off",
              mib(b.working_set_bytes), floor_text, blas_text);
-    if (b.blas_budget_scale <= 0.0f) return;
+    if (b.blas_budget_scale <= 0.0f && !b.low_memory_mode) return;
     // The variable is a static object of the image, registered while the game's static initializers run; read at every
     // BLAS allocation (0x1045a2338, 0x1045a5270), so a write takes effect at once. cvars::set keeps the override if the
     // game writes the variable again (its settings applied).
+    //
+    // Low-memory mode also turns the game's global illumination off (docs/memory-8gb.md, log 174552): its pass
+    // (GlobalIllumination::Execute 0x1045f094c -> 0x1043baee4) makes four Private buffers of 21.7 + 21.7 + 48 + 60 =
+    // 151 MiB the first time it runs, GPU memory that cannot be swapped; an 8 GB phone died entering the world without
+    // it. Measured before: SSAO + GI together cost 4.7 ms of 61 (game-cvars). Set before the world loads, so the pass
+    // should never run and never allocate.
     const float scale = b.blas_budget_scale;
-    std::thread([scale] {
-        for (int i = 0; i < 600; ++i) {  // up to 5 minutes
-            if (cvars::ready() &&
-                cvars::set("RayTracing/BlasCache", "Budget", cvars::Type::Int, cvars::Mode::Scale, scale)) {
-                return;
+    const bool gi_off = b.low_memory_mode;
+    std::thread([scale, gi_off] {
+        bool blas_done = scale <= 0.0f, gi_done = !gi_off;
+        for (int i = 0; i < 3000 && !(blas_done && gi_done); ++i) {  // up to 5 minutes
+            if (cvars::ready()) {
+                if (!blas_done) {
+                    blas_done = cvars::set("RayTracing/BlasCache", "Budget", cvars::Type::Int, cvars::Mode::Scale, scale);
+                }
+                if (!gi_done) {
+                    gi_done = cvars::set("Developer/FeatureToggles", "GlobalIllumination", cvars::Type::Bool,
+                                         cvars::Mode::Absolute, 0.0f);
+                    if (gi_done) {
+                        cvars::set("Developer/FeatureToggles", "DistantGI", cvars::Type::Bool, cvars::Mode::Absolute,
+                                   0.0f);
+                        CYP_LOGI(kTag, "Memory budget: low-memory mode, global illumination off (its buffers are "
+                                 "151 MiB of GPU memory)");
+                    }
+                }
             }
-            usleep(500 * 1000);
+            if (!(blas_done && gi_done)) usleep(100 * 1000);
         }
-        CYP_LOGW(kTag, "Memory budget: RayTracing/BlasCache/Budget never became available; the game's budget stays");
+        if (!blas_done) {
+            CYP_LOGW(kTag, "Memory budget: RayTracing/BlasCache/Budget never became available; the game's budget stays");
+        }
+        if (!gi_done) CYP_LOGW(kTag, "Memory budget: FeatureToggles/GlobalIllumination never became available");
     }).detach();
 }
 

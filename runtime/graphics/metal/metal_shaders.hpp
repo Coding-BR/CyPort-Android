@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -301,6 +302,19 @@ constexpr uint32_t kGpuFaultStrikes = 2;
 // stay in the file and do not apply.
 std::string init_shader_disk_cache(const std::string& root_dir, const std::string& driver_tag = "system");
 void get_shader_disk_cache_stats(uint64_t& hits, uint64_t& stores);
+
+// Ahead-of-time translation (0.1.292): every vertex, fragment and compute function of the metallibs embedded in
+// `files` (the game's shader cache files, read only) is translated into the SPIR-V disk cache unless its entry is
+// already there, so the first newFunctionWithName of a shader the game has not used yet finds it on disk. Each file
+// is done once per cache variant: <cache dir>/pretranslated.txt remembers path, size, mtime and the variant suffix.
+// `stop` (may be null) ends the walk early. Call from a background thread; the cache must be initialised.
+struct PretranslateStats {
+    uint32_t files_done = 0, files_skipped = 0;  // walked now / already done in an earlier run
+    uint64_t libs = 0, functions = 0, cached = 0, translated = 0, fallbacks = 0, failed = 0, other_stages = 0;
+    uint64_t spirv_bytes = 0;
+    double seconds = 0;
+};
+PretranslateStats pretranslate_metallib_files(const std::vector<std::string>& files, const std::atomic<bool>* stop);
 // Shaders this run translates as stubs because of gpu_faults.txt (the game's picture is incomplete): shown in the
 // in-game overlay; the launcher lists the file and can reset it.
 uint32_t gpu_fault_stub_count();

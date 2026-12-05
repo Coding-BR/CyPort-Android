@@ -35,9 +35,21 @@ struct UboSlot {
     uint64_t start = 0;
     uint64_t size = 0;
 };
+// What a render encoder last pushed to set kUboSet of its recording target (push_ubo_descriptors_locked): a draw whose
+// pipeline reads the same buffers at the same offsets pushes nothing. Valid only while the encoder stays the target's
+// raster owner (every event that disturbs the target's graphics bindings clears the owner, see apply_raster_state_locked)
+// and the target's command buffer is the one it was pushed into.
+struct UboPushCache {
+    bool valid = false;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    uint32_t mask = 0;
+    VkBuffer buf[2 * kPcInlineBufs]{};
+    VkDeviceSize off[2 * kPcInlineBufs]{};
+    VkDeviceSize range[2 * kPcInlineBufs]{};
+};
 // Push statistics (Process memory line) and the warning budget of push_ubo_descriptors_locked.
 std::atomic<uint32_t> g_ubo_unknown_warn{0};
-std::atomic<uint64_t> g_stat_ubo_pushes{0}, g_stat_ubo_bindings{0}, g_stat_ubo_unknown{0};
+std::atomic<uint64_t> g_stat_ubo_unknown{0};  // pushes and bindings: kHotUboPushes / kHotUboBindings
 // Draws whose pipeline has a vertex descriptor (fixed-function vertex input) against those without one, whose vertex
 // shader reads its vertices itself (through buffer addresses, or none: full-screen passes); vertices of each. Like the
 // constant buffers that went to UBOs, address loads may be slow on Qualcomm's driver ("Vertex sources" log line).
@@ -83,6 +95,7 @@ struct CypMTLRenderCommandEncoder : objc::ObjcObject {
     uint64_t fs_buf_base[32]{};
     UboSlot vs_ubo[kPcInlineBufs]{};  // EXP kExpQcomUboCbuffers (UboSlot)
     UboSlot fs_ubo[kPcInlineBufs]{};
+    UboPushCache ubo_pushed{};  // calloc'ed: invalid
     // Vertex buffers as VkBuffer + offset, for the PSO's vertex input bindings (vkCmdBindVertexBuffers).
     VkBuffer vb_buf[32]{};
     VkDeviceSize vb_off[32]{};

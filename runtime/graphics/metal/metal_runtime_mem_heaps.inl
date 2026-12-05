@@ -101,6 +101,7 @@ struct Stats {
 
 std::atomic<bool> g_on{false};     // MetalDebugOptions::heap_placement (marker cyport_heap_placement)
 std::atomic<bool> g_alias{false};  // MetalDebugOptions::heap_aliasing (the word "alias" in that marker)
+std::atomic<bool> g_small_chunks{false};  // MetalDebugOptions::heap_small_blocks (the low-memory default)
 std::atomic<bool> g_any{false};  // something was placed: the release path and makeAliasable look resources up
 std::mutex g_mtx;                // guards everything below; taken after g_vk_cmd_mtx, never before it
 std::unordered_map<const void*, std::shared_ptr<Heap>> g_heaps;  // automatic MTLHeaps the game holds
@@ -427,7 +428,10 @@ void heap_created(const void* heap, uint64_t type, uint64_t size, uint64_t stora
     if (!g_on.load(std::memory_order_relaxed) || type != 0 || size == 0) return;
     auto h = std::make_shared<Heap>();
     h->declared = size;
-    h->chunk = std::max<VkDeviceSize>(kPage, std::min<VkDeviceSize>(kChunk, round_up(size, kPage)));
+    // 16 MiB blocks when placement is the low-memory default (docs/memory-8gb.md): 42 heaps each leave up to a block of
+    // tail free (110-147 MiB "free inside" in log 174552); a larger resource still gets a block of its own size.
+    const VkDeviceSize chunk = g_small_chunks.load(std::memory_order_relaxed) ? (16ULL << 20) : kChunk;
+    h->chunk = std::max<VkDeviceSize>(kPage, std::min<VkDeviceSize>(chunk, round_up(size, kPage)));
     h->id = s_next_id;
     h->storage = storage;
     g_heaps.emplace(heap, std::move(h));

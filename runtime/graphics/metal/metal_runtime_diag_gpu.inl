@@ -120,7 +120,10 @@ struct SubmittedBreadcrumbs {
     uint64_t frame = 0;
     std::vector<uint32_t> seqs;
 };
-std::array<SubmittedBreadcrumbs, 64> g_submit_bc;  // guarded by g_trace_mtx, indexed by submit_no
+// 512 submissions = about 11 frames at the ~45 command buffers per frame of the open world (2026-12-05: with 64,
+// a realme 8 Elite log failed its fence wait 2 submissions BEFORE the window, so nothing could be blamed). Must stay
+// well under kBcSlots breadcrumbs (~250 per frame).
+std::array<SubmittedBreadcrumbs, 512> g_submit_bc;  // guarded by g_trace_mtx, indexed by submit_no
 std::unordered_map<const void*, std::string> g_pass_trace;  // render encoder -> PSOs bound in the pass
 
 // Per-draw breadcrumbs (forensic mode, drivers with VK_AMD_buffer_marker; 2026-12-03). vkCmdFillBuffer is not allowed

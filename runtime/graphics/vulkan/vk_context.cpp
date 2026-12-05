@@ -10,8 +10,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <iterator>
+#include <mutex>
+#include <unordered_map>
 #include <string>
 #include <unordered_set>
 
@@ -68,9 +72,94 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts, const
     ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
     ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
 
+    // DIAGNOSTIC (marker cyport_vk_validation -> CYPORT_VK_VALIDATION, 2026-12-05, Adreno 830 DEVICE_LOST hunt): the
+    // Khronos validation layer, bundled only in debug APKs (tools/build_apk.py --validation-layer), with
+    // synchronization validation: hazards between passes, copies and dispatches that lack a barrier. "sync" turns the
+    // other checks off (they would flood the log about the bindless design and cost more time); "core" keeps them.
+    // Accesses through buffer device addresses (argument buffers) are invisible to it.
+    const char* val_mode = std::getenv("CYPORT_VK_VALIDATION");
+    const char* kValLayer = "VK_LAYER_KHRONOS_validation";
+    std::vector<const char*> exts_val;
+    VkValidationFeatureEnableEXT val_enable[] = {VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT};
+    VkValidationFeatureDisableEXT val_disable[] = {
+        VK_VALIDATION_FEATURE_DISABLE_CORE_CHECKS_EXT, VK_VALIDATION_FEATURE_DISABLE_SHADERS_EXT,
+        VK_VALIDATION_FEATURE_DISABLE_THREAD_SAFETY_EXT, VK_VALIDATION_FEATURE_DISABLE_API_PARAMETERS_EXT,
+        VK_VALIDATION_FEATURE_DISABLE_OBJECT_LIFETIMES_EXT};
+    VkValidationFeaturesEXT val_features{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
+    val_features.enabledValidationFeatureCount = 1;
+    val_features.pEnabledValidationFeatures = val_enable;
+    const bool val_core = val_mode && std::strcmp(val_mode, "core") == 0;
+    val_features.disabledValidationFeatureCount = val_core ? 0u : static_cast<uint32_t>(std::size(val_disable));
+    val_features.pDisabledValidationFeatures = val_disable;
+    auto setup_validation = [&](const char* label) {
+        ici.enabledLayerCount = 0;
+        ici.ppEnabledLayerNames = nullptr;
+        ici.pNext = nullptr;
+        ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
+        ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
+        validation_ = false;
+        if (!val_mode || !vkGetInstanceProcAddr) return;
+        auto enum_layers = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(
+            vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceLayerProperties"));
+        auto enum_exts = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+            vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
+        uint32_t n = 0;
+        std::vector<VkLayerProperties> layers;
+        if (enum_layers && enum_layers(&n, nullptr) == VK_SUCCESS && n) {
+            layers.resize(n);
+            enum_layers(&n, layers.data());
+            layers.resize(n);
+        }
+        std::string names;
+        bool found = false;
+        for (const auto& l : layers) {
+            names += names.empty() ? "" : ", ";
+            names += l.layerName;
+            found = found || std::strcmp(l.layerName, kValLayer) == 0;
+        }
+        if (!found) {
+            CYP_LOGE(kTag, "Validation requested (%s) but %s is not available on the %s loader (layers: %s): this APK "
+                     "has no layer inside (build with --validation-layer)", val_mode, kValLayer, label,
+                     names.empty() ? "none" : names.c_str());
+            return;
+        }
+        bool debug_utils = false;
+        if (enum_exts && enum_exts(kValLayer, &n, nullptr) == VK_SUCCESS && n) {
+            std::vector<VkExtensionProperties> le(n);
+            enum_exts(kValLayer, &n, le.data());
+            for (uint32_t i = 0; i < n; ++i) {
+                debug_utils = debug_utils || std::strcmp(le[i].extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0;
+            }
+        }
+        exts_val = inst_exts;
+        if (debug_utils) exts_val.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        exts_val.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+        ici.enabledExtensionCount = static_cast<uint32_t>(exts_val.size());
+        ici.ppEnabledExtensionNames = exts_val.data();
+        ici.enabledLayerCount = 1;
+        ici.ppEnabledLayerNames = &kValLayer;
+        ici.pNext = &val_features;
+        validation_ = debug_utils;
+        CYP_LOGW(kTag, "Validation layer %s ON (%s checks, %s loader): messages are logged as CYP_VKVAL%s", kValLayer,
+                 val_core ? "core + synchronization" : "synchronization only", label,
+                 debug_utils ? "" : " - NOT: the layer has no VK_EXT_debug_utils, it reports to logcat only");
+    };
+
     auto try_create = [&](const char* label) -> bool {
+        setup_validation(label);
         app.apiVersion = VK_API_VERSION_1_3;
         VkResult r = vkCreateInstance(&ici, nullptr, &instance_);
+        if (r != VK_SUCCESS && ici.enabledLayerCount) {
+            CYP_LOGE(kTag, "vkCreateInstance with the validation layer failed: %d; retrying without it", r);
+            setup_validation(label);  // resets the layer fields first
+            ici.enabledLayerCount = 0;
+            ici.ppEnabledLayerNames = nullptr;
+            ici.pNext = nullptr;
+            ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
+            ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
+            validation_ = false;
+            r = vkCreateInstance(&ici, nullptr, &instance_);
+        }
         if (r != VK_SUCCESS) {
             CYP_LOGW(kTag, "vkCreateInstance(api 1.3) on %s driver failed: %d, retrying api 1.1", label, r);
             app.apiVersion = VK_API_VERSION_1_1;
@@ -99,6 +188,7 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts, const
             if (custom_driver_hal_loaded()) {
                 driver_label_ = label;
                 load_vulkan_instance_functions(instance_);
+                install_validation_messenger();
                 return true;
             }
             // The loader copy found a HAL, but not through our hook: that is the system driver.
@@ -120,6 +210,7 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts, const
     if (!try_create("system")) return false;
     driver_label_ = "system";
     load_vulkan_instance_functions(instance_);
+    install_validation_messenger();
     return true;
 }
 
@@ -979,9 +1070,60 @@ void VkContext::shutdown() {
         surface_ = VK_NULL_HANDLE;
     }
     if (instance_ != VK_NULL_HANDLE) {
+        if (val_messenger_ != VK_NULL_HANDLE) {
+            if (auto destroy = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+                    vkGetInstanceProcAddr(instance_, "vkDestroyDebugUtilsMessengerEXT"))) {
+                destroy(instance_, val_messenger_, nullptr);
+            }
+            val_messenger_ = VK_NULL_HANDLE;
+        }
         vkDestroyInstance(instance_, nullptr);
         instance_ = VK_NULL_HANDLE;
     }
+}
+
+namespace {
+// Validation messages: each message id is logged in full its first 3 times, then at powers of two with its count, so
+// a hazard repeated every frame does not drown the log. Synchronization hazards are what this run is for.
+std::mutex g_val_mtx;
+std::unordered_map<int32_t, uint64_t> g_val_counts;
+VKAPI_ATTR VkBool32 VKAPI_CALL validation_message(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                                                  VkDebugUtilsMessageTypeFlagsEXT /*types*/,
+                                                  const VkDebugUtilsMessengerCallbackDataEXT* data, void* /*user*/) {
+    if (!data) return VK_FALSE;
+    uint64_t n = 0;
+    {
+        std::lock_guard lock(g_val_mtx);
+        n = ++g_val_counts[data->messageIdNumber];
+    }
+    if (n > 3 && (n & (n - 1)) != 0) return VK_FALSE;
+    const char* msg = data->pMessage ? data->pMessage : "";
+    const bool err = severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    if (err) {
+        CYP_LOGE("CYP_VKVAL", "[%s x%llu] %.1800s", data->pMessageIdName ? data->pMessageIdName : "?",
+                 static_cast<unsigned long long>(n), msg);
+    } else {
+        CYP_LOGW("CYP_VKVAL", "[%s x%llu] %.1800s", data->pMessageIdName ? data->pMessageIdName : "?",
+                 static_cast<unsigned long long>(n), msg);
+    }
+    return VK_FALSE;
+}
+}  // namespace
+
+void VkContext::install_validation_messenger() {
+    if (!validation_ || instance_ == VK_NULL_HANDLE) return;
+    auto create = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+        vkGetInstanceProcAddr(instance_, "vkCreateDebugUtilsMessengerEXT"));
+    if (!create) {
+        CYP_LOGE(kTag, "Validation: vkCreateDebugUtilsMessengerEXT missing; messages go to logcat only");
+        return;
+    }
+    VkDebugUtilsMessengerCreateInfoEXT ci{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+    ci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    ci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
+    ci.pfnUserCallback = validation_message;
+    const VkResult r = create(instance_, &ci, nullptr, &val_messenger_);
+    CYP_LOGW(kTag, "Validation messenger: %s (%d)", r == VK_SUCCESS ? "installed" : "FAILED", static_cast<int>(r));
 }
 
 bool VkContext::acquire_next_image(uint32_t& out_image_idx, VkSemaphore signal_sem, VkResult* out_result,

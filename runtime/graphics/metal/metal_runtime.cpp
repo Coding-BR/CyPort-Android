@@ -343,10 +343,12 @@ void set_debug_options(const MetalDebugOptions& opts) {
     fg_eco::g_on.store(opts.mtlfx_fg_eco, std::memory_order_relaxed);
     heapmem::g_on.store(opts.heap_placement, std::memory_order_relaxed);
     heapmem::g_alias.store(opts.heap_placement && opts.heap_aliasing, std::memory_order_relaxed);
+    heapmem::g_small_chunks.store(opts.heap_placement && opts.heap_small_blocks, std::memory_order_relaxed);
     texmem::g_on.store(opts.texture_pool, std::memory_order_relaxed);
     g_force_shader_quirks.store(opts.force_shader_quirks, std::memory_order_relaxed);
     sync_test::g_sites.store(opts.sync_test_sites, std::memory_order_relaxed);
     sync_test::g_serial.store(opts.sync_test_serial, std::memory_order_relaxed);
+    g_args_delay_frames.store(opts.args_ring_delay, std::memory_order_relaxed);
     g_depth_clamp_allowed.store(opts.depth_clamp, std::memory_order_relaxed);
     {
         // Logged at start and whenever the value changes (set_debug_options may be called again).
@@ -476,6 +478,32 @@ void set_game_fg(uint32_t engine) {
 
 
 PipelineWarmupResult warm_up_pipelines() { return warm_up_pipelines_impl(); }
+
+void start_shader_pretranslation(std::vector<std::string> files) {
+    if (files.empty()) return;
+    std::thread([files = std::move(files)] {
+        pthread_setname_np(pthread_self(), "cyp-pretrans");
+        // Lowest priority: the game's own threads (and the pipeline compiles) always go first.
+        setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 19);
+        uint64_t hits0 = 0, stores0 = 0;
+        get_shader_disk_cache_stats(hits0, stores0);
+        CYP_LOGI(kTag, "Shader pre-translation: started on %zu file(s) in the background", files.size());
+        const PretranslateStats st = pretranslate_metallib_files(files, nullptr);
+        if (st.files_done == 0 && st.files_skipped > 0) {
+            CYP_LOGI(kTag, "Shader pre-translation: nothing to do (%u file(s) done in an earlier run for this cache "
+                     "variant)", st.files_skipped);
+            return;
+        }
+        CYP_LOGI(kTag, "Shader pre-translation done in %.1f s: %u file(s) (+%u done before), %llu metallibs, %llu "
+                 "functions: %llu already cached, %llu translated now (%.1f MiB SPIR-V), %llu as stubs (fallback), %llu "
+                 "failed, %llu ray tracing parts left to their kernels",
+                 st.seconds, st.files_done, st.files_skipped, static_cast<unsigned long long>(st.libs),
+                 static_cast<unsigned long long>(st.functions), static_cast<unsigned long long>(st.cached),
+                 static_cast<unsigned long long>(st.translated), st.spirv_bytes / 1048576.0,
+                 static_cast<unsigned long long>(st.fallbacks), static_cast<unsigned long long>(st.failed),
+                 static_cast<unsigned long long>(st.other_stages));
+    }).detach();
+}
 
 namespace {
 std::atomic<int> g_startup_stage{0};

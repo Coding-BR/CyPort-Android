@@ -76,6 +76,9 @@ enum HotStat : uint32_t {
     kHotSemCreated,            // vkCreateSemaphore for presents / acquires ("Record paths")
     kHotSemReused,             // semaphores taken from the recycled list instead ("Record paths")
     kHotFencePolls,            // vkGetFenceStatus of retired command buffers / init batches ("Record paths")
+    kHotUboPushes,             // vkCmdPushDescriptorSetKHR of constant buffers as UBOs ("UBO push descriptors")
+    kHotUboBindings,           // bindings they carried
+    kHotUboSkipped,            // draws whose UBO bindings equal the encoder's last push: nothing pushed
     kHotBarrier0,              // + BarrierSite ("Barriers")
     kHotTgDirect0 = kHotBarrier0 + kHotBarrierSites,  // + bucket: direct dispatches ("Compute threadgroups")
     kHotTgIndirect0 = kHotTgDirect0 + kHotTgBuckets,  // + bucket: indirect dispatches

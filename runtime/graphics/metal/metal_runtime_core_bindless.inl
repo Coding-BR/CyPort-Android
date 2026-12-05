@@ -726,14 +726,49 @@ struct ArgsChunk {
     RetireTicket ticket{};
     bool retired = false;
     uint32_t open = 0;  // command buffers with blocks in this chunk that do not have their submission number yet
+    // Self-check (2026-12-05, Adreno 830 DEVICE_LOST hunt): the highest submission number of a command buffer that
+    // took a block here, and copies made without a reference since the cursor last came here. Checked at reuse
+    // against the GPU's completed submission, independently of the retire ticket (args_ring_check_reuse).
+    uint64_t max_seq = 0;
+    uint64_t unreferenced = 0;
 };
+// Args ring self-check counters, for the periodic "Args ring check" line (args_ring_check_stats).
+std::atomic<uint64_t> g_args_reuses{0};          // chunk reuses checked
+std::atomic<uint64_t> g_args_reuse_races{0};     // reuses while a command buffer that wrote into the chunk was not done
+std::atomic<uint64_t> g_args_unref_copies{0};    // copies without a reference (their command buffer is not tracked)
+std::atomic<uint64_t> g_args_delay_frames{0};    // cyport_args_ring_delay: extra presents before a chunk is reused
 std::vector<ArgsChunk> g_args_chunks CYP_GUARDED_BY(g_bindless_mtx);  // [0] is g_args_ring
 size_t g_args_cur CYP_GUARDED_BY(g_bindless_mtx) = 0;
 
 // A chunk the cursor left may be reused (or freed) once no command buffer holds a reference on it and its ticket is
 // ready. The reference count is checked first: the ticket fixes its submission target on its first ready check.
 bool args_chunk_idle_locked(ArgsChunk& c) CYP_REQUIRES(g_bindless_mtx) {
-    return c.retired && c.open == 0 && retire_ticket_ready(c.ticket);
+    if (!(c.retired && c.open == 0 && retire_ticket_ready(c.ticket))) return false;
+    // A/B for the Adreno 830 hunt: keep a retired chunk out of use for N more presents (cyport_args_ring_delay).
+    const uint64_t delay = g_args_delay_frames.load(std::memory_order_relaxed);
+    return delay == 0 || g_present_count.load(std::memory_order_relaxed) >= c.ticket.present + delay;
+}
+
+// Caller holds g_bindless_mtx; `c` is about to be written again. Independent of the retire ticket: every command
+// buffer that took a block in it must have completed on the GPU. A failure means queued work reads argument tables
+// that are being overwritten (garbage buffer addresses in shaders: a GPU fault on some drivers).
+void args_ring_check_reuse(ArgsChunk& c, size_t index, bool forced) CYP_REQUIRES(g_bindless_mtx) {
+    g_args_reuses.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t done = g_completed_seq.load(std::memory_order_acquire);
+    if (c.max_seq > done) {
+        const uint64_t n = g_args_reuse_races.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 16 || (n & (n - 1)) == 0) {
+            CYP_LOGE(kTag, "ARGS RING RACE (x%llu): chunk %zu is reused while command buffer #%llu that wrote into it "
+                     "has not completed (GPU completed #%llu, last submitted #%llu, ticket target #%llu, %s)",
+                     static_cast<unsigned long long>(n), index, static_cast<unsigned long long>(c.max_seq),
+                     static_cast<unsigned long long>(done),
+                     static_cast<unsigned long long>(g_last_submitted_seq.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(c.ticket.seq_target),
+                     forced ? "forced: every chunk was in flight" : "the ticket said ready");
+        }
+    }
+    c.max_seq = 0;
+    c.unreferenced = 0;
 }
 
 // Caller holds g_bindless_mtx. Moves the cursor to a chunk the GPU no longer reads. False (cursor unchanged) only when
@@ -743,6 +778,7 @@ bool args_ring_next_chunk() CYP_REQUIRES(g_bindless_mtx) {
     g_args_chunks[g_args_cur].ticket = make_retire_ticket();
     g_args_chunks[g_args_cur].retired = true;
     size_t pick = SIZE_MAX;
+    bool forced = false;
     for (size_t i = 0; i < g_args_chunks.size(); ++i) {
         if (i != g_args_cur && args_chunk_idle_locked(g_args_chunks[i])) {
             pick = i;
@@ -789,7 +825,9 @@ bool args_ring_next_chunk() CYP_REQUIRES(g_bindless_mtx) {
             g_args_chunks[g_args_cur].retired = false;  // still the cursor's chunk (full)
             return false;
         }
+        forced = true;
     }
+    args_ring_check_reuse(g_args_chunks[pick], pick, forced);  // a new chunk passes (max_seq 0)
     g_args_chunks[pick].retired = false;
     g_args_cur = pick;
     g_args_ring_cursor = 0;
@@ -886,6 +924,7 @@ void args_release_refs(CypMTLCommandBuffer* cb) CYP_EXCLUDES(g_bindless_mtx) {
         for (ArgsChunk& c : g_args_chunks) {
             if (c.buf.buffer == cb->args_refs[i] && c.open > 0) {
                 --c.open;
+                c.max_seq = std::max<uint64_t>(c.max_seq, cb->submit_seq);  // 0 when it dies uncommitted
                 break;
             }
         }
@@ -924,6 +963,15 @@ uint64_t alloc_args_ring(CypMTLCommandBuffer* target, CypMTLCommandBuffer* owner
         hot_add(kHotArgsLocks);
         std::lock_guard lock(g_bindless_mtx);
         if (!args_ring_reserve_locked(aligned, s)) return 0;
+        // A copy for a command buffer that holds no reference on the chunk: if that command buffer is numbered after
+        // the chunk's ticket target, the chunk can be reused before it runs. Counted for the self-check line.
+        ++g_args_chunks[g_args_cur].unreferenced;
+        const uint64_t n = g_args_unref_copies.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (owner && !legacy_record_paths() && (n <= 4 || (n & (n - 1)) == 0)) {
+            CYP_LOGW(kTag, "Args ring: copy of %zu bytes WITHOUT a chunk reference for a command buffer still being "
+                     "recorded (x%llu; committed=%d, references %u of %u)", size, static_cast<unsigned long long>(n),
+                     owner->committed ? 1 : 0, owner->args_ref_n, CypMTLCommandBuffer::kArgsRefs);
+        }
     }
     std::memcpy(s.host + s.off, data, size);
     if (out_buf) *out_buf = s.buffer;

@@ -403,6 +403,10 @@ private:
     void collect_display_timing_locked(int64_t now);
     // Loads the loader (custom first when configured), creates instance_. Logs every fallback.
     bool create_instance(const std::vector<const char*>& inst_exts, const VkDriverConfig* driver);
+    // Validation layer (CYPORT_VK_VALIDATION, diagnostic): its messages go to the log as CYP_VKVAL.
+    void install_validation_messenger();
+    bool validation_ = false;
+    VkDebugUtilsMessengerEXT val_messenger_ = VK_NULL_HANDLE;
 
     std::string driver_label_;
 

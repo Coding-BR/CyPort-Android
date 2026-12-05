@@ -100,6 +100,7 @@ struct MetalDebugOptions {
     // allocation and makeAliasable does nothing, as up to 0.1.176.
     bool heap_placement = false;
     bool heap_aliasing = false;
+    bool heap_small_blocks = false;  // 16 MiB heap blocks instead of 32 (the low-memory default, docs/memory-8gb.md)
     // Texture memory pool (docs/optimization-audit-5.md P10): textures up to 4 MiB the game streams in (no
     // RenderTarget / ShaderWrite usage, not from an MTLHeap) share 32 MiB memory blocks instead of one
     // vkAllocateMemory each; a freed range is zeroed on the GPU before reuse. false = the marker file
@@ -135,6 +136,9 @@ struct MetalDebugOptions {
     // Off by default.
     uint32_t sync_test_sites = 0;
     bool sync_test_serial = false;
+    // DIAGNOSTIC (marker file cyport_args_ring_delay, 2026-12-05, Adreno 830 DEVICE_LOST hunt): an args ring chunk is
+    // reused only this many presents after its retire ticket was made (0 = as soon as the GPU finished with it).
+    uint32_t args_ring_delay = 0;
     // DIAGNOSTIC (marker file cyport_no_depth_clamp, 0.1.195, black strands over trees on Turnip only):
     // setDepthClipMode:Clamp is ignored and geometry outside the depth range is clipped, as on Qualcomm's driver
     // (it has no dynamic depth clamp). Pipelines stay the same (the state is still dynamic, only its value is off).
@@ -184,6 +188,12 @@ struct PipelineWarmupResult {
 // Call after register_metal_framework() and before the game creates its first pipeline. Blocks; progress is
 // logged ("PSO warm-up: ...") every 1.5 s.
 PipelineWarmupResult warm_up_pipelines();
+
+// Ahead-of-time shader translation (0.1.292): one background thread (cyp-pretrans, nice 19) translates every function
+// of the given metallib container files (the game's shader caches, read only) into the SPIR-V disk cache, so a shader
+// the game meets for the first time costs only the driver's compile. Returns at once; each file is walked once per
+// cache variant (pretranslated.txt in the cache). Logs "Shader pre-translation: ..." when done.
+void start_shader_pretranslation(std::vector<std::string> files);
 
 // What the runtime is busy with before the game's first frame, for the launcher's on-screen note (the screen is
 // black until then, which looks like a hang during a long PSO warm-up). done / total are 0 for stages without a count.

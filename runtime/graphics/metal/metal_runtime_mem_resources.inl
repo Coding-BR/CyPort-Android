@@ -20,6 +20,9 @@ struct ImageOwner {
     uint32_t refs = 0;
     uint8_t kind = 0;              // g_img_bytes_by_kind index: 1 render target, 2 texture; 0 = not counted there
     std::vector<VkImageView> views;
+    // For the memory census (log_memory_census): what the game asked for.
+    uint32_t w = 0, h = 0, layers = 0, mips = 0, samples = 0, fmt = 0, usage = 0, type = 0;
+    uint64_t created_frame = 0;
 };
 // "GPU memory: images" split by what the game made them for (the log line's "render targets ... textures ..."):
 // [1] textures with MTLTextureUsageRenderTarget (G-buffer, shadow maps, post-processing targets), [2] the rest -
@@ -82,6 +85,15 @@ void image_owner_create(CypMTLTexture* tex, std::initializer_list<VkImageView> v
     o.suballoc = tex->vk_img.suballoc;
     o.refs = 1;
     o.kind = 0;
+    o.w = static_cast<uint32_t>(tex->width);
+    o.h = static_cast<uint32_t>(tex->height);
+    o.layers = static_cast<uint32_t>(std::max<uint64_t>(tex->depth, 1) * std::max<uint64_t>(tex->array_length, 1));
+    o.mips = static_cast<uint32_t>(tex->mipmap_level_count);
+    o.samples = static_cast<uint32_t>(tex->sample_count);
+    o.fmt = static_cast<uint32_t>(tex->mtl_pixel_format);
+    o.usage = static_cast<uint32_t>(tex->usage);
+    o.type = static_cast<uint32_t>(tex->texture_type);
+    o.created_frame = g_present_count.load(std::memory_order_relaxed);
     if (o.alloc_bytes != 0 && (o.memory != VK_NULL_HANDLE || o.suballoc != 0)) {
         o.kind = (tex->usage & 0x4 /* MTLTextureUsageRenderTarget */) ? 1 : 2;
         g_img_bytes_by_kind[o.kind].fetch_add(o.alloc_bytes, std::memory_order_relaxed);
@@ -587,6 +599,33 @@ void* mtl_copy_all_devices_obs(void** observer, void*) {
 // streaming thread) no longer writes megabytes of zeros.
 constexpr uint64_t kGpuZeroMinBytes = 1ULL << 20;
 
+// Buffers at least this large name their callers in the game (label + a "Large buffer" log line).
+constexpr uint64_t kBigBufferCallerBytes = 8ULL << 20;
+// The game's own return addresses on the current stack, innermost first (up to 6), found by walking the frame-pointer
+// chain (the Apple arm64 ABI keeps frame records; so does the NDK's arm64 code). The game is mapped at its link
+// address (slide 0), so the numbers match the binary and work/cp2077_export_labels.tsv.
+std::string game_callers() {
+    constexpr uintptr_t kGameLo = 0x100000000ULL, kGameHi = 0x100000000ULL + (256ULL << 20);
+    std::string out;
+    auto fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    int found = 0;
+    for (int depth = 0; depth < 40 && fp != 0 && found < 6; ++depth) {
+        if (fp & 0xF) break;
+        const auto* rec = reinterpret_cast<const uintptr_t*>(fp);
+        const uintptr_t next = rec[0];
+        const uintptr_t lr = rec[1] & 0x0000FFFFFFFFFFFFULL;  // no pointer authentication in this build, mask anyway
+        if (lr >= kGameLo && lr < kGameHi) {
+            char one[24];
+            std::snprintf(one, sizeof(one), "%s0x%llx", found ? "<" : "", static_cast<unsigned long long>(lr - 4));
+            out += one;
+            ++found;
+        }
+        if (next <= fp || next - fp > (4ULL << 20)) break;  // frames go up the stack, a few MiB at most
+        fp = next;
+    }
+    return found ? out : "?";
+}
+
 // `zero_from`: bytes below it are written by the caller right after creation (newBufferWithBytes:), so only the
 // rest needs zeroing.
 CypMTLBuffer* new_mtl_buffer(CypMTLDevice* dev, uint64_t len, uint64_t opts, uint64_t zero_from) {
@@ -649,8 +688,15 @@ CypMTLBuffer* new_mtl_buffer(CypMTLDevice* dev, uint64_t len, uint64_t opts, uin
                             static_cast<size_t>(len - zero_from));
             }
         }
-        register_buffer_range(buf->vk_buf.device_address, buf->vk_buf.size,
-                              "MTLBuffer(len=" + std::to_string(len) + ")", buf->vk_buf.mapped, &buf->vk_buf);
+        std::string label = "MTLBuffer(len=" + std::to_string(len) + ")";
+        if (len >= kBigBufferCallerBytes) {
+            // Who in the game asks for this much (docs/memory-8gb.md): the game's return addresses on this stack.
+            label += " from " + game_callers();
+            CYP_LOGI(kTag, "Large buffer: %.1f MiB, storage mode %u%s, %s", static_cast<double>(len) / (1 << 20),
+                     storage, wc ? " write-combined" : "", label.c_str());
+        }
+        register_buffer_range(buf->vk_buf.device_address, buf->vk_buf.size, std::move(label), buf->vk_buf.mapped,
+                              &buf->vk_buf);
         objc::set_object_dtor(buf, &mtl_buffer_dtor);  // freed (deferred) when the game releases it
         if (buf->vk_buf.buffer != VK_NULL_HANDLE) {
             g_stat_new_buffers.fetch_add(1, std::memory_order_relaxed);
@@ -1194,4 +1240,161 @@ void* tex_new_view(CypMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
 }
 void* tex_new_view_fmt(CypMTLTexture* t, objc::SEL, uint64_t fmt) {
     return tex_new_view(t, nullptr, fmt, t ? t->texture_type : 2, {}, {});
+}
+
+// Memory census (once a minute from the perf log): the largest live images and buffers, and how the images split by
+// size. What a phone with less RAM must lose has to be found here first (docs/memory-8gb.md).
+void log_memory_census() {
+    struct Img {
+        uint64_t bytes;
+        ImageOwner o;
+    };
+    std::vector<Img> imgs;
+    uint64_t rt_full = 0, rt_full_n = 0, rt_bytes = 0, tex_big = 0, tex_big_n = 0;
+    uint32_t max_w = 0, max_h = 0;
+    {
+        std::lock_guard lock(g_release_mtx);
+        imgs.reserve(g_image_owners.size());
+        for (const auto& [img, o] : g_image_owners) {
+            if (o.kind == 0 || o.alloc_bytes == 0) continue;
+            Img e{o.alloc_bytes, o};
+            e.o.views.clear();
+            imgs.push_back(std::move(e));
+            if (o.kind == 1) {
+                max_w = std::max(max_w, o.w);
+                max_h = std::max(max_h, o.h);
+            }
+        }
+    }
+    // "Full resolution" = the largest render target size seen (the game's render resolution, or the output).
+    for (const Img& e : imgs) {
+        if (e.o.kind == 1) {
+            rt_bytes += e.bytes;
+            if (e.o.w == max_w && e.o.h == max_h) {
+                rt_full += e.bytes;
+                ++rt_full_n;
+            }
+        } else if (e.bytes >= (4ULL << 20)) {
+            tex_big += e.bytes;
+            ++tex_big_n;
+        }
+    }
+    std::sort(imgs.begin(), imgs.end(), [](const Img& a, const Img& b) { return a.bytes > b.bytes; });
+    std::string top;
+    const uint64_t now = g_present_count.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < imgs.size() && i < 16; ++i) {
+        const ImageOwner& o = imgs[i].o;
+        char one[128];
+        std::snprintf(one, sizeof(one), "%s%.1f %s %ux%ux%u fmt%u mip%u%s%s age %llu",
+                      i ? "; " : "", static_cast<double>(imgs[i].bytes) / (1 << 20), o.kind == 1 ? "RT" : "tex", o.w,
+                      o.h, o.layers, o.fmt, o.mips, o.samples > 1 ? " MSAA" : "", (o.usage & 0x2) ? " W" : "",
+                      static_cast<unsigned long long>(now > o.created_frame ? now - o.created_frame : 0));
+        top += one;
+    }
+    CYP_LOGI(kTag, "Memory census, images: %zu | render targets %.0f MiB, %llu of them %ux%u (the largest size) = "
+             "%.0f MiB | textures of 4 MiB and more: %llu = %.0f MiB | largest (MiB, kind, WxHxlayers, Metal format, "
+             "mips, W = shader write, age in frames): %s",
+             imgs.size(), static_cast<double>(rt_bytes) / (1 << 20), static_cast<unsigned long long>(rt_full_n), max_w,
+             max_h, static_cast<double>(rt_full) / (1 << 20), static_cast<unsigned long long>(tex_big_n),
+             static_cast<double>(tex_big) / (1 << 20), top.c_str());
+
+    struct Buf {
+        uint64_t size;
+        std::string label;
+        bool mapped;
+    };
+    std::vector<Buf> bufs;
+    uint64_t bucket_n[4] = {}, bucket_b[4] = {};  // < 64 KiB, < 1 MiB, < 16 MiB, >= 16 MiB
+    {
+        std::lock_guard lock(g_buf_range_mtx);
+        for (const auto& [base, r] : g_buf_ranges) {
+            const int k = r.size < (64u << 10) ? 0 : r.size < (1u << 20) ? 1 : r.size < (16u << 20) ? 2 : 3;
+            ++bucket_n[k];
+            bucket_b[k] += r.size;
+            if (r.size >= (4u << 20)) bufs.push_back({r.size, r.label, r.mapped != nullptr});
+        }
+    }
+    std::sort(bufs.begin(), bufs.end(), [](const Buf& a, const Buf& b) { return a.size > b.size; });
+    std::string btop;
+    for (size_t i = 0; i < bufs.size() && i < 16; ++i) {
+        char one[224];
+        std::snprintf(one, sizeof(one), "%s%.1f%s%s%s", i ? "; " : "", static_cast<double>(bufs[i].size) / (1 << 20),
+                      bufs[i].mapped ? " mapped" : "", bufs[i].label.empty() ? "" : " ",
+                      bufs[i].label.substr(0, 140).c_str());
+        btop += one;
+    }
+    CYP_LOGI(kTag, "Memory census, buffers by size: <64 KiB %llu = %.0f MiB, <1 MiB %llu = %.0f MiB, <16 MiB %llu = "
+             "%.0f MiB, >=16 MiB %llu = %.0f MiB | largest (MiB): %s",
+             static_cast<unsigned long long>(bucket_n[0]), static_cast<double>(bucket_b[0]) / (1 << 20),
+             static_cast<unsigned long long>(bucket_n[1]), static_cast<double>(bucket_b[1]) / (1 << 20),
+             static_cast<unsigned long long>(bucket_n[2]), static_cast<double>(bucket_b[2]) / (1 << 20),
+             static_cast<unsigned long long>(bucket_n[3]), static_cast<double>(bucket_b[3]) / (1 << 20), btop.c_str());
+
+    // Resources placed in the game's MTLHeaps (P6 on): textures stream into them, so they are not in the image figures
+    // above. By heap (declared size), by kind and texture size, and by pixel format.
+    if (!heapmem::g_any.load(std::memory_order_relaxed)) return;
+    struct HeapSum {
+        double declared = 0;
+        uint64_t n = 0, bytes = 0;
+    };
+    std::map<uint32_t, HeapSum> by_heap;
+    std::map<uint64_t, std::pair<uint64_t, uint64_t>> by_fmt;  // Metal format -> (count, bytes); 1000 = buffers
+    uint64_t sz_n[5] = {}, sz_b[5] = {};                         // textures: >=2048, 1024, 512, 256, smaller
+    uint64_t rt_n = 0, rt_b = 0, buf_n = 0, buf_b = 0;
+    {
+        std::lock_guard lk(heapmem::g_mtx);
+        for (const auto& [h, p] : heapmem::g_placed) {
+            if (p.returned) continue;  // made aliasable: its range is back in the heap
+            HeapSum& hs = by_heap[p.heap ? p.heap->id : 0];
+            hs.declared = p.heap ? static_cast<double>(p.heap->declared) / (1 << 20) : 0;
+            ++hs.n;
+            hs.bytes += p.size;
+            if (p.desc.kind == 'T') {
+                auto& f = by_fmt[p.desc.fmt];
+                ++f.first;
+                f.second += p.size;
+                if (p.desc.usage & 0x4) {
+                    ++rt_n;
+                    rt_b += p.size;
+                } else {
+                    const uint32_t m = std::max(p.desc.w, p.desc.h);
+                    const int k = m >= 2048 ? 0 : m >= 1024 ? 1 : m >= 512 ? 2 : m >= 256 ? 3 : 4;
+                    ++sz_n[k];
+                    sz_b[k] += p.size;
+                }
+            } else {
+                ++buf_n;
+                buf_b += p.size;
+            }
+        }
+    }
+    std::vector<std::pair<uint32_t, HeapSum>> heaps(by_heap.begin(), by_heap.end());
+    std::sort(heaps.begin(), heaps.end(), [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+    std::string htop;
+    for (size_t i = 0; i < heaps.size() && i < 8; ++i) {
+        char one[96];
+        std::snprintf(one, sizeof(one), "%sheap %u (%.0f MiB declared): %llu = %.0f MiB", i ? "; " : "", heaps[i].first,
+                      heaps[i].second.declared, static_cast<unsigned long long>(heaps[i].second.n),
+                      static_cast<double>(heaps[i].second.bytes) / (1 << 20));
+        htop += one;
+    }
+    std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> fmts(by_fmt.begin(), by_fmt.end());
+    std::sort(fmts.begin(), fmts.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
+    std::string ftop;
+    for (size_t i = 0; i < fmts.size() && i < 8; ++i) {
+        char one[96];
+        std::snprintf(one, sizeof(one), "%s%s %llu = %.0f MiB", i ? ", " : "", mtl_pixel_format_name(fmts[i].first),
+                      static_cast<unsigned long long>(fmts[i].second.first),
+                      static_cast<double>(fmts[i].second.second) / (1 << 20));
+        ftop += one;
+    }
+    const auto mib = [](uint64_t b) { return static_cast<double>(b) / (1 << 20); };
+    CYP_LOGI(kTag, "Memory census, heaps: render targets %llu = %.0f MiB, buffers %llu = %.0f MiB, textures by largest "
+             "side >=2048 %llu = %.0f MiB, 1024 %llu = %.0f, 512 %llu = %.0f, 256 %llu = %.0f, smaller %llu = %.0f | "
+             "formats: %s | heaps: %s",
+             static_cast<unsigned long long>(rt_n), mib(rt_b), static_cast<unsigned long long>(buf_n), mib(buf_b),
+             static_cast<unsigned long long>(sz_n[0]), mib(sz_b[0]), static_cast<unsigned long long>(sz_n[1]),
+             mib(sz_b[1]), static_cast<unsigned long long>(sz_n[2]), mib(sz_b[2]),
+             static_cast<unsigned long long>(sz_n[3]), mib(sz_b[3]), static_cast<unsigned long long>(sz_n[4]),
+             mib(sz_b[4]), ftop.c_str(), htop.c_str());
 }

@@ -1451,6 +1451,11 @@ class MainActivity : Activity() {
                 "if the GPU device is lost, turn it back on.",
                 "Драйвер перестаёт проверять границы при чтении и записи текстур. Может быть быстрее на драйвере " +
                 "Qualcomm; если устройство GPU теряется, включите обратно."))
+        abToggle(CyPortJni.EXP_RAM_8GB, tr("Simulate an 8 GB phone", "Эмуляция телефона 8 ГБ"),
+            tr("At start the game process takes the RAM above an 8 GB phone's as GPU memory (it cannot be swapped) " +
+                "and keeps it; the game gets the 8 GB budgets. For memory tests on a phone with more RAM.",
+                "При запуске процесс игры занимает ОЗУ сверх телефона на 8 ГБ памятью GPU (она не уходит в swap) и " +
+                "держит её; игра получает бюджеты 8 ГБ. Для проверки памяти на телефоне, где ОЗУ больше."))
         ab.addView(ui.label(tr("CPU count told to the game", "Число ядер для игры"), top = 10))
         // "System" = the cores the game may use (all, or the "CPU cores" choice); then this phone's own count and the
         // two below it (the field holds up to 15).

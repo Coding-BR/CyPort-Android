@@ -523,6 +523,20 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
              static_cast<double>(vbc - s_vbc) / f, static_cast<double>(vbb - s_vbb) / f);
     s_vbc = vbc;
     s_vbb = vbb;
+    // UBO cbuffers (set kUboSet as push descriptors): pushes made, bindings they carried, and pushes a render encoder
+    // skipped because set kUboSet already held the same buffers in that command buffer.
+    {
+        static uint64_t s_up = 0, s_ub = 0, s_us = 0;
+        const uint64_t up = hot_sum(kHotUboPushes), ub = hot_sum(kHotUboBindings), us = hot_sum(kHotUboSkipped);
+        if (up != s_up || us != s_us) {
+            CYP_LOGI(kTag, "UBO push descriptors %.1fs per frame: %.1f pushes carrying %.1f bindings, %.1f skipped (same "
+                     "buffers)", secs, static_cast<double>(up - s_up) / f, static_cast<double>(ub - s_ub) / f,
+                     static_cast<double>(us - s_us) / f);
+        }
+        s_up = up;
+        s_ub = ub;
+        s_us = us;
+    }
     s_skip = skip;
     // "image layout" by source, and how many uploads continued on the image of the previous upload of their command
     // buffer (their transition pairs could be shared).
@@ -565,6 +579,21 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
              static_cast<double>(disp - s_disp) / f);
     s_sa = sa;
     s_disp = disp;
+    {
+        // Args ring self-check (2026-12-05): run totals; races must stay 0.
+        size_t chunks = 0;
+        {
+            std::lock_guard lock(g_bindless_mtx);
+            chunks = g_args_chunks.size();
+        }
+        CYP_LOGI(kTag, "Args ring check (run): %llu chunk reuses checked, %llu RACES (reused before the GPU finished "
+                 "a command buffer that wrote into it), %llu copies without a chunk reference | %zu chunks | reuse "
+                 "delay %llu presents",
+                 static_cast<unsigned long long>(g_args_reuses.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_args_reuse_races.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_args_unref_copies.load(std::memory_order_relaxed)), chunks,
+                 static_cast<unsigned long long>(g_args_delay_frames.load(std::memory_order_relaxed)));
+    }
 
     // Per-draw / per-dispatch CPU cost of recording (docs/runtime-audit.md R3-R6, R10; legacy_record_paths restores
     // the old paths). Shared recording locks per frame are in the "Recording lock" line.
@@ -984,6 +1013,12 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
     // creation rate is leaking.
     objc::log_object_stats(secs, df);
     {
+        // What the GPU memory is made of (log_memory_census): once a minute (every 6th window), every window when the
+        // game's heaps are placed (the low-memory mode: a world load can end the run within a minute).
+        static uint32_t s_census_tick = 0;
+        if (s_census_tick++ % 6 == 0 || heapmem::g_on.load(std::memory_order_relaxed)) log_memory_census();
+    }
+    {
         // Process memory from /proc/self/status (kB) next to what the runtime dropped or avoided: shader sources
         // released after module creation (A2) and the TLV thunk's slow-path entries (A3; the fast path is uncounted).
         long rss = -1, anon = -1, file = -1, swap = -1;
@@ -1077,8 +1112,8 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  static_cast<unsigned long long>(g_stat_fn_module_failed.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_fn_id_hits.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_fn_id_misses.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_stat_ubo_pushes.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_stat_ubo_bindings.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(hot_sum(kHotUboPushes)),
+                 static_cast<unsigned long long>(hot_sum(kHotUboBindings)),
                  static_cast<unsigned long long>(g_stat_ubo_unknown.load(std::memory_order_relaxed)),
                  static_cast<double>(tlv.slow_calls - s_prev_tlv) / static_cast<double>(df),
                  static_cast<unsigned long long>(tlv.blocks),

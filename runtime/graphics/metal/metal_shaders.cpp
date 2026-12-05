@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -10,6 +11,13 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "../../core/logger.hpp"
 #include "spirv_relaxed.hpp"
@@ -849,7 +857,8 @@ std::atomic<bool> g_sg_inactive_unsafe{false};
 std::atomic<bool> g_ubo_cbuffers{false};
 std::atomic<bool> g_clip_emulated{false};
 
-std::string disk_cache_file(const std::string& dir, const MetallibFunction& fn) {
+// The cache variant suffix of this run ("" for Turnip without developer switches), see disk_cache_file.
+std::string disk_cache_variant_suffix() {
     // "_q<mask>": 1 = no clustered subgroup operations, 2 = no u64 -> uvec2 bitcast, 8 = broadcasts never name a
     // lane that is not running (4 was a withdrawn experiment of 0.1.121), 16 = constant buffers through UBOs (0.1.272,
     // EXP bit), 32 = clip distances emulated (driver without shaderClipDistance). No suffix = none of them (Turnip).
@@ -864,9 +873,14 @@ std::string disk_cache_file(const std::string& dir, const MetallibFunction& fn) 
     int n = 0;
     if (quirks != 0) n = std::snprintf(suffix, sizeof(suffix), "_q%d", quirks);
     if (env != 0) std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_e%u", env);
+    return suffix;
+}
+
+std::string disk_cache_file(const std::string& dir, const MetallibFunction& fn) {
     char name[80];
     std::snprintf(name, sizeof(name), "/%s_%016llx%s.spv", shader_stage_tag(fn.stage),
-                  static_cast<unsigned long long>(function_key(fn, 0xcbf29ce484222325ULL)), suffix);
+                  static_cast<unsigned long long>(function_key(fn, 0xcbf29ce484222325ULL)),
+                  disk_cache_variant_suffix().c_str());
     return dir + name;
 }
 
@@ -1210,6 +1224,165 @@ bool translate_air_to_spirv(
         info.post_processed = out_spirv.size() != words_before;
     }
     return true;
+}
+
+// --- Ahead-of-time translation of the game's shader cache files ---------------------------------------------
+namespace {
+
+// A read-only view of a whole file: mmap on the device, a heap copy on the host (corpus tools).
+struct FileView {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+#if defined(_WIN32)
+    std::vector<uint8_t> buf;
+    bool open(const std::string& path) {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return false;
+        std::fseek(f, 0, SEEK_END);
+        const long n = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        buf.resize(n > 0 ? static_cast<size_t>(n) : 0);
+        const bool ok = n > 0 && std::fread(buf.data(), 1, buf.size(), f) == buf.size();
+        std::fclose(f);
+        data = buf.data();
+        size = buf.size();
+        return ok;
+    }
+#else
+    void* map = nullptr;
+    bool open(const std::string& path) {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+            ::close(fd);
+            return false;
+        }
+        void* m = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (m == MAP_FAILED) return false;
+        ::madvise(m, static_cast<size_t>(st.st_size), MADV_SEQUENTIAL);
+        map = m;
+        data = static_cast<const uint8_t*>(m);
+        size = static_cast<size_t>(st.st_size);
+        return true;
+    }
+    ~FileView() {
+        if (map) ::munmap(map, size);
+    }
+#endif
+};
+
+// "<size> <mtime>" of a file, "" when it cannot be read.
+std::string file_identity(const std::string& path) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec) return {};
+    const auto mtime = std::filesystem::last_write_time(path, ec);
+    if (ec) return {};
+    return std::to_string(size) + " " + std::to_string(static_cast<long long>(mtime.time_since_epoch().count()));
+}
+
+}  // namespace
+
+PretranslateStats pretranslate_metallib_files(const std::vector<std::string>& files, const std::atomic<bool>* stop) {
+    PretranslateStats st;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string dir = disk_cache_dir();
+    if (dir.empty()) return st;
+    const std::string done_path = dir + "/pretranslated.txt";
+    std::unordered_set<std::string> done;
+    if (FILE* f = std::fopen(done_path.c_str(), "r")) {
+        char line[1024];
+        while (std::fgets(line, sizeof(line), f)) {
+            std::string s(line);
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            if (!s.empty()) done.insert(s);
+        }
+        std::fclose(f);
+    }
+    const std::string variant = disk_cache_variant_suffix();
+    auto stopped = [stop] { return stop && stop->load(std::memory_order_relaxed); };
+    for (const std::string& path : files) {
+        if (stopped()) break;
+        const std::string id = file_identity(path);
+        if (id.empty()) continue;  // the game does not have this file
+        const std::string done_line = path + " " + id + " v" + std::to_string(kShaderCacheVersion) + variant;
+        if (done.count(done_line)) {
+            ++st.files_skipped;
+            continue;
+        }
+        FileView view;
+        if (!view.open(path)) {
+            CYP_LOGW(kTag, "Shader pre-translation: cannot read %s", path.c_str());
+            continue;
+        }
+        bool complete = true;
+        uint64_t file_fns = 0;
+        for (size_t off = 0; off + 4 <= view.size;) {
+            if (stopped()) {
+                complete = false;
+                break;
+            }
+            const void* hit = std::memchr(view.data + off, 'M', view.size - off - 3);
+            if (!hit) break;
+            off = static_cast<size_t>(static_cast<const uint8_t*>(hit) - view.data);
+            if (std::memcmp(view.data + off, "MTLB", 4) != 0) {
+                ++off;
+                continue;
+            }
+            ParsedMetallib lib;
+            std::string perr;
+            if (!parse_metallib(view.data + off, view.size - off, lib, perr)) {
+                off += 4;
+                continue;
+            }
+            ++st.libs;
+            for (const MetallibFunction& fn : lib.functions) {
+                ++st.functions;
+                ++file_fns;
+                if (fn.stage != ShaderStage::Vertex && fn.stage != ShaderStage::Fragment &&
+                    fn.stage != ShaderStage::Compute) {
+                    ++st.other_stages;  // ray tracing parts: translated inside the kernels that link them
+                    continue;
+                }
+                std::error_code ec;
+                if (std::filesystem::exists(disk_cache_file(dir, fn), ec)) {
+                    ++st.cached;
+                    continue;
+                }
+                std::vector<uint32_t> words;
+                std::string err;
+                ShaderTranslateInfo info;
+                bool ok = false;
+                try {
+                    ok = translate_air_to_spirv(fn, words, err, &info);
+                } catch (const std::exception& ex) {
+                    err = ex.what();
+                }
+                if (!ok) {
+                    ++st.failed;
+                    CYP_LOGW(kTag, "Shader pre-translation: %s:%s (%s) failed: %s", shader_stage_tag(fn.stage),
+                             shader_hash_hex(fn, 6).c_str(), fn.name.c_str(), err.c_str());
+                } else {
+                    ++(info.fallback ? st.fallbacks : st.translated);
+                    st.spirv_bytes += words.size() * 4;
+                }
+            }
+            off += 4;
+        }
+        if (complete) {
+            ++st.files_done;
+            if (FILE* f = std::fopen(done_path.c_str(), "a")) {
+                std::fprintf(f, "%s\n", done_line.c_str());
+                std::fclose(f);
+            }
+        }
+        CYP_LOGI(kTag, "Shader pre-translation: %s %s (%llu functions)", path.c_str(),
+                 complete ? "done" : "stopped", static_cast<unsigned long long>(file_fns));
+    }
+    st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return st;
 }
 
 // --- SpirvBuilder ---

@@ -371,6 +371,10 @@ def main() -> int:
     parser.add_argument("--ludashi-package", default="com.ludashi.benchmark",
                         help="Package name of the second variant (default: com.ludashi.benchmark)")
     parser.add_argument("--clean", action="store_true", help="Drop the object cache: recompile every source")
+    parser.add_argument("--validation-layer", type=Path, metavar="SO",
+                        help="DEBUG builds only: put this arm64 libVkLayer_khronos_validation.so (Khronos "
+                             "Vulkan-ValidationLayers Android release, Apache-2.0) into the APK; the marker file "
+                             "cyport_vk_validation turns it on. Never for a release.")
     args = parser.parse_args()
 
     if args.deps_only:
@@ -521,6 +525,11 @@ def main() -> int:
 
     # 5. Link APK resources/manifest via aapt2, bundle dex & .so, zipalign & sign. One compiled set of classes and
     # libraries goes into every variant: the variants differ only in the manifest (package name, label, authority).
+    if args.validation_layer:
+        if args.validation_layer.name != "libVkLayer_khronos_validation.so" or not args.validation_layer.is_file():
+            raise SystemExit(f"--validation-layer: not a libVkLayer_khronos_validation.so: {args.validation_layer}")
+        shutil.copy2(args.validation_layer, WORK / "lib" / "arm64-v8a" / args.validation_layer.name)
+        print(f"DEBUG APK: Vulkan validation layer inside ({args.validation_layer.stat().st_size >> 20} MiB)")
     native_libs = sorted((WORK / "lib" / "arm64-v8a").glob("*.so"))
     keystore = ROOT / "work" / "debug.keystore"
     if not keystore.exists():

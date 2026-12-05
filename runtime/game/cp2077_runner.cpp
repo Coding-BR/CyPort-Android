@@ -29,6 +29,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <thread>
 #include <ucontext.h>
 #include <unistd.h>
@@ -56,6 +57,9 @@
 #include "../loader/dyld_compat.hpp"
 #include "../loader/symbol_resolver.hpp"
 #include "../objc/objc_runtime.hpp"
+
+extern "C" void darwin_set_reported_memory(uint64_t bytes);  // darwin_sysctl_env.cpp
+extern "C" uint64_t darwin_reported_memory_override();       // darwin_sysctl_env.cpp: 0 = the device's RAM
 
 extern "C" void darwin_set_qos_mapping_enabled(bool enabled);  // darwin_threads.cpp
 extern "C" void darwin_set_game_services_enabled(bool enabled);  // darwin_sysctl_env.cpp
@@ -1841,8 +1845,8 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
              "(rwlock = OLD), Darwin semaphores and os_unfair_lock %s, recording paths %s, ObjC paths %s, "
              "ADPF measure %s, runtime thread priority %s, audio output %s, Vulkan dispatch %s, Private "
              "buffers %s, memory allocation %s, shader module identifiers %s | experiments: "
-             "big-core affinity %s, staged sched_yield %s, robustImageAccess off %s, CPU count "
-             "told to the game %s",
+             "big-core affinity %s, staged sched_yield %s, robustImageAccess off %s, 8 GB phone simulation %s, "
+             "CPU count told to the game %s",
              f, old_new(RunnerConfig::kAbLegacyRecordingLock), old_new(RunnerConfig::kAbLegacyRwlock),
              old_new(RunnerConfig::kAbLegacyDarwinSync), old_new(RunnerConfig::kAbLegacyRecordPaths),
              old_new(RunnerConfig::kAbLegacyObjc), old_new(RunnerConfig::kAbLegacyAdpfMeasure),
@@ -1851,7 +1855,7 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
              old_new(RunnerConfig::kAbLegacyAllocation), old_new(RunnerConfig::kAbLegacyModuleIds),
              on_off(RunnerConfig::kExpBigCoreAffinity),
              on_off(RunnerConfig::kExpStagedYield),
-             on_off(RunnerConfig::kExpNoRobustImage), cpu_text);
+             on_off(RunnerConfig::kExpNoRobustImage), on_off(RunnerConfig::kExpRam8Gb), cpu_text);
 }
 
 // Options of the Metal layer: shader dump folder, launcher switches, A/B switches, markers, the RelaxedPrecision
@@ -1879,6 +1883,16 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     mdo.gbuffer_null_vs = m.gbuffer_null_vs;
     mdo.heap_placement = m.heap_placement;
     mdo.heap_aliasing = m.heap_aliasing;
+    // docs/memory-8gb.md: below 10 GiB of game memory (an 8 GB phone on Auto, the 8/6/4 GB settings, the 8 GB phone
+    // simulation) MTLHeap placement + aliasing is on by default: -85..-170 MiB in the world, -343 MiB in the menu
+    // (log 140155). Known risk: one short black flash on a wall in that run, not explained (docs/workarounds.md).
+    if (!m.heap_placement && !m.heap_placement_off && membudget::compute().low_memory_mode) {
+        mdo.heap_placement = true;
+        mdo.heap_aliasing = true;
+        mdo.heap_small_blocks = true;
+        CYP_LOGI(kTag, "Low-memory mode: MTLHeap placement + aliasing on, 16 MiB heap blocks (marker "
+                 "cyport_heap_placement with \"off\" turns it off)");
+    }
     mdo.texture_pool = m.texture_pool;
     mdo.shader_modules_on_disk = m.shader_modules_on_disk;
     mdo.async_render_pso = m.async_render_pso;
@@ -1886,6 +1900,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     mdo.compute_precompile = m.compute_precompile;
     mdo.sync_test_sites = m.sync_test_sites;
     mdo.sync_test_serial = m.sync_test_serial;
+    mdo.args_ring_delay = m.args_ring_delay;
     mdo.depth_clamp = m.depth_clamp;
     mdo.force_shader_quirks = m.shader_quirks;
     gfx::metal::set_relaxed_precision(m.relaxed_precision, m.relaxed_shaders.c_str());
@@ -1971,6 +1986,9 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
         // 184010: 48 000 lines a second). "-all" clears the defaults first.
         ::setenv("TU_GPU_TRACEPOINT", "-all,render_pass", 1);
         start_mesa_capture("GPU trace", "MESA_GPU_TRACEFILE");
+    }
+    if (!m.vk_validation.empty()) {
+        ::setenv("CYPORT_VK_VALIDATION", m.vk_validation.c_str(), 1);  // read by VkContext::create_instance
     }
     if (!tu_debug.empty()) {
         ::setenv("TU_DEBUG", tu_debug.c_str(), 1);
@@ -2103,6 +2121,78 @@ void log_unresolved_imports(loader::SymbolResolver& resolver, TrampolinePool& tr
     });
 }
 
+// Launcher A/B experiment "Simulate an 8 GB phone" (kExpRam8Gb), for memory tests on a phone with more RAM:
+//  - the RAM above an 8 GB phone's (MemTotal ~7.4 GiB) is taken as Vulkan device memory, every page written, and kept
+//    for the life of the process. GPU memory on this SoC is ordinary RAM that cannot be swapped, so the system then
+//    has about the memory an 8 GB phone has, and the low-memory killer weighs this process with it;
+//  - when "Memory for the game" is Auto, the game is told 7.4 GiB: the budgets an 8 GB phone gets on Auto.
+constexpr uint64_t kSim8GbPhoneBytes = 7580ULL << 20;  // MemTotal of an 8 GB phone, roughly
+int64_t mono_now_ns_runner() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+void simulate_8gb_phone(gfx::vk::VkContext& vk_ctx) {
+    struct sysinfo si{};
+    const uint64_t total = sysinfo(&si) == 0 ? static_cast<uint64_t>(si.totalram) * si.mem_unit : 0;
+    if (total <= kSim8GbPhoneBytes + (256ULL << 20)) {
+        CYP_LOGI(kTag, "8 GB phone simulation: this device has %llu MiB, no balloon needed",
+                 static_cast<unsigned long long>(total >> 20));
+        return;
+    }
+    // Not simply total - 7.4 GiB: a 12 GB phone keeps far more in memory besides the game (log 182222: ~4.2 GiB of
+    // system, other apps and kernel against ~2.5-3 GiB on an 8 GB phone), so that balloon left the game ~1 GiB less than
+    // an 8 GB phone gives it. The balloon now leaves what an 8 GB phone typically has available when a game starts
+    // (MemAvailable ~3.3 GiB), and never more than the RAM difference.
+    constexpr uint64_t kSim8GbAvailableBytes = 3300ULL << 20;
+    uint64_t avail = 0;
+    if (FILE* mf = std::fopen("/proc/meminfo", "re")) {
+        char line[128];
+        while (std::fgets(line, sizeof(line), mf)) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                avail = kb << 10;
+                break;
+            }
+        }
+        std::fclose(mf);
+    }
+    uint64_t want = total - kSim8GbPhoneBytes;
+    if (avail > kSim8GbAvailableBytes) want = std::min(want, avail - kSim8GbAvailableBytes);
+    else want = 0;
+    CYP_LOGI(kTag, "8 GB phone simulation: MemAvailable now %llu MiB, balloon %llu MiB (leaves ~%llu MiB, an 8 GB "
+             "phone's usual), at most the RAM difference %llu MiB",
+             static_cast<unsigned long long>(avail >> 20), static_cast<unsigned long long>(want >> 20),
+             static_cast<unsigned long long>(kSim8GbAvailableBytes >> 20),
+             static_cast<unsigned long long>((total - kSim8GbPhoneBytes) >> 20));
+    constexpr VkDeviceSize kChunk = 256ULL << 20;
+    VkDevice dev = vk_ctx.device();
+    const uint32_t type = vk_ctx.find_memory_type(
+        ~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    const int64_t t0 = mono_now_ns_runner();
+    uint64_t got = 0;
+    const long page = sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096;
+    while (type != UINT32_MAX && got < want) {
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = std::min<VkDeviceSize>(kChunk, want - got);
+        ai.memoryTypeIndex = type;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (vkAllocateMemory(dev, &ai, nullptr, &mem) != VK_SUCCESS) break;
+        void* p = nullptr;
+        if (vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS && p) {
+            // Written, not left to the driver: memory it might commit on first touch is committed now. Kept mapped.
+            auto* bytes = static_cast<volatile uint8_t*>(p);
+            for (VkDeviceSize o = 0; o < ai.allocationSize; o += static_cast<VkDeviceSize>(page)) bytes[o] = 0xA5;
+        }
+        got += ai.allocationSize;  // never freed: the process keeps it to its end
+    }
+    CYP_LOGI(kTag, "8 GB phone simulation: device %llu MiB, %llu of %llu MiB taken as GPU memory in %.0f ms%s; the "
+             "game is told %llu MiB",
+             static_cast<unsigned long long>(total >> 20), static_cast<unsigned long long>(got >> 20),
+             static_cast<unsigned long long>(want >> 20), static_cast<double>(mono_now_ns_runner() - t0) / 1e6,
+             type == UINT32_MAX ? " (no host-visible device-local memory type)" : "",
+             static_cast<unsigned long long>(darwin_reported_memory_override() >> 20));
+}
+
 // Loads the game executable and applies everything that works on its image (verified patches, the audio mode, ObjC
 // metadata, config variables, the frame generation state log). Null when it cannot be loaded.
 loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRuntime& dyld,
@@ -2174,6 +2264,11 @@ int run_cp2077(const RunnerConfig& cfg) {
     prepare_fsr3_upscaler_option(cfg);
     const MarkerSettings markers = read_marker_settings(cfg.game_root, log_dir);
     apply_marker_switches(markers);
+    // 8 GB phone simulation: the game is told an 8 GB phone's RAM (when the setting is Auto) before anything sizes
+    // itself from it (configure_metal's low-memory defaults, the memory budget); the balloon comes after Vulkan.
+    if ((cfg.ab_flags & RunnerConfig::kExpRam8Gb) && darwin_reported_memory_override() == 0) {
+        darwin_set_reported_memory(kSim8GbPhoneBytes);
+    }
     configure_metal(cfg, markers);
     const gfx::vk::VkDriverConfig vk_driver = configure_driver(cfg, markers);
     configure_frame_generation(cfg);
@@ -2209,7 +2304,14 @@ int run_cp2077(const RunnerConfig& cfg) {
     dyld.set_before_initializers_hook([&trampolines] { trampolines.seal(); });
     register_host_symbols(resolver, dyld, paths.exe_path, vk_ctx);
     if (warm_up_pso_library(cfg)) return 0;
+    if (!markers.no_shader_pretranslate) {
+        // After the warm-up (which needs the cores) and in parallel with the game's start: every shader of the game's
+        // two shader caches goes into the SPIR-V cache, once per cache variant.
+        gfx::metal::start_shader_pretranslation({cfg.game_root + "/engine/staticshadermetal_final.cache",
+                                                 cfg.game_root + "/engine/shadermetal_final.cache"});
+    }
 
+    if (cfg.ab_flags & RunnerConfig::kExpRam8Gb) simulate_8gb_phone(vk_ctx);
     log_unresolved_imports(resolver, trampolines);
     resolver.set_export_interceptor(&bink_trace_intercept);
     install_crash_handlers(cfg.alarm_seconds);

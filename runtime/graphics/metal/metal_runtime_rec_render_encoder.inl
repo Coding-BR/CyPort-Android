@@ -546,6 +546,7 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
     VkRect2D sc{{0, 0}, ext};
     enc->cur_vp = vp;
     enc->cur_sc = sc;
+    enc->ubo_pushed.valid = false;  // nothing of this encoder is in set kUboSet yet (command buffers are pooled)
     if (parallel) {
         // Only vkCmdExecuteCommands may follow in this subpass; sub-encoders set their own dynamic state.
         cb->raster_owner = nullptr;
@@ -973,8 +974,11 @@ void resolve_draw_push_constants(CypMTLRenderCommandEncoder* enc, PushConstantsD
 // bit b = binding b; bindings 0-7 are slots 0-7 of `lo` (vertex or compute stage, addresses `lo_bda`), 8-15 those of
 // `hi` (fragment stage). Each is bound at its address rounded down to kUboAlign, as the shaders expect. A slot whose
 // buffer is unknown or not bound gets the null buffer (reads zero, like a nil pointer through the address guard).
+// `cache` (render encoders): skip the push when it would write what this encoder last pushed into `cmd`; the caller
+// clears cache->valid when it is not known what set kUboSet holds.
 void push_ubo_descriptors_locked(VkCommandBuffer cmd, VkPipelineBindPoint bp, uint32_t mask, const UboSlot* lo,
-                                 const uint64_t* lo_bda, const UboSlot* hi, const uint64_t* hi_bda) {
+                                 const uint64_t* lo_bda, const UboSlot* hi, const uint64_t* hi_bda,
+                                 UboPushCache* cache = nullptr) {
     if (mask == 0 || cmd == VK_NULL_HANDLE || !g_vk->push_descriptor_set()) return;
     VkDescriptorBufferInfo infos[2 * kPcInlineBufs];
     VkWriteDescriptorSet writes[2 * kPcInlineBufs];
@@ -1017,9 +1021,32 @@ void push_ubo_descriptors_locked(VkCommandBuffer cmd, VkPipelineBindPoint bp, ui
         ++n;
     }
     if (n == 0) return;
+    ThreadStatSlot* ts = thread_stat();
+    if (cache) {
+        bool same = cache->valid && cache->cmd == cmd && cache->mask == mask;
+        for (uint32_t i = 0; same && i < n; ++i) {
+            const uint32_t b = writes[i].dstBinding;
+            same = cache->buf[b] == infos[i].buffer && cache->off[b] == infos[i].offset &&
+                   cache->range[b] == infos[i].range;
+        }
+        if (same) {
+            ts->add(ts->hot[kHotUboSkipped], 1);
+            return;
+        }
+        cache->valid = true;
+        cache->cmd = cmd;
+        cache->mask = mask;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t b = writes[i].dstBinding;
+            cache->buf[b] = infos[i].buffer;
+            cache->off[b] = infos[i].offset;
+            cache->range[b] = infos[i].range;
+        }
+    }
     g_vk->push_descriptor_set()(cmd, bp, g_shared_pipeline_layout, kUboSet, n, writes);
-    g_stat_ubo_pushes.fetch_add(1, std::memory_order_relaxed);
-    g_stat_ubo_bindings.fetch_add(n, std::memory_order_relaxed);
+    // Per-thread counters (several recording threads push per draw; one shared atomic kept its line moving).
+    ts->add(ts->hot[kHotUboPushes], 1);
+    ts->add(ts->hot[kHotUboBindings], n);
 }
 
 void bind_graphics_push_and_desc_locked(CypMTLCommandBuffer* cb, const PushConstantsData& pc,
@@ -1030,8 +1057,12 @@ void bind_graphics_push_and_desc_locked(CypMTLCommandBuffer* cb, const PushConst
         const CypMTLFunction* vf = enc->active_pso->vertex_fn;
         const CypMTLFunction* ff = enc->active_pso->fragment_fn;
         const uint32_t mask = ((vf ? vf->ubo_mask : 0u) & 0xFFu) | ((ff ? ff->ubo_mask : 0u) & 0xFF00u);
+        // Called before apply_raster_state_locked takes the target over: another owner since the last draw (another
+        // encoder, an internal pass) may have replaced set kUboSet.
+        auto* e = const_cast<CypMTLRenderCommandEncoder*>(enc);
+        if (cb->raster_owner != enc || legacy_record_paths()) e->ubo_pushed.valid = false;
         push_ubo_descriptors_locked(cb->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask, enc->vs_ubo, pc.bufs_a,
-                                    enc->fs_ubo, pc.bufs_b);
+                                    enc->fs_ubo, pc.bufs_b, &e->ubo_pushed);
     }
     if (!cb->graphics_desc_bound) {
         vkCmdBindDescriptorSets(cb->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,

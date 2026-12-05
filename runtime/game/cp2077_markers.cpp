@@ -1,6 +1,7 @@
 #include "cp2077_markers.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unistd.h>
 
@@ -101,10 +102,17 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
     // "alias" also makes makeAliasable give their memory back to the heap. Without the file each heap resource gets
     // its own allocation, as up to 0.1.176.
     if (const std::string p = marker("cyport_heap_placement"); file_exists(p)) {
-        m.heap_placement = true;
-        m.heap_aliasing = has_word(read_words(p, 256), "alias");
-        CYP_LOGW(kTag, "%s exists: MTLHeap placement on, makeAliasable %s (experimental)", p.c_str(),
-                 m.heap_aliasing ? "gives memory back to the heap" : "does nothing (no word \"alias\")");
+        const auto words = read_words(p, 256);
+        if (has_word(words, "off")) {
+            // Since 0.1.287 placement + aliasing is the default below 10 GiB of game memory (configure_metal).
+            m.heap_placement_off = true;
+            CYP_LOGW(kTag, "%s says \"off\": MTLHeap placement stays off even in the low-memory mode", p.c_str());
+        } else {
+            m.heap_placement = true;
+            m.heap_aliasing = has_word(words, "alias");
+            CYP_LOGW(kTag, "%s exists: MTLHeap placement on, makeAliasable %s (experimental)", p.c_str(),
+                     m.heap_aliasing ? "gives memory back to the heap" : "does nothing (no word \"alias\")");
+        }
     }
     // Every texture gets its own memory allocation again (docs/optimization-audit-5.md P10).
     if (const std::string p = marker("cyport_no_texture_pool"); file_exists(p)) {
@@ -191,6 +199,26 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
     }
     // Logged by the runner, and only on Turnip (it is about TU_DEBUG).
     m.turnip_gmem = file_exists(marker("cyport_turnip_gmem"));
+    // Adreno 830 DEVICE_LOST hunt (2026-12-05): args ring chunks stay out of use N more presents (default 16).
+    if (const std::string p = marker("cyport_args_ring_delay"); file_exists(p)) {
+        const std::string words = read_words(p, 64);
+        const unsigned long n = std::strtoul(words.c_str(), nullptr, 10);
+        m.args_ring_delay = n > 0 && n <= 1000 ? static_cast<uint32_t>(n) : 16u;
+        CYP_LOGW(kTag, "%s exists: args ring chunks are reused only %u presents after they were left (diagnostic)",
+                 p.c_str(), m.args_ring_delay);
+    }
+    // Khronos validation layer with synchronization validation (debug APK with the layer inside).
+    if (const std::string p = marker("cyport_vk_validation"); file_exists(p)) {
+        const std::string words = read_words(p, 64);
+        m.vk_validation = has_word(words, "core") ? "core" : "sync";
+        CYP_LOGW(kTag, "%s exists: Vulkan validation layer requested (%s checks; slow, diagnostic)", p.c_str(),
+                 m.vk_validation.c_str());
+    }
+    if (const std::string p = marker("cyport_no_shader_pretranslate"); file_exists(p)) {
+        m.no_shader_pretranslate = true;
+        CYP_LOGW(kTag, "%s exists: the game's shader caches are not translated ahead of time (shaders are translated "
+                 "when the game first asks for them)", p.c_str());
+    }
 
     if (!log_dir.empty()) {
         m.game_args = read_game_args(log_dir + "/cyport_game_args.txt");
