@@ -73,7 +73,8 @@ object CyPortJni {
     const val EXP_BC_DECODE = 0x8000  // 0.1.278-0.1.281 test switch; since 0.1.282 the GPU decode runs only when the driver lacks BC (Mali), bit ignored
     const val EXP_NO_ROBUST_IMAGE = 0x100000  // 0.1.280: robustImageAccess left off (Qualcomm driver fps test)
     const val EXP_RAM_8GB = 0x200000  // 0.1.285: behave like an 8 GB phone (GPU memory balloon + 8 GB budgets)
-    const val EXP_CPU_COUNT_SHIFT = 16  // 4 bits: CPU count told to the game, 0 = the system's
+    const val EXP_ARGS_RING_DELAY = 0x400000  // 0.1.294: args ring chunks idle 16 presents (Adreno 830 A/B)
+    const val EXP_CPU_COUNT_SHIFT = 16 // 4 bits: CPU count told to the game, 0 = the system's
     const val EXP_CPU_COUNT_MASK = 0xF shl EXP_CPU_COUNT_SHIFT
 
     @JvmStatic

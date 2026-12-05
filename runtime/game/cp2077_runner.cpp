@@ -1901,6 +1901,12 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     mdo.sync_test_sites = m.sync_test_sites;
     mdo.sync_test_serial = m.sync_test_serial;
     mdo.args_ring_delay = m.args_ring_delay;
+    // The launcher's Debug A/B switch does the same as the marker file (default 16 presents); the file's N wins.
+    if (mdo.args_ring_delay == 0 && (cfg.ab_flags & RunnerConfig::kExpArgsRingDelay) != 0) {
+        mdo.args_ring_delay = 16;
+        CYP_LOGW(kTag, "Args ring delay: chunks stay idle %u presents before reuse (launcher A/B switch)",
+                 mdo.args_ring_delay);
+    }
     mdo.depth_clamp = m.depth_clamp;
     mdo.force_shader_quirks = m.shader_quirks;
     gfx::metal::set_relaxed_precision(m.relaxed_precision, m.relaxed_shaders.c_str());

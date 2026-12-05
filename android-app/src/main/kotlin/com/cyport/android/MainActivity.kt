@@ -1456,6 +1456,11 @@ class MainActivity : Activity() {
                 "and keeps it; the game gets the 8 GB budgets. For memory tests on a phone with more RAM.",
                 "При запуске процесс игры занимает ОЗУ сверх телефона на 8 ГБ памятью GPU (она не уходит в swap) и " +
                 "держит её; игра получает бюджеты 8 ГБ. Для проверки памяти на телефоне, где ОЗУ больше."))
+        abToggle(CyPortJni.EXP_ARGS_RING_DELAY, tr("Args ring delay (Adreno 830 test)", "Задержка кольца аргументов (тест Adreno 830)"),
+            tr("A used block of the argument ring waits 16 more frames before it is reused. For the second test run " +
+                "on Adreno 830 phones that lose the GPU device; slightly more memory.",
+                "Использованный блок кольца аргументов ждёт ещё 16 кадров, прежде чем снова пойти в дело. Для " +
+                "второго тестового запуска на телефонах с Adreno 830, где теряется устройство GPU; чуть больше памяти."))
         ab.addView(ui.label(tr("CPU count told to the game", "Число ядер для игры"), top = 10))
         // "System" = the cores the game may use (all, or the "CPU cores" choice); then this phone's own count and the
         // two below it (the field holds up to 15).
