@@ -1461,6 +1461,12 @@ class MainActivity : Activity() {
                 "on Adreno 830 phones that lose the GPU device; slightly more memory.",
                 "Использованный блок кольца аргументов ждёт ещё 16 кадров, прежде чем снова пойти в дело. Для " +
                 "второго тестового запуска на телефонах с Adreno 830, где теряется устройство GPU; чуть больше памяти."))
+        abToggle(CyPortJni.EXP_TURNIP_AUTO, tr("Turnip: GMEM allowed", "Turnip: разрешить GMEM"),
+            tr("Turnip drivers only. Turnip picks GMEM or sysmem for each render pass itself instead of always sysmem. " +
+                "May show single dark objects for a frame on some drivers. For the Adreno 830 crash test.",
+                "Только для драйверов Turnip. Turnip сам выбирает GMEM или sysmem для каждого прохода вместо " +
+                "постоянного sysmem. На некоторых драйверах возможны тёмные объекты на один кадр. Для теста " +
+                "вылетов на Adreno 830."))
         ab.addView(ui.label(tr("CPU count told to the game", "Число ядер для игры"), top = 10))
         // "System" = the cores the game may use (all, or the "CPU cores" choice); then this phone's own count and the
         // two below it (the field holds up to 15).

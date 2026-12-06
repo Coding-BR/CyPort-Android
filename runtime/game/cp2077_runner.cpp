@@ -1973,9 +1973,10 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
         const bool turnip = !cfg.vk_driver_lib.empty() &&
                             (drv.find("freedreno") != std::string::npos || drv.find("turnip") != std::string::npos);
         if (turnip && !tu_mode) {
-            if (m.turnip_gmem) {
-                CYP_LOGW(kTag, "%s/cyport_turnip_gmem exists: Turnip picks GMEM or sysmem per render pass itself "
-                         "(single-frame dark objects in GMEM on v27 A8xx, docs/workarounds.md)", m.marker_dir.c_str());
+            if (m.turnip_gmem || (cfg.ab_flags & RunnerConfig::kExpTurnipAuto) != 0) {
+                CYP_LOGW(kTag, "Turnip picks GMEM or sysmem per render pass itself (%s; single-frame dark objects in "
+                         "GMEM on v27 A8xx, docs/workarounds.md)",
+                         m.turnip_gmem ? "marker cyport_turnip_gmem" : "launcher A/B switch");
             } else {
                 tu_debug += tu_debug.empty() ? "sysmem" : ",sysmem";
                 CYP_LOGI(kTag, "Turnip: render passes in sysmem (TU_DEBUG +sysmem): its GMEM path leaves single-frame "
