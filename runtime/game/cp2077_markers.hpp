@@ -47,6 +47,12 @@ struct MarkerSettings {
     bool raw_galaxy = false;        // cyport_raw_galaxy: guest libGalaxy.dylib instead of the offline GOG shim
     bool turnip_gmem = false;       // cyport_turnip_gmem: Turnip chooses GMEM / sysmem itself (no TU_DEBUG sysmem)
     uint32_t args_ring_delay = 0;   // cyport_args_ring_delay [N]: args ring chunks idle N presents before reuse (16)
+    // cyport_split_indexed_draws (Mesa issue 17166, Adreno 830 + Turnip hang): 0 = no file (the runtime decides by
+    // GPU and driver), 1 = "off", 2 = forced on, 3 = forced on without a barrier ("nowait"); threshold 0 = 6144.
+    uint32_t split_indexed_draws = 0;
+    uint32_t split_indexed_threshold = 0;
+    bool mali_rt = false;           // cyport_mali_rt: ray query on ARM Mali too (off there by default, unverified)
+    bool mali_draw_records = true;  // false = cyport_no_mali_draw_records (Mali forensic runs: no CPU draw records)
     // cyport_vk_validation: Khronos validation layer (debug APK only) with synchronization validation; the word
     // "core" adds the core checks. Passed to the Vulkan context as CYPORT_VK_VALIDATION=sync|core.
     std::string vk_validation;

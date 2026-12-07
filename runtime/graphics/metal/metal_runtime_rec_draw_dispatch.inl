@@ -13,7 +13,7 @@ void draw_breadcrumb_locked(CypMTLRenderCommandEncoder* enc, const char* kind, u
                             uint32_t ib_type_bytes) {
     if (!g_draw_bc_on || !enc->cmd_buf || !bc_wanted(enc->cmd_buf)) return;
     const PFN_vkCmdWriteBufferMarkerAMD mark = g_vk->write_buffer_marker();
-    if (!mark) return;
+    if (!mark && !g_draw_bc_record_only) return;  // Mali: records without the GPU marker (g_draw_bc_record_only)
     uint32_t seq = g_draw_bc_seq.fetch_add(1, std::memory_order_relaxed) + 1;
     if (seq == 0) seq = g_draw_bc_seq.fetch_add(1, std::memory_order_relaxed) + 1;  // 0 means "never written"
     DrawBcInfo info;
@@ -46,8 +46,10 @@ void draw_breadcrumb_locked(CypMTLRenderCommandEncoder* enc, const char* kind, u
         std::lock_guard lock(g_draw_bc_mtx);
         (*g_draw_bc_info)[seq % kDrawBcSlots] = std::move(info);
     }
-    mark(enc->rec->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_draw_bc_buf.buffer,
-         static_cast<VkDeviceSize>(seq % kDrawBcSlots) * 4, seq);
+    if (mark) {
+        mark(enc->rec->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_draw_bc_buf.buffer,
+             static_cast<VkDeviceSize>(seq % kDrawBcSlots) * 4, seq);
+    }
     if (!enc->bc_draws) enc->bc_draws = new std::vector<uint32_t>();
     enc->bc_draws->push_back(seq);
 }
@@ -127,6 +129,51 @@ void enc_draw_primitives_impl(
 void enc_draw_primitives(CypMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, uint64_t vstart, uint64_t vcount) {
     enc_draw_primitives_impl(enc, prim, vstart, vcount, 1, 0);
 }
+// Mesa issue 17166 (indexed_draw_split.hpp): a direct indexed draw above g_split_threshold indices, recorded as chunks
+// of the same index buffer binding (firstIndex advances; vertexOffset, instanceCount and firstInstance unchanged).
+// With g_split_wait an execution-only barrier VERTEX_SHADER -> VERTEX_SHADER separates the chunks (the render pass's
+// self-dependency kSplitSelfDep makes it legal; Turnip emits it as CP_WAIT_FOR_IDLE before the next draw). An instanced
+// draw is cut chunk-major: every instance of chunk 0, then of chunk 1, ... -- the same primitives, but their order
+// across instances differs from the whole draw (counted as kHotSplitInstanced). Strips with primitive restart (every
+// Metal strip) are not cut: a cut could split a primitive and the restart indices are only in GPU memory.
+void draw_indexed_split_locked(CypMTLRenderCommandEncoder* enc, uint64_t prim, bool no_raster, uint32_t count,
+                               uint32_t inst, int32_t base_vertex, uint32_t base_inst) {
+    VkCommandBuffer cmd = enc->rec->cmd;
+    bool restart = false;
+    const draw_split::Topology topo = draw_topology(prim, no_raster, &restart);
+    const draw_split::Plan p = draw_split::plan(topo, restart, count, g_split_threshold);
+    if (p.kind != draw_split::Kind::Split) {
+        hot_add(kHotSplitKept);
+        static std::atomic<uint32_t> s_kept_log{0};
+        if (s_kept_log.fetch_add(1, std::memory_order_relaxed) < 5) {
+            CYP_LOGW(kTag, "Indexed draw split: draw of %u indices x %u instances left WHOLE (%s, MTLPrimitiveType %llu) "
+                     "-- it may still hang Adreno 830", count, inst,
+                     p.kind == draw_split::Kind::KeptRestart ? "strip with primitive restart" : "topology not handled",
+                     static_cast<unsigned long long>(prim));
+        }
+        vkCmdDrawIndexed(cmd, count, inst, 0, base_vertex, base_inst);
+        return;
+    }
+    const bool wait = g_split_wait;
+    bool first = true;
+    draw_split::for_each_chunk(p, count, [&](uint32_t start, uint32_t n) {
+        if (!first && wait) {
+            vkCmdPipelineBarrier(cmd, kSplitWaitStages, kSplitWaitStages, 0, 0, nullptr, 0, nullptr, 0, nullptr);
+        }
+        first = false;
+        vkCmdDrawIndexed(cmd, n, inst, start, base_vertex, base_inst);
+    });
+    hot_add(kHotSplitDraws);
+    hot_add(kHotSplitChunks, p.chunks);
+    if (wait) hot_add(kHotSplitBarriers, p.chunks - 1);
+    if (inst > 1) hot_add(kHotSplitInstanced);
+    static std::atomic<uint32_t> s_log{0};
+    if (s_log.fetch_add(1, std::memory_order_relaxed) < 5) {
+        CYP_LOGI(kTag, "Indexed draw split: %u indices x %u instances (MTLPrimitiveType %llu%s) -> %u chunks of %u%s",
+                 count, inst, static_cast<unsigned long long>(prim), no_raster ? ", no rasterization" : "", p.chunks,
+                 p.step, wait ? " with a vertex-stage barrier between them" : ", no barrier");
+    }
+}
 void enc_draw_indexed_impl(
     CypMTLRenderCommandEncoder* enc,
     uint64_t prim,
@@ -153,13 +200,20 @@ void enc_draw_indexed_impl(
         if (ready) {
             bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
         }
-        if (!cmd_set_primitive_type(enc->rec, prim, enc->active_pso && !enc->active_pso->rasterization_enabled)) return;
+        const bool no_raster = enc->active_pso && !enc->active_pso->rasterization_enabled;
+        if (!cmd_set_primitive_type(enc->rec, prim, no_raster)) return;
         apply_raster_state_locked(enc);
         bind_index_buffer_locked(enc, idx_buf->vk_buf.buffer, idx_off, vk_it);
         bind_vertex_buffers_locked(enc);
-        vkCmdDrawIndexed(enc->rec->cmd, static_cast<uint32_t>(idx_count),
-                         static_cast<uint32_t>(std::max<uint64_t>(1, inst_count)),
-                         0, static_cast<int32_t>(base_vertex), static_cast<uint32_t>(base_inst));
+        if (__builtin_expect(g_split_threshold != 0 && idx_count > g_split_threshold, 0)) {
+            draw_indexed_split_locked(enc, prim, no_raster, static_cast<uint32_t>(idx_count),
+                                      static_cast<uint32_t>(std::max<uint64_t>(1, inst_count)),
+                                      static_cast<int32_t>(base_vertex), static_cast<uint32_t>(base_inst));
+        } else {
+            vkCmdDrawIndexed(enc->rec->cmd, static_cast<uint32_t>(idx_count),
+                             static_cast<uint32_t>(std::max<uint64_t>(1, inst_count)),
+                             0, static_cast<int32_t>(base_vertex), static_cast<uint32_t>(base_inst));
+        }
         draw_breadcrumb_locked(enc, "drawIndexed", idx_count, std::max<uint64_t>(1, inst_count), base_vertex, 0, idx_buf,
                                idx_off, vk_it == VK_INDEX_TYPE_UINT16 ? 2u : 4u);
     }

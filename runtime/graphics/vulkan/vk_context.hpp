@@ -113,6 +113,8 @@ public:
     // VK_KHR_ray_query. Set before init(). What the driver offers is logged either way; supports_ray_query() says
     // whether the device really got them.
     void set_ray_query_requested(bool on) { ray_query_requested_ = on; }
+    // ARM Mali only: ray query stays off there unless this is set (marker cyport_mali_rt; unverified on Mali).
+    void set_mali_ray_query(bool on) { mali_ray_query_ = on; }
     bool supports_ray_query() const { return has_ray_query_; }
     // minAccelerationStructureScratchOffsetAlignment of the device (1 when ray queries are off).
     uint32_t accel_scratch_alignment() const { return accel_scratch_align_; }
@@ -469,6 +471,7 @@ private:
     bool has_buffer_marker_ = false;
     PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker_ = nullptr;
     bool ray_query_requested_ = false;
+    bool mali_ray_query_ = false;
     bool has_ray_query_ = false;
     uint32_t accel_scratch_align_ = 1;
     bool driver_is_turnip_ = false;

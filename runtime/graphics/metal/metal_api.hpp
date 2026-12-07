@@ -139,6 +139,16 @@ struct MetalDebugOptions {
     // DIAGNOSTIC (marker file cyport_args_ring_delay, 2026-12-05, Adreno 830 DEVICE_LOST hunt): an args ring chunk is
     // reused only this many presents after its retire ticket was made (0 = as soon as the GPU finished with it).
     uint32_t args_ring_delay = 0;
+    // Workaround for Mesa issue 17166 (Adreno 830 + Turnip: a large direct indexed draw hangs the GPU, "RBBM: GPC
+    // error"): marker file cyport_split_indexed_draws (Cp2077Markers::split_indexed_draws). 0 = decided at
+    // register_metal_framework by the GPU and driver (indexed_draw_split.hpp, draw_split::decide), 1 = off, 2 = forced
+    // on with a barrier between chunks, 3 = forced on without it. Threshold in indices, 0 = 6144.
+    uint32_t split_indexed_draws = 0;
+    uint32_t split_indexed_threshold = 0;
+    // ARM Mali only: forensic runs (GPU breadcrumbs) record each draw's buffer arguments on the CPU (Mali has no
+    // VK_AMD_buffer_marker), so a DEVICE_LOST fault pointer found in game memory can be traced to the draws that were
+    // given it. false = marker file cyport_no_mali_draw_records.
+    bool mali_draw_records = true;
     // DIAGNOSTIC (marker file cyport_no_depth_clamp, 0.1.195, black strands over trees on Turnip only):
     // setDepthClipMode:Clamp is ignored and geometry outside the depth range is clipped, as on Qualcomm's driver
     // (it has no dynamic depth clamp). Pipelines stay the same (the state is still dynamic, only its value is off).

@@ -497,6 +497,25 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
         s_clamp = clamp;
     }
     {
+        // Mesa issue 17166 workaround (init_indexed_draw_split): only while it is on.
+        static uint64_t s_sd = 0, s_sc = 0, s_sb = 0, s_sk = 0, s_si = 0;
+        const uint64_t sd = hot_sum(kHotSplitDraws), sc = hot_sum(kHotSplitChunks), sb = hot_sum(kHotSplitBarriers);
+        const uint64_t sk = hot_sum(kHotSplitKept), si = hot_sum(kHotSplitInstanced);
+        if (g_split_threshold != 0) {
+            CYP_LOGI(kTag, "Indexed draw split %.1fs: %llu draws above %u indices split into %llu chunks, %llu barriers "
+                     "between chunks, %llu of them instanced | left whole: %llu | total since start: %llu split, %llu "
+                     "whole", secs, static_cast<unsigned long long>(sd - s_sd), g_split_threshold,
+                     static_cast<unsigned long long>(sc - s_sc), static_cast<unsigned long long>(sb - s_sb),
+                     static_cast<unsigned long long>(si - s_si), static_cast<unsigned long long>(sk - s_sk),
+                     static_cast<unsigned long long>(sd), static_cast<unsigned long long>(sk));
+        }
+        s_sd = sd;
+        s_sc = sc;
+        s_sb = sb;
+        s_sk = sk;
+        s_si = si;
+    }
+    {
         static uint64_t s_w = 0, s_we = 0, s_pw = 0, s_ps = 0;
         const uint64_t w = ev_order::g_waits.load(std::memory_order_relaxed);
         const uint64_t we = ev_order::g_waits_early.load(std::memory_order_relaxed);

@@ -356,6 +356,11 @@ VkRenderPass compat_render_pass(const RtSignature& sig) {
     rpci.pAttachments = atts.data();
     rpci.subpassCount = 1;
     rpci.pSubpasses = &sub;
+    // The same self-dependency as the game's render passes when indexed draw chunks are separated by barriers.
+    if (g_split_wait) {
+        rpci.dependencyCount = 1;
+        rpci.pDependencies = &kSplitSelfDep;
+    }
     VkRenderPass rp = VK_NULL_HANDLE;
     if (vkCreateRenderPass(g_vk->device(), &rpci, nullptr, &rp) != VK_SUCCESS) rp = VK_NULL_HANDLE;
     g_compat_rps.emplace(key, rp);

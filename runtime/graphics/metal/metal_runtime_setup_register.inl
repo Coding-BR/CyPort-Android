@@ -6,6 +6,8 @@
 
 void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* vk_ctx) {
     g_vk = vk_ctx;
+    // Before any render pass exists: with barriers between chunks every render pass carries a self-dependency.
+    init_indexed_draw_split(g_debug_opts);
     if (g_vk && g_debug_opts.perf_diagnostics) install_vk_call_accounting();
     log_format_capabilities();
     storage_write_selftest();

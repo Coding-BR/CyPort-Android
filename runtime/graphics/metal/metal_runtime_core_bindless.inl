@@ -384,7 +384,15 @@ bool ensure_bindless_infra() {
         }
         // Per-draw breadcrumbs (metal_runtime_diag_gpu.inl): forensic runs on drivers with VK_AMD_buffer_marker.
         if (g_bc_forensic) {
-            if (!g_vk->write_buffer_marker()) {
+            if (!g_vk->write_buffer_marker() && device::gpu_vendor_id() == 0x13B5 && g_debug_opts.mali_draw_records) {
+                // ARM Mali (metal_runtime_diag_gpu.inl, g_draw_bc_record_only): CPU records only.
+                g_draw_bc_info = new std::vector<DrawBcInfo>(kDrawBcSlots);
+                g_draw_bc_on = true;
+                g_draw_bc_record_only = true;
+                CYP_LOGI(kTag, "Per-draw records: on, CPU only (ARM Mali has no VK_AMD_buffer_marker, %u slots): a "
+                               "DEVICE_LOST report lists the suspect pass's pipelines and the draws whose buffers held a "
+                               "bad pointer (marker cyport_no_mali_draw_records turns this off)", kDrawBcSlots);
+            } else if (!g_vk->write_buffer_marker()) {
                 CYP_LOGI(kTag, "Per-draw GPU breadcrumbs: unavailable (the driver has no VK_AMD_buffer_marker): a "
                                "DEVICE_LOST report names the render pass, not the draw");
             } else if (!g_vk->create_buffer(kDrawBcSlots * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,

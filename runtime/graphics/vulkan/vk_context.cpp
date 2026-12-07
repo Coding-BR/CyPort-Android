@@ -685,7 +685,16 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // setting decides whether it traces). Known risk: Turnip v27.0.0-20261123-A8xx hangs for ~10 s in every structure
     // build above 8192 leaves (tools/qgl_probe/turnip_rt_checks.py, docs/workarounds.md item 23). Up to 0.1.230 a
     // driver self-test in its own process could keep such a build out; it was unused since 0.1.199 and is gone.
-    if (rt_usable && ray_query_requested_) {
+    // ARM Mali (0.1.298, ported from Machlator): off unless the marker cyport_mali_rt asks for it. Unverified on Mali:
+    // 0.1.283 on Mali-G720 / G615 created ~100 ray tracing pipelines whose functionHandleWithFunction handles were
+    // id 0, and both Mali runs lost the device (translation faults) with ray query enabled. Without the extensions the
+    // game sees no ray tracing support and keeps its rasterised paths. Other vendors: unchanged.
+    const bool mali_rt_blocked = props.vendorID == 0x13B5 && !mali_ray_query_;
+    if (rt_usable && ray_query_requested_ && mali_rt_blocked) {
+        CYP_LOGW(kTag, "Ray query: ARM Mali -> NOT enabled (ray tracing on Mali is unverified; marker file "
+                       "cyport_mali_rt turns it on)");
+    }
+    if (rt_usable && ray_query_requested_ && !mali_rt_blocked) {
         en_as.accelerationStructure = VK_TRUE;
         en_rq.rayQuery = VK_TRUE;
         en_as.pNext = &en_rq;

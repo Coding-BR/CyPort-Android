@@ -207,6 +207,37 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         CYP_LOGW(kTag, "%s exists: args ring chunks are reused only %u presents after they were left (diagnostic)",
                  p.c_str(), m.args_ring_delay);
     }
+    // Workaround for Mesa issue 17166 (0.1.298): large direct indexed draws hang Adreno 830 on Turnip. Without the
+    // file the runtime turns the split on by itself on exactly that GPU and driver (draw_split::decide). Empty file =
+    // on for any GPU (with a barrier between chunks); "nowait" = on without the barrier; "off" = off everywhere; a
+    // number = the chunk size in indices.
+    if (const std::string p = marker("cyport_split_indexed_draws"); file_exists(p)) {
+        const std::string words = read_words(p, 128);
+        const size_t digit = words.find_first_of("0123456789");
+        if (digit != std::string::npos) {
+            const unsigned long n = std::strtoul(words.c_str() + digit, nullptr, 10);
+            m.split_indexed_threshold = n <= (1ul << 30) ? static_cast<uint32_t>(n) : (1u << 30);
+        }
+        m.split_indexed_draws = has_word(words, "off") ? 1u : has_word(words, "nowait") ? 3u : 2u;
+        CYP_LOGW(kTag, "%s exists: splitting of large indexed draws %s, threshold %s%u", p.c_str(),
+                 m.split_indexed_draws == 1   ? "OFF"
+                 : m.split_indexed_draws == 3 ? "forced ON without a barrier between chunks"
+                                              : "forced ON with a barrier between chunks",
+                 m.split_indexed_threshold ? "" : "default ",
+                 m.split_indexed_threshold ? m.split_indexed_threshold : 6144u);
+    }
+    // ARM Mali only (the runtime ignores both on other GPUs). Ray tracing is unverified on Mali and off there unless
+    // this file exists.
+    if (const std::string p = marker("cyport_mali_rt"); file_exists(p)) {
+        m.mali_rt = true;
+        CYP_LOGW(kTag, "%s exists: ray query is enabled on ARM Mali too (unverified there)", p.c_str());
+    }
+    // Forensic runs on Mali record every draw's buffer arguments (CPU only; Mali has no VK_AMD_buffer_marker), so a
+    // DEVICE_LOST fault address can be traced to the draw that was given the bad pointer. This file turns that off.
+    if (const std::string p = marker("cyport_no_mali_draw_records"); file_exists(p)) {
+        m.mali_draw_records = false;
+        CYP_LOGW(kTag, "%s exists: no per-draw records on ARM Mali in forensic runs", p.c_str());
+    }
     // Khronos validation layer with synchronization validation (debug APK with the layer inside).
     if (const std::string p = marker("cyport_vk_validation"); file_exists(p)) {
         const std::string words = read_words(p, 64);

@@ -727,7 +727,8 @@ void scan_buffers_for_fault_pointers(std::vector<uint64_t> addrs) {
     if (addrs.empty()) return;
     constexpr uint64_t kWindow = 0x10000;
     const uint64_t lo_all = addrs.front() > kWindow ? addrs.front() - kWindow : 0, hi_all = addrs.back();
-    std::lock_guard lock(g_buf_range_mtx);
+    std::vector<uint64_t> hit_addrs;  // GPU addresses of the hits, for name_draws_holding (after the lock)
+    std::unique_lock lock(g_buf_range_mtx);
     uint32_t hits = 0;
     uint64_t scanned = 0;
     for (const auto& [base, r] : g_buf_ranges) {
@@ -751,6 +752,7 @@ void scan_buffers_for_fault_pointers(std::vector<uint64_t> addrs) {
                              static_cast<unsigned long long>(a - v), r.label.c_str(), static_cast<unsigned long long>(base),
                              static_cast<unsigned long long>(i * 8), qw(-2), qw(-1), qw(0), qw(1), qw(2));
                     ++hits;
+                    if (hit_addrs.size() < 8) hit_addrs.push_back(base + i * 8);
                     break;
                 }
             }
@@ -759,6 +761,12 @@ void scan_buffers_for_fault_pointers(std::vector<uint64_t> addrs) {
     CYP_LOGE("CYP_MTL", "  fault-pointer scan: %u hit(s) in %llu MiB of mapped buffers%s", hits,
              static_cast<unsigned long long>(scanned >> 20),
              hits ? "" : " (the pointer was computed by a shader or lives in GPU-only memory)");
+    lock.unlock();  // name_draws_holding takes g_draw_bc_mtx (dump_pass_draws nests g_buf_range_mtx inside it)
+    if (!hit_addrs.empty() && g_draw_bc_info && g_draw_bc_record_only) {  // Mali only (no Adreno change)
+        CYP_LOGE("CYP_MTL", "  draws given those bad pointers (newest per-draw records whose bound buffers hold them; "
+                 "+offset = the argument-buffer field):");
+        for (uint64_t h : hit_addrs) name_draws_holding(h);
+    }
 }
 
 VkDescriptorSetLayout g_bindless_set_layout = VK_NULL_HANDLE;
@@ -912,6 +920,73 @@ bool cmd_set_primitive_type(CypMTLCommandBuffer* cb, uint64_t prim, bool no_rast
         cb->cur_prim_restart = static_cast<int32_t>(restart);
     }
     return true;
+}
+
+// The topology and restart cmd_set_primitive_type gives a draw (or the pipeline's, without dynamic topology: strips
+// are then drawn as lists), for draw_split::plan.
+inline draw_split::Topology draw_topology(uint64_t prim, bool no_raster, bool* restart) {
+    if (no_raster) {
+        *restart = false;
+        return draw_split::Topology::PointList;
+    }
+    const bool strip = prim == 4 && g_dyn_topology;
+    *restart = strip;  // Metal always restarts strips (cmd_set_primitive_type)
+    return strip ? draw_split::Topology::TriangleStrip : draw_split::Topology::TriangleList;
+}
+
+// Mesa issue 17166 (indexed_draw_split.hpp): direct indexed draws above g_split_threshold indices are recorded as
+// chunks (0 = off). g_split_wait: an execution barrier VERTEX_SHADER -> VERTEX_SHADER between chunks, which Turnip
+// records as CP_WAIT_FOR_IDLE (tu_barrier: a barrier whose source stage is not earlier than its destination stage sets
+// TU_CMD_FLAG_WAIT_FOR_IDLE). Legal inside the pass because every game render pass (begin_render_pass) and every
+// pipeline-compatibility render pass (compat_render_pass) then declares the self-dependency kSplitSelfDep. Both are
+// fixed before the first render pass is created (init_indexed_draw_split, from register_metal_framework).
+uint32_t g_split_threshold = 0;
+bool g_split_wait = false;
+constexpr VkPipelineStageFlags kSplitWaitStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+// Subpass 0 -> subpass 0, execution only (no access masks), not BY_REGION: vertex-stage source and destination are
+// not framebuffer-space stages, and the source is not logically later than the destination (VUID 00867 / 02285).
+constexpr VkSubpassDependency kSplitSelfDep{0, 0, kSplitWaitStages, kSplitWaitStages, 0, 0, 0};
+
+void init_indexed_draw_split(const MetalDebugOptions& opts) {
+    uint32_t driver_version = 0;
+    char driver_info[VK_MAX_DRIVER_INFO_SIZE] = "?";
+    bool turnip = false;
+    if (g_vk) {
+        VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &drv;
+        vkGetPhysicalDeviceProperties2(g_vk->physical_device(), &p2);
+        driver_version = p2.properties.driverVersion;
+        std::snprintf(driver_info, sizeof(driver_info), "%s", drv.driverInfo);
+        turnip = g_vk->is_mesa_turnip();
+    }
+    const auto marker = opts.split_indexed_draws == 1   ? draw_split::Marker::Off
+                        : opts.split_indexed_draws >= 2 ? draw_split::Marker::On
+                                                        : draw_split::Marker::Absent;
+    const uint32_t model = device::gpu_model_code();
+    const draw_split::Decision d =
+        draw_split::decide(marker, opts.split_indexed_draws == 3, turnip, model, driver_version);
+    uint32_t threshold = opts.split_indexed_threshold ? opts.split_indexed_threshold : draw_split::kDefaultThreshold;
+    threshold = std::max(threshold, draw_split::kMinThreshold);
+    g_split_threshold = d.mode == draw_split::Mode::Off ? 0 : threshold;
+    g_split_wait = d.mode == draw_split::Mode::SplitWait;
+    char fixed[48];
+    if (draw_split::kTurnipFixedVersion == UINT32_MAX) {
+        std::snprintf(fixed, sizeof(fixed), "none yet (every version)");
+    } else {
+        std::snprintf(fixed, sizeof(fixed), "Mesa %u.%u.%u", VK_API_VERSION_MAJOR(draw_split::kTurnipFixedVersion),
+                      VK_API_VERSION_MINOR(draw_split::kTurnipFixedVersion),
+                      VK_API_VERSION_PATCH(draw_split::kTurnipFixedVersion));
+    }
+    CYP_LOGI(kTag, "Indexed draw split (Mesa issue 17166, Adreno 830 + Turnip GPU hang): %s -- %s | GPU model 0x%x, "
+             "Turnip %s, driverVersion %u.%u.%u (0x%08x, info '%s'), first fixed Turnip: %s | threshold %u indices%s",
+             d.mode == draw_split::Mode::Off     ? "OFF"
+             : d.mode == draw_split::Mode::Split ? "ON, chunks WITHOUT a wait between them"
+                                                 : "ON, chunks with a vertex-stage barrier (wait for idle) between them",
+             d.why, model, turnip ? "yes" : "no", VK_API_VERSION_MAJOR(driver_version),
+             VK_API_VERSION_MINOR(driver_version), VK_API_VERSION_PATCH(driver_version), driver_version, driver_info,
+             fixed, threshold,
+             g_split_wait ? "; render passes declare a vertex-stage self-dependency" : "");
 }
 
 // Persistent pipeline cache: saved in the background once enough new pipelines were compiled.

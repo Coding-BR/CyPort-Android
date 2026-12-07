@@ -1901,6 +1901,9 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     mdo.sync_test_sites = m.sync_test_sites;
     mdo.sync_test_serial = m.sync_test_serial;
     mdo.args_ring_delay = m.args_ring_delay;
+    mdo.split_indexed_draws = m.split_indexed_draws;  // logged by the Metal layer once the GPU is known
+    mdo.split_indexed_threshold = m.split_indexed_threshold;
+    mdo.mali_draw_records = m.mali_draw_records;  // ARM Mali only (ensure_bindless_infra)
     // The launcher's Debug A/B switch does the same as the marker file (default 16 presents); the file's N wins.
     if (mdo.args_ring_delay == 0 && (cfg.ab_flags & RunnerConfig::kExpArgsRingDelay) != 0) {
         mdo.args_ring_delay = 16;
@@ -2047,6 +2050,7 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     // Two or three presents per game frame, each image held until the display took it.
     if (gfx::framegen::armed()) vk_ctx.set_extra_swapchain_images(2);
     vk_ctx.set_ray_query_requested(ray_query_requested);
+    vk_ctx.set_mali_ray_query(m.mali_rt);  // ARM Mali: ray query stays off without cyport_mali_rt (VkContext::init)
     vk_ctx.set_prerotate(m.prerotate);
     vk_ctx.set_present_unlocked(gfx::metal::present_unlocked_requested());  // in-game setting, sent before the start
     // docs/runtime-audit.md M1/M3: buffers and images in the GPU allocator's blocks (A/B bit: own allocations + P10).

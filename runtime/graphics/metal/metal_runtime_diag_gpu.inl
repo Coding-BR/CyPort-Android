@@ -138,6 +138,13 @@ std::unordered_map<const void*, std::string> g_pass_trace;  // render encoder ->
 // tile, so a landed marker would only mean "done in some tile".
 constexpr uint32_t kDrawBcSlots = 65536;
 bool g_draw_bc_on = false;  // set with g_draw_bc_buf (ensure_bindless_infra): forensic mode + VK_AMD_buffer_marker
+// ARM Mali (no VK_AMD_buffer_marker; 0.1.298, ported from Machlator): forensic runs still record every draw's DrawBcInfo
+// on the CPU, without the GPU marker (g_draw_bc_buf stays empty, so dump_pass_draws cannot tell finished draws). What it
+// gives: a DEVICE_LOST fault address that the fault-pointer scan finds in game memory is traced to the recorded draws
+// whose bound buffers held it (name_draws_holding). Mediatek Mali-G615, 0.1.283 (log 20261207_123449):
+// TRANSLATION_FAULT at 0x1100000000 = a qword stored in the game's 40 MiB argument-buffer ring, but nothing said which
+// draw / shader read it. Off with the marker cyport_no_mali_draw_records.
+bool g_draw_bc_record_only = false;
 vk::VkAllocatedBuffer g_draw_bc_buf{};
 std::atomic<uint32_t> g_draw_bc_seq{0};
 struct DrawBcBuf {
@@ -875,9 +882,65 @@ std::string breadcrumb_stage_tag(const std::string& tok, const char* stage) {
 // follows seconds later sees a window of newer submissions that never started and must not blame those.
 std::atomic<bool> g_bc_hang_dumped{false};
 
+// DEVICE_LOST, after the fault-pointer scan (scan_buffers_for_fault_pointers): `hit` is the GPU address of a qword in
+// game memory that holds the faulting pointer. Names the newest recorded draws (per-draw records: g_draw_bc_record_only
+// on Mali) whose bound vertex / fragment buffer covered `hit` within kWindow bytes from the address the shader got: the
+// shader of such a draw read that buffer, and `+offset` is the field it read the pointer from (an argument buffer
+// slot). Argument-buffer rings are reused, so only the newest users can have read the value that is there now. Caller
+// holds no lock (takes g_draw_bc_mtx).
+void name_draws_holding(uint64_t hit) {
+    if (!g_draw_bc_info) return;
+    constexpr uint64_t kWindow = 0x1000;
+    struct Match {
+        uint32_t seq;
+        uint8_t stage, slot;
+        uint64_t off;
+    };
+    std::vector<Match> m;
+    std::lock_guard dlock(g_draw_bc_mtx);
+    const uint32_t issued = g_draw_bc_seq.load(std::memory_order_relaxed);
+    for (uint32_t k = 0; k < kDrawBcSlots && k < issued; ++k) {
+        const uint32_t s = issued - k;  // newest first
+        const DrawBcInfo& in = (*g_draw_bc_info)[s % kDrawBcSlots];
+        for (const DrawBcBuf& b : in.bufs) {
+            if (b.addr && hit >= b.addr && hit - b.addr < kWindow) m.push_back({s, b.stage, b.slot, hit - b.addr});
+        }
+        if (m.size() >= 4) break;
+    }
+    if (m.empty()) {
+        CYP_LOGE("CYP_MTL", "    0x%llx: no recorded draw (last %u) was given a buffer covering it",
+                 static_cast<unsigned long long>(hit), std::min(issued, kDrawBcSlots));
+        return;
+    }
+    for (const Match& x : m) {
+        const DrawBcInfo& in = (*g_draw_bc_info)[x.seq % kDrawBcSlots];
+        CYP_LOGE("CYP_MTL", "    0x%llx = %s buffer(%u) +0x%llx of draw #%u (frame %llu, %u draws before the newest): %s",
+                 static_cast<unsigned long long>(hit), x.stage ? "fragment" : "vertex", x.slot,
+                 static_cast<unsigned long long>(x.off), x.seq, static_cast<unsigned long long>(in.frame),
+                 issued - x.seq, in.desc.c_str());
+    }
+}
+
 // Per-draw breadcrumbs of the suspect render pass `pass_seq` (caller holds g_trace_mtx): which draw did not finish,
 // and the buffers that draw and the next one were given.
 void dump_pass_draws(uint32_t pass_seq) {
+    if (g_draw_bc_record_only && g_draw_bc_info) {
+        // Mali: no GPU marker, so no "first unfinished draw"; list how many draws the pass had and its distinct draw
+        // descriptions (pipelines), so name_draws_holding's results can be matched to this pass.
+        const std::vector<uint32_t>& draws = g_bc_pass_draws[pass_seq % kBcSlots];
+        CYP_LOGE("CYP_MTL", "  per-draw records of #%u (CPU only, no GPU marker on this driver): %zu draws", pass_seq,
+                 draws.size());
+        std::lock_guard dlock(g_draw_bc_mtx);
+        std::vector<std::string> seen;
+        for (size_t k = 0; k < draws.size() && seen.size() < 24; ++k) {
+            const DrawBcInfo& in = (*g_draw_bc_info)[draws[k] % kDrawBcSlots];
+            const std::string key = in.desc.substr(0, in.desc.find(" count="));
+            if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+            seen.push_back(key);
+            CYP_LOGE("CYP_MTL", "    draw %zu (#%u): %s", k + 1, draws[k], in.desc.c_str());
+        }
+        return;
+    }
     if (!g_draw_bc_on || !g_draw_bc_buf.mapped || !g_draw_bc_info) return;
     const std::vector<uint32_t>& draws = g_bc_pass_draws[pass_seq % kBcSlots];
     if (draws.empty()) {

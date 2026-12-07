@@ -79,6 +79,11 @@ enum HotStat : uint32_t {
     kHotUboPushes,             // vkCmdPushDescriptorSetKHR of constant buffers as UBOs ("UBO push descriptors")
     kHotUboBindings,           // bindings they carried
     kHotUboSkipped,            // draws whose UBO bindings equal the encoder's last push: nothing pushed
+    kHotSplitDraws,            // indexed draws cut into chunks ("Indexed draw split", Mesa issue 17166)
+    kHotSplitChunks,           // vkCmdDrawIndexed calls they became
+    kHotSplitBarriers,         // barriers recorded between chunks
+    kHotSplitKept,             // draws above the threshold left whole (primitive restart / patch list)
+    kHotSplitInstanced,        // split draws with more than one instance (chunk-major order, see the draw)
     kHotBarrier0,              // + BarrierSite ("Barriers")
     kHotTgDirect0 = kHotBarrier0 + kHotBarrierSites,  // + bucket: direct dispatches ("Compute threadgroups")
     kHotTgIndirect0 = kHotTgDirect0 + kHotTgBuckets,  // + bucket: indirect dispatches

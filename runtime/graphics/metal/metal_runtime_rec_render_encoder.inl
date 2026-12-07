@@ -356,7 +356,8 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
     // do not cover pass->pass LOAD chains or render-to-texture->sample.
     constexpr VkPipelineStageFlags kDsStages =
         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    VkSubpassDependency deps[2]{};
+    VkSubpassDependency deps[3]{};
+    deps[2] = kSplitSelfDep;  // used only with g_split_wait (barriers between indexed draw chunks)
     deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     deps[0].dstSubpass = 0;
     // Vertex shaders write too (storage buffers): an earlier pass's vertex-shader writes are a source, and data
@@ -393,7 +394,7 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
     rpci.pAttachments = ads.data();
     rpci.subpassCount = 1;
     rpci.pSubpasses = &sub;
-    rpci.dependencyCount = 2;
+    rpci.dependencyCount = g_split_wait ? 3u : 2u;
     rpci.pDependencies = deps;
     // Both regular render targets and swapchain targets use the render pass / framebuffer caches.
     // Swapchain framebuffers are purged from g_fb_cache in purge_swapchain_fb_cache_locked() before

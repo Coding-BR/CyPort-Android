@@ -1,5 +1,6 @@
 #include "metal_api.hpp"
 #include "metal_shaders.hpp"
+#include "indexed_draw_split.hpp"
 
 #include <algorithm>
 #include <array>
