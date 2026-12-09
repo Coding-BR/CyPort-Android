@@ -3,12 +3,12 @@ package com.cyport.android
 import android.content.Context
 
 /**
- * Interface language of the launcher and the in-game panel: English unless the player picked Russian in the
- * launcher ("Language" on the Settings tab). Texts are written where they are used, as tr("English", "Русский"):
- * one place to read both, no resource ids to keep in step.
+ * Interface language of the launcher and in-game CyPort panel: English unless the player picked Russian in the
+ * launcher. This does not select Cyberpunk's own language; that is GameLanguage and is passed to the runtime.
+ * Texts are written where they are used, as tr("English", "Русский"): one place to read both, no resource ids to keep in step.
  *
- * Each process (launcher, ":game") calls [load] when it starts; the in-game panel is built after that, so it shows
- * the language the launcher had when the game was started.
+ * Each process (launcher, ":game") calls [load] when it starts; the in-game CyPort panel is built after that, so it
+ * shows the interface language the launcher had when the game was started.
  */
 object L10n {
     private const val KEY_LANGUAGE = "ui_language"  // "en" (default) or "ru"

@@ -49,6 +49,8 @@ object CyPortJni {
         abFlags: Int,
         // Forensic GPU breadcrumbs for DEVICE_LOST hunting, every run (Debug tab switch; slower).
         gpuBreadcrumbs: Boolean,
+        // Preferred macOS locale exposed to the game through CFLocaleCopyPreferredLanguages.
+        gameLocale: String,
     ): Int
 
     /**

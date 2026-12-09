@@ -82,6 +82,11 @@ long first starts while shaders compile, and heat.
   (Steam), for LSFG frame generation. Choose it on the launcher's **GRAPHICS** tab. It is copied into the app's
   private storage and never leaves the phone. The game's MetalFX frame generation works without it.
 - Vulkan driver packages (Mesa Turnip builds in the adrenotools `.zip` format), installed on the **GRAPHICS** tab.
+- Game language is selected independently on the **SYSTEM** tab. At launch the app updates only Cyberpunk's saved
+  `OnScreen` and `Subtitles` language values, preserving the other game settings, and exposes the same locale through
+  CoreFoundation. The EN/RU buttons change only the CyPort interface and overlay. Portuguese text requires the official
+  `lang_pt_text.archive`; Portuguese voice requires `lang_pt_voice.archive` and remains on the currently selected
+  voice language when that pack is absent.
 
 ## Install and run
 

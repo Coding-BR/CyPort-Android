@@ -87,6 +87,7 @@ class MainActivity : Activity() {
     private var renderHeight = GameActivity.DEFAULT_RENDER_HEIGHT
     private var alarmSec = 0
     private var driverId = DriverStore.SYSTEM_ID
+    private var gameLanguage = GameLanguage.EN_US
     private val tuFlags = mutableSetOf<String>()
     private var tuAutotune = ""
     private var ir3Debug = ""
@@ -210,6 +211,7 @@ class MainActivity : Activity() {
         ).third
         alarmSec = when (p.getInt(LogStorage.KEY_ALARM_SEC, 0)) { 30 -> 30; 15 -> 15; else -> 0 }
         driverId = p.getString(LogStorage.KEY_VK_DRIVER, DriverStore.SYSTEM_ID) ?: DriverStore.SYSTEM_ID
+        gameLanguage = GameLanguage.sanitize(p.getString(GameLanguage.PREF_KEY, GameLanguage.EN_US))
         tuFlags.clear()
         tuFlags += TuDebugFlags.parse(p.getString(LogStorage.KEY_TU_DEBUG, "") ?: "")
         tuAutotune = (p.getString(LogStorage.KEY_TU_AUTOTUNE, "") ?: "")
@@ -256,6 +258,7 @@ class MainActivity : Activity() {
             .putBoolean(LogStorage.KEY_SHADER_DEBUG, shaderDebug)
             .putInt(LogStorage.KEY_RENDER_HEIGHT, renderHeight)
             .putString(LogStorage.KEY_VK_DRIVER, driverId)
+            .putString(GameLanguage.PREF_KEY, gameLanguage)
             .putBoolean(LogStorage.KEY_PERF_DIAG, perfDiag)
             .putBoolean(LogStorage.KEY_GPU_BREADCRUMBS, gpuBreadcrumbs)
             .putBoolean(LogStorage.KEY_PSO_WARMUP, psoWarmup)
@@ -331,8 +334,8 @@ class MainActivity : Activity() {
                 typeface = Cyber.MONO_BOLD
                 setPadding(0, 0, 0, dp(4))
             })
-            // Interface language: the active one is lit; tapping the other saves the settings and rebuilds the
-            // activity in that language (the game process reads the choice at its next start).
+            // Interface language only: the active one is lit; tapping the other rebuilds the launcher and the
+            // in-game CyPort overlay. The actual game's locale is selected separately on SYSTEM.
             addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
             listOf(false to "EN", true to "RU").forEach { (ru, code) ->
                 addView(TextView(this@MainActivity).apply {
@@ -1107,8 +1110,33 @@ class MainActivity : Activity() {
             "Логи пишутся в папку игры, подпапка logs."), Cyber.MUTED, 11f))
         col.addView(game, ui.panelLp())
 
+        val language = ui.panel(Cyber.CYAN)
+        language.addView(ui.header("03", tr("Game language", "Язык игры"), "LOCALIZATION"))
+        language.addView(ui.label(tr("Cyberpunk text + subtitles; applies on next launch", "Текст и субтитры Cyberpunk; применится при следующем запуске"), top = 0))
+        val (gameLanguageChoices, _) = ui.segmented(
+            GameLanguage.labels,
+            GameLanguage.index(gameLanguage),
+            Cyber.CYAN,
+        ) { index ->
+            gameLanguage = GameLanguage.locales[index]
+            savePrefs()
+            Toast.makeText(this, tr("Game language applies on the next launch", "Язык игры применится при следующем запуске"), Toast.LENGTH_SHORT).show()
+        }
+        language.addView(gameLanguageChoices)
+        language.addView(ui.body(
+            tr("This is separate from the EN/RU buttons at the top, which only change CyPort's interface and overlay. " +
+                "CyPort updates Cyberpunk's saved OnScreen and Subtitles settings and keeps the current voice language. " +
+                "PT-BR needs lang_pt_text.archive; Portuguese voice also needs lang_pt_voice.archive. CyPort does not " +
+                "download language files.",
+                "Этот выбор не зависит от кнопок EN/RU сверху: они меняют только интерфейс и оверлей CyPort. Для текста " +
+                "PT-BR нужны сохранённые настройки OnScreen и Subtitles игры и файл lang_pt_text.archive; текущая озвучка " +
+                "не меняется. Для португальской озвучки также нужен lang_pt_voice.archive. CyPort не загружает файлы."),
+            Cyber.DIM, 11f,
+        ))
+        col.addView(language, ui.panelLp())
+
         val ingame = ui.panel(Cyber.CYAN)
-        ingame.addView(ui.header("03", tr("In game", "В игре"), "HUD / PAD"))
+        ingame.addView(ui.header("04", tr("In game", "В игре"), "HUD / PAD"))
         ingame.addView(ui.label(tr("HUD over the game", "HUD поверх игры"), top = 0))
         val (hud, setHud) = ui.segmented(LiveSettings.HUD_LABELS, live.hudMode) { i ->
             live.hudMode = i
@@ -1184,7 +1212,7 @@ class MainActivity : Activity() {
         col.addView(ingame, ui.panelLp())
 
         val ram = ui.panel(Cyber.RED)
-        ram.addView(ui.header("04", tr("Memory for the game", "Память для игры"), "RAM"))
+        ram.addView(ui.header("05", tr("Memory for the game", "Память для игры"), "RAM"))
         val (ramSeg, _) = ui.segmented(GAME_RAM_LABELS, GAME_RAM_OPTIONS_MB.indexOf(gameRamMb).coerceAtLeast(0)) { i ->
             gameRamMb = GAME_RAM_OPTIONS_MB[i]
             savePrefs()
@@ -1211,7 +1239,7 @@ class MainActivity : Activity() {
         col.addView(ram, ui.panelLp())
 
         val cpu = ui.panel(Cyber.YELLOW)
-        cpu.addView(ui.header("05", tr("CPU cores", "Ядра CPU"), "AFFINITY"))
+        cpu.addView(ui.header("06", tr("CPU cores", "Ядра CPU"), "AFFINITY"))
         val cpuStatus = ui.body("", Cyber.TEXT, 12f)
         fun cpuText() { cpuStatus.text = tr("Cores available to the game: ${live.cpuSummary()}", "Игре доступны ядра: ${live.cpuSummary()}") }
         cpuText()
@@ -1235,7 +1263,7 @@ class MainActivity : Activity() {
         col.addView(cpu, ui.panelLp())
 
         val about = ui.panel(Cyber.DIM)
-        about.addView(ui.header("06", tr("About", "О программе"), "BUILD"))
+        about.addView(ui.header("07", tr("About", "О программе"), "BUILD"))
         about.addView(ui.stat(tr("Version", "Версия"), appVersion(), Cyber.TEXT))
         about.addView(ui.stat(tr("Package", "Пакет"), packageName, Cyber.TEXT))
         about.addView(ui.stat(tr("Device", "Устройство"), "${Build.MANUFACTURER} ${Build.MODEL}", Cyber.TEXT))
@@ -1787,6 +1815,34 @@ class MainActivity : Activity() {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val logFile = File(dir, "cyport_${stamp}.log")
         val dataDir = dataDir().apply { mkdirs() }
+        if (!psoWarmupOnly) {
+            when (GameLanguage.prepareUserSettings(dataDir, File(gameRoot), gameLanguage)) {
+                GameLanguage.PrepareResult.Updated -> if (gameLanguage == GameLanguage.PT_BR) {
+                    Toast.makeText(
+                        this,
+                        tr("Cyberpunk text and subtitles set to Português (Brasil). Existing voice language is unchanged.",
+                            "Текст и субтитры Cyberpunk переключены на Português (Brasil). Язык озвучки не изменён."),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+                GameLanguage.PrepareResult.MissingPortugueseText -> {
+                    Toast.makeText(
+                        this,
+                        tr("PT-BR cannot be selected: archive/Mac/content/lang_pt_text.archive is missing.",
+                            "Нельзя выбрать PT-BR: отсутствует archive/Mac/content/lang_pt_text.archive."),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return
+                }
+                GameLanguage.PrepareResult.InvalidSettings -> Toast.makeText(
+                    this,
+                    tr("Could not update the game's saved language settings; starting with the runtime locale only.",
+                        "Не удалось обновить сохранённые языковые настройки игры; запускаю только с языком среды."),
+                    Toast.LENGTH_LONG,
+                ).show()
+                else -> Unit
+            }
+        }
 
         prefs().edit().putString(LogStorage.KEY_LAST_LOG, logFile.absolutePath).apply()
         selectedLogFile = logFile
@@ -1814,6 +1870,7 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_AB_FLAGS, if (dbg) abFlags else 0)
             putExtra(GameActivity.EXTRA_LSFG_DLL, lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, gameRamMb)
+            putExtra(GameActivity.EXTRA_GAME_LANGUAGE, gameLanguage)
             putExtra(GameActivity.EXTRA_FILES_CHECK,
                 filesCheck?.takeIf { filesCheckRoot == gameRoot }?.let { GameFiles.logLine(it) } ?: "")
         }
