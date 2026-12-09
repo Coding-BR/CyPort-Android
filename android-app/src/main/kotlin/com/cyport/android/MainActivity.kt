@@ -478,6 +478,29 @@ class MainActivity : Activity() {
             if (wideSw.isChecked != live.widescreen) wideSw.isChecked = live.widescreen
             resolutionBtn.text = resolutionLabel()
         }
+        if ("SM8850".equals(Build.SOC_MODEL, ignoreCase = true)) {
+            pic.addView(ui.body(
+                tr("GPU-bound profile for Snapdragon 8 Elite Gen 5: uses 720p at the phone's full aspect ratio and turns " +
+                    "Low latency off. Compared with 1080p wide, this draws about 56% fewer output pixels; " +
+                    "image detail is softer, and the FPS gain depends on the scene and temperature. You can change " +
+                    "resolution and latency again at any time.",
+                    "Профиль для Snapdragon 8 Elite Gen 5 при упоре в GPU: 720p в пропорциях экрана телефона и " +
+                    "выключенная низкая задержка. При текущих 1080p на широком экране это примерно на 56% меньше " +
+                    "пикселей; детализация будет ниже, а прирост FPS зависит от сцены и температуры. Разрешение и " +
+                    "задержку можно изменить в любой момент."),
+                Cyber.DIM, 11f,
+            ))
+            pic.addView(ui.primary(tr("Try SM8850 performance profile · 720p", "Профиль SM8850 · 720p"), Cyber.YELLOW) {
+                renderHeight = 720
+                live.widescreen = true
+                live.lowLatency = false
+                savePrefs()
+                resolutionBtn.text = resolutionLabel()
+                liveSync.forEach { it() }
+                refreshStatus()
+                Toast.makeText(this, tr("720p performance profile applied", "Профиль 720p применён"), Toast.LENGTH_SHORT).show()
+            }, ui.full(View(this), 8))
+        }
         val (fpsBox, fpsBar) = ui.slider(tr("FPS limit", "Лимит FPS"), LiveSettings.FPS_SLIDER_OFF, LiveSettings.FPS_LIMIT_MAX,
             LiveSettings.fpsToSlider(live.fpsLimit), { LiveSettings.fpsSliderText(it) },
             onChange = { live.fpsLimit = LiveSettings.fpsFromSlider(it) },
