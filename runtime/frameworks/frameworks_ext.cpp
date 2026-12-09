@@ -332,7 +332,7 @@ void cf_array_append(CFMutableArr* a, const void* val) {
 void* cf_locale_preferred_langs() {
     auto* a = static_cast<CFMutableArr*>(cf_array_create_mutable(nullptr, 1, nullptr));
     const char* requested = std::getenv("CYPORT_GAME_LOCALE");
-    const char* locale = requested && std::strcmp(requested, "pt-BR") == 0 ? "pt-BR" : "en-US";
+    const char* locale = requested && *requested ? requested : "en-US";
     if (first_time("CFLocaleCopyPreferredLanguages", 0)) {
         CYP_LOGI(kTag, "CFLocale preferred game language: %s", locale);
     }

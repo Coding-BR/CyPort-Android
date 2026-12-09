@@ -652,6 +652,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         L10n.load(this)  // the ":game" process: the language the launcher had when the game was started
+        L10n.applyLayoutDirection(window.decorView)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         perfDiag = intent.getBooleanExtra(EXTRA_PERF_DIAG, true)
         abFlags = intent.getIntExtra(EXTRA_AB_FLAGS, 0)

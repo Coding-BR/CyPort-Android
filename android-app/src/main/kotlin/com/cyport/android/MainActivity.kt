@@ -39,7 +39,7 @@ import java.util.Locale
  *   DEBUG    — everything that exists for diagnosing a run (time-limited run, debug logs, Turnip / ir3 flags), behind
  *              one switch: off = the game starts as if none of it was set;
  *   LOGS     — the last log.
- * The interface is English by default; the EN / RU switch in the top bar changes it (L10n) and rebuilds the activity.
+ * The interface follows the Android language by default and can be changed from the top bar.
  */
 class MainActivity : Activity() {
     companion object {
@@ -87,7 +87,7 @@ class MainActivity : Activity() {
     private var renderHeight = GameActivity.DEFAULT_RENDER_HEIGHT
     private var alarmSec = 0
     private var driverId = DriverStore.SYSTEM_ID
-    private var gameLanguage = GameLanguage.EN_US
+    private var gameLanguage = GameLanguage.AUTO
     private val tuFlags = mutableSetOf<String>()
     private var tuAutotune = ""
     private var ir3Debug = ""
@@ -147,6 +147,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         L10n.load(this)
+        L10n.applyLayoutDirection(window.decorView)
         ui = CyberFactory(this)
         window.statusBarColor = Cyber.BG
         window.navigationBarColor = Cyber.BLACK
@@ -211,7 +212,19 @@ class MainActivity : Activity() {
         ).third
         alarmSec = when (p.getInt(LogStorage.KEY_ALARM_SEC, 0)) { 30 -> 30; 15 -> 15; else -> 0 }
         driverId = p.getString(LogStorage.KEY_VK_DRIVER, DriverStore.SYSTEM_ID) ?: DriverStore.SYSTEM_ID
-        gameLanguage = GameLanguage.sanitize(p.getString(GameLanguage.PREF_KEY, GameLanguage.EN_US))
+        val savedGameLanguage = p.getString(GameLanguage.PREF_KEY, null)
+        val languageMigrationDone = p.getBoolean(GameLanguage.PREF_MIGRATION_KEY, false)
+        gameLanguage = if (!languageMigrationDone && savedGameLanguage == GameLanguage.EN_US) {
+            GameLanguage.AUTO
+        } else {
+            GameLanguage.sanitize(savedGameLanguage ?: GameLanguage.AUTO)
+        }
+        if (!languageMigrationDone) {
+            p.edit()
+                .putBoolean(GameLanguage.PREF_MIGRATION_KEY, true)
+                .putString(GameLanguage.PREF_KEY, gameLanguage)
+                .apply()
+        }
         tuFlags.clear()
         tuFlags += TuDebugFlags.parse(p.getString(LogStorage.KEY_TU_DEBUG, "") ?: "")
         tuAutotune = (p.getString(LogStorage.KEY_TU_AUTOTUNE, "") ?: "")
@@ -334,27 +347,18 @@ class MainActivity : Activity() {
                 typeface = Cyber.MONO_BOLD
                 setPadding(0, 0, 0, dp(4))
             })
-            // Interface language only: the active one is lit; tapping the other rebuilds the launcher and the
-            // in-game CyPort overlay. The actual game's locale is selected separately on SYSTEM.
+            // The interface follows Android by default; the game subtitle locale is selected separately on SYSTEM.
             addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
-            listOf(false to "EN", true to "RU").forEach { (ru, code) ->
-                addView(TextView(this@MainActivity).apply {
-                    text = code
-                    textSize = 12f
-                    typeface = Cyber.MONO_BOLD
-                    letterSpacing = 0.06f
-                    setTextColor(if (L10n.russian == ru) Cyber.YELLOW else Cyber.MUTED)
-                    setPadding(dp(8), dp(6), dp(8), dp(6))
-                    contentDescription = if (ru) "Русский" else "English"
-                    setOnClickListener {
-                        if (L10n.russian != ru) {
-                            savePrefs()
-                            L10n.setRussian(this@MainActivity, ru)
-                            recreate()
-                        }
-                    }
-                })
-            }
+            addView(TextView(this@MainActivity).apply {
+                text = "${L10n.shortCode()} ▾"
+                textSize = 12f
+                typeface = Cyber.MONO_BOLD
+                letterSpacing = 0.06f
+                setTextColor(Cyber.YELLOW)
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                contentDescription = tr("Interface language", "Язык интерфейса")
+                setOnClickListener { chooseInterfaceLanguage() }
+            })
         }
         addView(brand)
         addView(TextView(this@MainActivity).apply {
@@ -375,6 +379,24 @@ class MainActivity : Activity() {
             addView(View(this@MainActivity).apply { setBackgroundColor(Cyber.LINE) },
                 LinearLayout.LayoutParams(0, dp(1), 1f).apply { leftMargin = dp(4); topMargin = dp(1) })
         })
+    }
+
+    private fun chooseInterfaceLanguage() {
+        val languages = GameLanguage.supported
+        val autoLabel = "${tr("Automatic", "Автоматически")} · ${GameLanguage.entry(L10n.activeLocale).nativeName}"
+        val labels = listOf(autoLabel) + languages.map { it.nativeName }
+        val selected = if (L10n.selectedLanguage == GameLanguage.AUTO) 0
+        else languages.indexOfFirst { it.tag == L10n.selectedLanguage }.let { if (it < 0) 0 else it + 1 }
+        AlertDialog.Builder(this)
+            .setTitle(tr("Interface language", "Язык интерфейса"))
+            .setSingleChoiceItems(labels.toTypedArray(), selected) { dialog, which ->
+                val choice = if (which == 0) GameLanguage.AUTO else languages[which - 1].tag
+                L10n.setLanguage(this, choice)
+                dialog.dismiss()
+                recreate()
+            }
+            .setNegativeButton(tr("Cancel", "Отмена"), null)
+            .show()
     }
 
     private fun buildNavBar(): View = LinearLayout(this).apply {
@@ -1112,25 +1134,17 @@ class MainActivity : Activity() {
 
         val language = ui.panel(Cyber.CYAN)
         language.addView(ui.header("03", tr("Game language", "Язык игры"), "LOCALIZATION"))
-        language.addView(ui.label(tr("Cyberpunk text + subtitles; applies on next launch", "Текст и субтитры Cyberpunk; применится при следующем запуске"), top = 0))
-        val (gameLanguageChoices, _) = ui.segmented(
-            GameLanguage.labels,
-            GameLanguage.index(gameLanguage),
-            Cyber.CYAN,
-        ) { index ->
-            gameLanguage = GameLanguage.locales[index]
-            savePrefs()
-            Toast.makeText(this, tr("Game language applies on the next launch", "Язык игры применится при следующем запуске"), Toast.LENGTH_SHORT).show()
+        language.addView(ui.label(tr("Game text and subtitles; applies on next launch", "Текст и субтитры игры; применится при следующем запуске"), top = 0))
+        lateinit var gameLanguageButton: Button
+        gameLanguageButton = ui.ghost(gameLanguageLabel(), Cyber.CYAN) {
+            chooseGameLanguage(gameLanguageButton)
         }
-        language.addView(gameLanguageChoices)
+        language.addView(gameLanguageButton, ui.full(View(this), 0))
         language.addView(ui.body(
-            tr("This is separate from the EN/RU buttons at the top, which only change CyPort's interface and overlay. " +
-                "CyPort updates Cyberpunk's saved OnScreen and Subtitles settings and keeps the current voice language. " +
-                "PT-BR needs lang_pt_text.archive; Portuguese voice also needs lang_pt_voice.archive. CyPort does not " +
-                "download language files.",
-                "Этот выбор не зависит от кнопок EN/RU сверху: они меняют только интерфейс и оверлей CyPort. Для текста " +
-                "PT-BR нужны сохранённые настройки OnScreen и Subtitles игры и файл lang_pt_text.archive; текущая озвучка " +
-                "не меняется. Для португальской озвучки также нужен lang_pt_voice.archive. CyPort не загружает файлы."),
+            tr("Automatic follows the phone language when the game has that text pack; otherwise it uses English. " +
+                "Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.",
+                "Автоматический режим следует языку телефона, если в игре есть текстовый пакет; иначе используется английский. " +
+                "Выбор меняет OnScreen и Subtitles при запуске, текущая озвучка сохраняется."),
             Cyber.DIM, 11f,
         ))
         col.addView(language, ui.panelLp())
@@ -1275,6 +1289,45 @@ class MainActivity : Activity() {
         }
         col.addView(about, ui.panelLp())
         return col
+    }
+
+    private fun gameLanguageLabel(): String {
+        val effective = GameLanguage.resolve(gameLanguage, File(pathEdit.text.toString().trim()))
+        val native = GameLanguage.entry(effective).nativeName
+        return if (gameLanguage == GameLanguage.AUTO) "${tr("Automatic", "Автоматически")} · $native"
+        else native
+    }
+
+    private fun chooseGameLanguage(button: Button) {
+        val languages = GameLanguage.supported
+        val gameRoot = File(pathEdit.text.toString().trim())
+        val available = GameLanguage.availableTextLocales(gameRoot)
+        val automatic = "${tr("Automatic", "Автоматически")} · ${GameLanguage.entry(GameLanguage.resolve(GameLanguage.AUTO, gameRoot)).nativeName}"
+        val missing = tr("text pack missing", "нет текстового пакета")
+        val labels = listOf(automatic) + languages.map { language ->
+            if (language.tag in available) language.nativeName
+            else "${language.nativeName} · $missing"
+        }
+        val selected = if (gameLanguage == GameLanguage.AUTO) 0
+        else languages.indexOfFirst { it.tag == gameLanguage }.let { if (it < 0) 0 else it + 1 }
+        AlertDialog.Builder(this)
+            .setTitle(tr("Game language", "Язык игры"))
+            .setSingleChoiceItems(labels.toTypedArray(), selected) { dialog, which ->
+                gameLanguage = if (which == 0) GameLanguage.AUTO else languages[which - 1].tag
+                savePrefs()
+                button.text = gameLanguageLabel()
+                dialog.dismiss()
+                if (gameLanguage != GameLanguage.AUTO && gameLanguage !in available) {
+                    Toast.makeText(
+                        this,
+                        "${GameLanguage.entry(gameLanguage).nativeName}: " +
+                            tr("text pack missing from the selected game folder", "в выбранной папке игры нет текстового пакета"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+            .setNegativeButton(tr("Cancel", "Отмена"), null)
+            .show()
     }
 
     private fun syncBar(bar: SeekBar, progress: Int) {
@@ -1815,21 +1868,14 @@ class MainActivity : Activity() {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val logFile = File(dir, "cyport_${stamp}.log")
         val dataDir = dataDir().apply { mkdirs() }
+        val effectiveGameLanguage = GameLanguage.resolve(gameLanguage, File(gameRoot))
         if (!psoWarmupOnly) {
-            when (GameLanguage.prepareUserSettings(dataDir, File(gameRoot), gameLanguage)) {
-                GameLanguage.PrepareResult.Updated -> if (gameLanguage == GameLanguage.PT_BR) {
+            when (val languageResult = GameLanguage.prepareUserSettings(dataDir, File(gameRoot), effectiveGameLanguage)) {
+                is GameLanguage.PrepareResult.MissingTextPack -> {
                     Toast.makeText(
                         this,
-                        tr("Cyberpunk text and subtitles set to Português (Brasil). Existing voice language is unchanged.",
-                            "Текст и субтитры Cyberpunk переключены на Português (Brasil). Язык озвучки не изменён."),
-                        Toast.LENGTH_LONG,
-                    ).show()
-                }
-                GameLanguage.PrepareResult.MissingPortugueseText -> {
-                    Toast.makeText(
-                        this,
-                        tr("PT-BR cannot be selected: archive/Mac/content/lang_pt_text.archive is missing.",
-                            "Нельзя выбрать PT-BR: отсутствует archive/Mac/content/lang_pt_text.archive."),
+                        "${GameLanguage.entry(languageResult.locale).nativeName}: " +
+                            tr("the selected text pack is missing from the game folder", "в папке игры отсутствует выбранный текстовый пакет"),
                         Toast.LENGTH_LONG,
                     ).show()
                     return
@@ -1870,7 +1916,7 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_AB_FLAGS, if (dbg) abFlags else 0)
             putExtra(GameActivity.EXTRA_LSFG_DLL, lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, gameRamMb)
-            putExtra(GameActivity.EXTRA_GAME_LANGUAGE, gameLanguage)
+            putExtra(GameActivity.EXTRA_GAME_LANGUAGE, effectiveGameLanguage)
             putExtra(GameActivity.EXTRA_FILES_CHECK,
                 filesCheck?.takeIf { filesCheckRoot == gameRoot }?.let { GameFiles.logLine(it) } ?: "")
         }
