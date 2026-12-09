@@ -456,8 +456,16 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             val gb = 1024.0 * 1024.0 * 1024.0
             loadText.text = String.format(
                 Locale.US,
-                tr("Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)", "CPU игры: %d%% (%.1f ядра) | GPU: %s | ОЗУ: %d%% (%.1f/%.1f ГБ, игра %.1f ГБ)"),
-                cpuPct, coresBusy, gpuStr, ramPct, usedB / gb, memInfo.totalMem / gb, readProcessRss() / gb,
+                "CPU: %d%% (%.1f %s) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, %s %.1f GB)",
+                cpuPct,
+                coresBusy,
+                tr("cores", "ядра"),
+                gpuStr,
+                ramPct,
+                usedB / gb,
+                memInfo.totalMem / gb,
+                tr("game", "игра"),
+                readProcessRss() / gb,
             )
         }
         lastLoadWallMs = now

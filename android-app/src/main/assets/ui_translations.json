@@ -339,7 +339,8 @@
       "%.1f ms": "%.1f ms",
       "Automatic": "الآلية",
       "Automatic follows the phone language when the game has that text pack; otherwise it uses English. Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.": "تتبع الآلية لغة الهاتف عندما يكون لللعبة حزمة النص؛ وإلا فإنها تستخدم اللغة الانكليزية. إختيار لغة تُغيّرُ OnScreen and Subtitles at launch and keep the current voice-over.",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "ألعاب وحدة منع الحمل: %d%% )أ(%.1f النواة: %s : RAM: %d%% )أ(%.1f/%.1f GB، لعبة %.1f GB)"
+      "cores": "أنوية",
+      "game": "اللعبة"
     },
     "cs-CZ": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nPhantom Liberty (archive/mac/ep1) není nainstalován: základní hra se spustí bez něj.\n",
@@ -678,7 +679,8 @@
       "%.1f ms": "%.1f ms",
       "Automatic": "Automatické",
       "Automatic follows the phone language when the game has that text pack; otherwise it uses English. Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.": "Automaticky následuje telefonní jazyk, když má hra textový balíček; jinak používá angličtinu. Volba jazyka změní OnScreen a Subtitles při startu a udržuje aktuální hlas - over.",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "Hra CPU: %d%% (%.1f Cores) CLAS124; GPU: %s CLANEK124; RAM: %d%% (%.1f/%.1f GB, hra %.1f GB)"
+      "cores": "jader",
+      "game": "hra"
     },
     "de-DE": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nPhantom Liberty (archive/mac/ep1) ist nicht installiert: Das Basisspiel startet ohne es.\n",
@@ -944,7 +946,6 @@
       "Game language": "Spielsprache",
       "GRAPHICS": "GRAPHISE",
       "GRENADE": "GRENADE",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "Game CPU: %d%% (%.1f-Kerne) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, Spiel %.1f GB)",
       "Game CPU: — | GPU: — | RAM: —": "Game CPU: — | GPU: — | RAM: —",
       "Game files": "Spieldateien",
       "Game files: OK": "Spieldateien: OK",
@@ -1017,7 +1018,9 @@
       "Without frame generation, the next frame starts only when the GPU is ready to take it: faster response, but ~6 fps less when GPU-bound. Also switchable in the game.": "Ohne Frame-Generierung beginnt der nächste Frame nur, wenn die GPU bereit ist, ihn zu übernehmen: schnellere Reaktion, aber ~6 fps weniger, wenn GPU-gebunden. Auch schaltbar im Spiel.",
       "Works when Graphics → Frame Generation → MetalFX is chosen in the game. The frame is built without the interface, between two real ones, and shown before the new one (as MetalFX does); the game draws the interface over it itself. METALFX: as the game intends, from the game's motion vectors (with the MetalFX upscaler) and depth, from the camera without them. CAMERA: from camera motion only (moving objects stand still). LSFG: on the frame without the interface (needs Lossless.dll); the multiplier above can stay off. Also switchable in the game.": "Funktioniert, wenn Graphics → Frame Generation → MetalFX im Spiel ausgewählt wird. Der Rahmen wird ohne die Schnittstelle zwischen zwei realen gebaut und vor dem neuen gezeigt (wie MetalFX); Das Spiel zieht die Schnittstelle selbst darüber. METALFX: wie das Spiel beabsichtigt, von den Bewegungsvektoren des Spiels (mit dem MetalFX-Upscaler) und der Tiefe, von der Kamera ohne sie. CAMERA: nur von der Kamerabewegung (bewegte Objekte stehen still). LSFG: auf dem Rahmen ohne die Schnittstelle (benötigt Lossless.dll); der Multiplikator oben kann ausgeschaltet bleiben. Auch schaltbar im Spiel.",
       "Works when MetalFX is the upscaler chosen in the game's graphics menu. OURS: the port's temporal upscaler with sharpening. SGSR 2: Snapdragon Game Super Resolution 2 (Qualcomm), built for phone GPUs, no sharpening. Switches at once; the picture settles over a few frames. Compare the \"MetalFX temporal upscale\" rows of the GPU profile in the log.": "Funktioniert, wenn MetalFX der im Grafikmenü des Spiels gewählte Upscaler ist. OURS: der zeitliche Upscaler des Hafens mit Schärfung. SGSR 2: Snapdragon Game Super Resolution 2 (Qualcomm), gebaut für Telefon-GPUs, keine Schärfung. Wechselt sofort; das Bild setzt sich über ein paar Frames. Vergleichen Sie die \"MetalFX temporal upscale\"-Zeilen des GPU-Profils im Protokoll.",
-      "adrenotools packages (.zip with meta.json): Mesa Turnip, Qualcomm. If the driver fails to load, the game starts on the system driver and the log says why.": "adrenotools-Pakete (.zip mit meta.json): Mesa Turnip, Qualcomm. Wenn der Treiber nicht geladen wird, beginnt das Spiel auf dem Systemtreiber und das Protokoll sagt, warum."
+      "adrenotools packages (.zip with meta.json): Mesa Turnip, Qualcomm. If the driver fails to load, the game starts on the system driver and the log says why.": "adrenotools-Pakete (.zip mit meta.json): Mesa Turnip, Qualcomm. Wenn der Treiber nicht geladen wird, beginnt das Spiel auf dem Systemtreiber und das Protokoll sagt, warum.",
+      "cores": "Kerne",
+      "game": "Spiel"
     },
     "es-ES": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nPhantom Liberty (archive/mac/ep1) no está instalado: el juego base comienza sin él.\n",
@@ -1335,7 +1338,6 @@
       "%.1f ms": "%.1f ms",
       "Automatic": "Automático",
       "Automatic follows the phone language when the game has that text pack; otherwise it uses English. Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.": "Sigue automáticamente el idioma del teléfono si el juego incluye el paquete de texto correspondiente; de lo contrario, usa inglés. La elección cambia OnScreen y Subtitles al iniciar el juego y conserva la voz actual.",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "Juego CPU: %d%% (Asuntos)%.1f núcleos) %s tención RAM: %d%% (Asuntos)%.1f/%.1f GB, juego %.1f GB)",
       "Game text and subtitles; applies on next launch": "Texto y subtítulos del juego; se aplica al próximo inicio",
       "Interface language": "Idioma de la interfaz",
       "The game gets a screen with the phone's proportions (wider view, no black bars). If the picture has not changed after a couple of seconds, the game did not pick the change up on the fly; the setting is saved and applies at the next start.": "El juego consigue una pantalla con las proporciones del teléfono (ver más ancho, sin barras negras). Si la imagen no ha cambiado después de un par de segundos, el juego no recogió el cambio en la mosca; el ajuste se guarda y se aplica al siguiente comienzo.",
@@ -1356,7 +1358,9 @@
       "Turned on in the game's menu: Graphics → Frame Generation → MetalFX. The frame without the interface is built here, between two real ones and shown before the new one (as MetalFX does); the game draws the interface itself. METALFX: as the game intends, from the game's motion vectors (when the MetalFX upscaler is on) and depth, from the camera without them. CAMERA: from camera motion only (moving objects stand still). LSFG: on the frame without the interface (needs a Lossless.dll chosen in the launcher). Changes at once.": "Conectado en el menú del juego: Gráficos → Generación de marco → MetalFX. El marco sin la interfaz se construye aquí, entre dos reales y se muestra antes del nuevo (como lo hace MetalFX); el juego dibuja la interfaz en sí mismo. METALFX: como pretende el juego, desde los vectores de movimiento del juego (cuando se encuentra el upscaler MetalFX) y la profundidad, desde la cámara sin ellos. CAMERA: de cámara sólo movimiento (moviendo objetos todavía). LSFG: en el marco sin la interfaz (necesita un Lossless.dll elegido en el lanzador). Cambios a la vez.",
       "Turnip drivers only. Turnip picks GMEM or sysmem for each render pass itself instead of always sysmem. May show single dark objects for a frame on some drivers. For the Adreno 830 crash test.": "Turnip sólo controladores. Turnip recoge GMEM o sysmem para cada render pasan en lugar de siempre sysmem. Puede mostrar objetos oscuros individuales para un marco en algunos conductores. Para la prueba de choque Adreno 830.",
       "text pack missing": "Falta el paquete de texto",
-      "text pack missing from the selected game folder": "Falta el paquete de texto en la carpeta de juego seleccionada"
+      "text pack missing from the selected game folder": "Falta el paquete de texto en la carpeta de juego seleccionada",
+      "cores": "núcleos",
+      "game": "juego"
     },
     "fr-FR": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nPhantom Liberty (archive/mac/ep1) n'est pas installé : le jeu de base démarre sans lui.\n",
@@ -1695,7 +1699,8 @@
       "%.1f ms": "%.1f ms",
       "Automatic": "Automatique",
       "Automatic follows the phone language when the game has that text pack; otherwise it uses English. Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.": "Automatique suit la langue du téléphone lorsque le jeu a ce paquet de texte; sinon il utilise l'anglais. Choisir une langue change OnScreen et Sous-titres au lancement et maintient la voix en cours.",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "CPU du jeu : %d%% (%.1f les noyaux) %s - Oui. %d%% (%.1f/%.1f GB, jeu %.1f BG)"
+      "cores": "cœurs",
+      "game": "jeu"
     },
     "hu-HU": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nA Phantom Liberty (archive/mac/ep1) nincs telepítve: az alapjáték nélküle indul.\n",
@@ -2034,7 +2039,8 @@
       "%.1f ms": "%.1f ms",
       "Automatic": "Automatikus",
       "Automatic follows the phone language when the game has that text pack; otherwise it uses English. Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.": "Automatikus követi a telefonnyelvet, amikor a játék a szöveges csomag; különben használja angol. Kiválasztani egy nyelvi változásokat az On Screen és a Subtitles indításakor, és a jelenlegi hang-over.",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "Játék CPU: %d%% (%.1f Magok) %s - 124; RAM: %d%% (%.1f/%.1f GB, játék %.1f GB)"
+      "cores": "mag",
+      "game": "játék"
     },
     "it-IT": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nPhantom Liberty (archive/mac/ep1) non è installato: il gioco base si avvia senza di esso.\n",
@@ -2373,7 +2379,8 @@
       "%.1f ms": "%.1f ms",
       "Automatic": "Automatico",
       "Automatic follows the phone language when the game has that text pack; otherwise it uses English. Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.": "Automatico segue la lingua del telefono quando il gioco ha quel pacchetto di testo; altrimenti usa l'inglese. La scelta di una lingua cambia OnScreen e Subtitles al lancio e mantiene la voce-over corrente.",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "CPU del gioco: %d%% (%.1f | GPU: %s | RAM: %d%% (%.1f/%.1f GB, gioco %.1f GB)"
+      "cores": "core",
+      "game": "gioco"
     },
     "ja-JP": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nPhantom Liberty (archive/mac/ep1) はインストールされていません。基本ゲームは Phantom Liberty なしで開始されます。\n",
@@ -2694,7 +2701,6 @@
       "Grant all-files access first (SYSTEM tab)": "全ファイルアクセスを最初に付与(SYSTEMタブ)",
       "GRAPHICS": "グラフィック",
       "GRENADE": "ログイン",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "ゲームCPU: %d%% ( )%.1f コア) | GPU: %s | ラム: %d%% ( )%.1f・%.1f GB、ゲーム %.1f GBの",
       "Game CPU: — | GPU: — | RAM: —": "ゲーム CPU: — | GPU: — | RAM: —",
       "Game files": "ゲームファイル",
       "Game files: OK": "ゲームファイル:OK",
@@ -2712,7 +2718,9 @@
       "Interface language": "インターフェイス言語",
       "text pack missing": "テキストパック欠落",
       "text pack missing from the selected game folder": "選択したゲームフォルダから欠落したテキストパック",
-      "the selected text pack is missing from the game folder": "選択したテキストパックはゲームフォルダから欠落しています"
+      "the selected text pack is missing from the game folder": "選択したテキストパックはゲームフォルダから欠落しています",
+      "cores": "コア",
+      "game": "ゲーム"
     },
     "ko-KR": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nPhantom Liberty(archive/mac/ep1)가 설치되지 않았습니다. 기본 게임은 이 설치 없이 시작됩니다.\n",
@@ -3051,7 +3059,8 @@
       "%.1f ms": "%.1f의 Ms",
       "Automatic": "제품정보",
       "Automatic follows the phone language when the game has that text pack; otherwise it uses English. Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.": "자동은 게임이 텍스트 팩이있을 때 전화 언어를 따릅니다. 그렇지 않으면 영어를 사용합니다. OnScreen 및 Subtitles의 언어 변경을 시작으로 현재 음성 오버를 유지합니다.",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "게임 CPU: %d%% (주)%.1f 코어) | GPU: %s | 램: %d%% (주)%.1f/ 한국어%.1f GB의 게임 %.1f 사이트맵"
+      "cores": "코어",
+      "game": "게임"
     },
     "pl-PL": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nPhantom Liberty (archive/mac/ep1) nie jest zainstalowane: gra podstawowa uruchamia się bez niego.\n",
@@ -3390,7 +3399,8 @@
       "%.1f ms": "%.1f ms",
       "Automatic": "Automatyczne",
       "Automatic follows the phone language when the game has that text pack; otherwise it uses English. Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.": "Automatyczne śledzi język telefonu, gdy gra ma ten pakiet tekstowy; w przeciwnym razie używa angielskiego. Wybór języka zmienia OnScreen i napisy przy starcie i utrzymuje obecny głos - over.",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "CPU gry: %d%% (%.1f rdzenie) 124; GPU: %s / %d%% (%.1f/%.1f GB, gra %.1f GB)"
+      "cores": "rdzeni",
+      "game": "gra"
     },
     "pt-BR": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nPhantom Liberty (archive/mac/ep1) não está instalado: o jogo base começa sem ele.\n",
@@ -3729,7 +3739,8 @@
       "%.1f ms": "%.1f ms",
       "Automatic": "Automático",
       "Automatic follows the phone language when the game has that text pack; otherwise it uses English. Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.": "Segue automaticamente o idioma do celular quando o jogo oferece o pacote de texto correspondente; caso contrário, usa inglês. A escolha altera OnScreen e Subtitles na próxima inicialização e mantém a dublagem atual.",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "CPU do jogo: %d%% (%.1f núcleos) GPU: %s RAM: %dZ%% (%.1f/%.1f GB, jogo %.1f GB)"
+      "cores": "núcleos",
+      "game": "jogo"
     },
     "th-TH": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nPhantom Liberty (archive/mac/ep1) ไม่ได้ถูกติดตั้ง: เกมหลักจะเริ่มต้นโดยไม่มีมัน\n",
@@ -4068,7 +4079,8 @@
       "%.1f ms": "%.1f ms",
       "Automatic": "อัตโนมัติ",
       "Automatic follows the phone language when the game has that text pack; otherwise it uses English. Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.": "อัตโนมัติ หลังจากการใช้ภาษาโทรศัพท์เมื่อเกมมีกล่องข้อความนั้นอยู่ ไม่เช่นนั้นก็จะใช้ภาษาอังกฤษ เลือกภาษาที่เปลี่ยนแปลงบนหน้าจอและคําบรรยายภาพที่เปิดตัว และเก็บเสียงที่ใช้อยู่ในปัจจุบันไว้",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "ตัวประมวลผลเกม: %d%% (%.1f แกน: %s ○ RAM: %d%% (%.1f/%.1f เกม GB %.1f ขนาด GB)"
+      "cores": "คอร์",
+      "game": "เกม"
     },
     "tr-TR": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nPhantom Liberty (archive/mac/ep1) kurulu değil: temel oyun bu olmadan başlıyor.\n",
@@ -4407,7 +4419,8 @@
       "%.1f ms": "%.1f ms",
       "Automatic": "Otomatik Otomatik Otomatik Otomatik Otomatik Otomatik",
       "Automatic follows the phone language when the game has that text pack; otherwise it uses English. Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.": "Otomatik, oyun bu metin paketine sahip olduğunda telefon dilini takip eder; aksi takdirde İngilizce kullanır. Bir dil değişikliğini onScreen ve Subtitles başlangıçta seçin ve mevcut sesi tutar.",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "Oyun CPU: %d%% (%.1f Temeller) | GPU: %s RAM: %d%% (%.1f/%.1f GB, oyun %.1f GB)"
+      "cores": "çekirdek",
+      "game": "oyun"
     },
     "uk-UA": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nPhantom Liberty (архів/mac/ep1) не встановлюється: базова гра запускається без нього.\n",
@@ -4746,7 +4759,8 @@
       "%.1f ms": "%.1f мс",
       "Automatic": "Автоматична",
       "Automatic follows the phone language when the game has that text pack; otherwise it uses English. Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.": "Автоматично слідувати за телефонною мовою, коли гра має цей текстовий пакет; інакше він використовує англійську мову. Вибираємо мовні зміни OnScreen і субтитрів при запуску і зберігає поточний голос.",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "Процесор: %d%% (Українська)%.1f ядра) GPU: %s оперативна пам'ять: %d%% (Українська)%.1fУкраїнська%.1f GB, гра %.1f Гб)"
+      "cores": "ядер",
+      "game": "гра"
     },
     "zh-CN": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nPhantom Liberty (archive/mac/ep1) 未安装：基础游戏在没有它的情况下启动。\n",
@@ -5085,7 +5099,8 @@
       "%.1f ms": "%.1f ms",
       "Automatic": "自动",
       "Automatic follows the phone language when the game has that text pack; otherwise it uses English. Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.": "游戏包含对应文本包时自动跟随手机语言；否则使用英语。选择语言后，下次启动时会更改 OnScreen 和 Subtitles，并保留当前配音。",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "游戏 CPU : %d%% (单位:千美元)%.1f 核心) QQ GPU: %s 内存: %d%% (单位:千美元)%.1f编号 :%.1f GB, 游戏 %.1f (简体中文)"
+      "cores": "核心",
+      "game": "游戏"
     },
     "zh-TW": {
       "15 / 30 sec: the game quits by itself on the timer and writes a report to the log.": "15 / 30 秒: 在定時器上遊戲自行退出并寫入紀錄報告 .",
@@ -5201,7 +5216,6 @@
       "Every pipeline build reads its shaders' SPIR-V from disk again, as up to 0.1.270, instead of first asking the pipeline cache by module identifier (VK_EXT_shader_module_identifier).": "有相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相關相相相關相關相關相相相相相相關相關相相關相相相相相相相關相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相相.",
       "Experiments: thread policy": "實驗:線性政策",
       "GRENADE": "格林纳达",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "遊戲 CPU: %d%% (一)%.1f (出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\" %s (出自\"活活活\") %d%% (一)%.1f/%.1f GB 遊戲 %.1f GB)",
       "Game CPU: — | GPU: — | RAM: —": "遊戲 CPU: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --",
       "Game files": "遊戲檔案",
       "Game files: OK": "遊戲檔案: 好",
@@ -5424,7 +5438,9 @@
       "Works when MetalFX is the upscaler chosen in the game's graphics menu. OURS: the port's temporal upscaler with sharpening. SGSR 2: Snapdragon Game Super Resolution 2 (Qualcomm), built for phone GPUs, no sharpening. Switches at once; the picture settles over a few frames. Compare the \"MetalFX temporal upscale\" rows of the GPU profile in the log.": "在地鐵FX是遊戲相片選單所選取的升級器相關工作. (出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\"出自\" SSGSR 2: Snapdragon Game Super Resolution 2 (Qualcomm), 为通訊GPU所建, 不刷新 。 有一回接一回; 有一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回接一回 在紀錄中比對 GPU 描述檔的 \"MetalFX Time upscale\" 一行 .",
       "adrenotools packages (.zip with meta.json): Mesa Turnip, Qualcomm. If the driver fails to load, the game starts on the system driver and the log says why.": "adrenotools套件 (. 如果司機無法載入, 遊戲由系統驅動器開始, 日志會說出原因 .",
       "another game version": "其他遊戲版本",
-      "checking…": "有.."
+      "checking…": "有..",
+      "cores": "核心",
+      "game": "遊戲"
     },
     "es-MX": {
       "\nPhantom Liberty (archive/mac/ep1) is not installed: the base game starts without it.\n": "\nPhantom Liberty (archive/mac/ep1) no está instalado: el juego base comienza sin él.\n",
@@ -5742,7 +5758,6 @@
       "%.1f ms": "%.1f ms",
       "Automatic": "Automático",
       "Automatic follows the phone language when the game has that text pack; otherwise it uses English. Choosing a language changes OnScreen and Subtitles at launch and keeps the current voice-over.": "Sigue automáticamente el idioma del teléfono si el juego incluye el paquete de texto correspondiente; de lo contrario, usa inglés. La elección cambia OnScreen y Subtitles al iniciar el juego y conserva la voz actual.",
-      "Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)": "Juego CPU: %d%% (Asuntos)%.1f núcleos) %s tención RAM: %d%% (Asuntos)%.1f/%.1f GB, juego %.1f GB)",
       "Game text and subtitles; applies on next launch": "Texto y subtítulos del juego; se aplica al próximo inicio",
       "Interface language": "Idioma de la interfaz",
       "The game gets a screen with the phone's proportions (wider view, no black bars). If the picture has not changed after a couple of seconds, the game did not pick the change up on the fly; the setting is saved and applies at the next start.": "El juego consigue una pantalla con las proporciones del teléfono (ver más ancho, sin barras negras). Si la imagen no ha cambiado después de un par de segundos, el juego no recogió el cambio en la mosca; el ajuste se guarda y se aplica al siguiente comienzo.",
@@ -5763,7 +5778,9 @@
       "Turned on in the game's menu: Graphics → Frame Generation → MetalFX. The frame without the interface is built here, between two real ones and shown before the new one (as MetalFX does); the game draws the interface itself. METALFX: as the game intends, from the game's motion vectors (when the MetalFX upscaler is on) and depth, from the camera without them. CAMERA: from camera motion only (moving objects stand still). LSFG: on the frame without the interface (needs a Lossless.dll chosen in the launcher). Changes at once.": "Conectado en el menú del juego: Gráficos → Generación de marco → MetalFX. El marco sin la interfaz se construye aquí, entre dos reales y se muestra antes del nuevo (como lo hace MetalFX); el juego dibuja la interfaz en sí mismo. METALFX: como pretende el juego, desde los vectores de movimiento del juego (cuando se encuentra el upscaler MetalFX) y la profundidad, desde la cámara sin ellos. CAMERA: de cámara sólo movimiento (moviendo objetos todavía). LSFG: en el marco sin la interfaz (necesita un Lossless.dll elegido en el lanzador). Cambios a la vez.",
       "Turnip drivers only. Turnip picks GMEM or sysmem for each render pass itself instead of always sysmem. May show single dark objects for a frame on some drivers. For the Adreno 830 crash test.": "Turnip sólo controladores. Turnip recoge GMEM o sysmem para cada render pasan en lugar de siempre sysmem. Puede mostrar objetos oscuros individuales para un marco en algunos conductores. Para la prueba de choque Adreno 830.",
       "text pack missing": "Falta el paquete de texto",
-      "text pack missing from the selected game folder": "Falta el paquete de texto en la carpeta de juego seleccionada"
+      "text pack missing from the selected game folder": "Falta el paquete de texto en la carpeta de juego seleccionada",
+      "cores": "núcleos",
+      "game": "juego"
     }
   },
   "patterns": {
