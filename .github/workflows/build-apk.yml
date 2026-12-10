@@ -1,0 +1,66 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cyport-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-apk:
+    name: Build and upload APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Android toolchain and native objects
+        uses: actions/cache@v4
+        with:
+          path: |
+            .deps/
+            work/obj_cache/
+            work/debug.keystore
+          key: ${{ runner.os }}-cyport-apk-v1-${{ hashFiles('tools/toolchain.py', 'tools/build_apk.py') }}
+          restore-keys: |
+            ${{ runner.os }}-cyport-apk-v1-
+
+      - name: Build APK
+        id: build
+        run: |
+          set -o pipefail
+          bash ./build.sh build --accept-licenses 2>&1 | tee build.log
+          version="$(grep -m1 '^== Building CyPort-Android ' build.log | sed -E 's/^== Building CyPort-Android (.*) \(versionCode [0-9]+\) ==$/\1/')"
+          if [[ -z "$version" ]]; then
+            echo "Could not read the APK version from the build log." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Built CyPort-Android $version." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CyPort-Android-${{ steps.build.outputs.version }}
+          path: work/CyPort-Android.apk
+          if-no-files-found: error
+          retention-days: 30

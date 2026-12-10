@@ -130,6 +130,11 @@ Linux / macOS (Python 3.9+ must be on `PATH`):
 
 The APK is written to `work/CyPort-Android.apk`.
 
+### Build in GitHub Actions
+
+The **Build Android APK** workflow runs on pushes to `main` and can also be started from the repository's **Actions** tab.
+Download `CyPort-Android-<version>` from the run's **Artifacts** section. GitHub keeps the artifact for 30 days.
+
 ### Modes
 
 | Command | What it does |
